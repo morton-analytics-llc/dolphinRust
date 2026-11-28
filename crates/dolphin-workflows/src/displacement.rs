@@ -685,6 +685,7 @@ fn finish_displacement(
                     None,
                     stitched.ownership.as_ref().map(|owners| owners.view()),
                     validity_mask.view(),
+                    Some((&days, temporal_coherence.view())),
                 )
             },
             |displacement| {
@@ -1203,6 +1204,11 @@ fn invert_time_series(
     Ok(products)
 }
 
+/// Pixels that fit the `correction_options.nonlinear_ramp` plane: valid and at
+/// least this temporally coherent (the floor measured on Houston, eo #582).
+const RAMP_FIT_COHERENCE_FLOOR: f64 = 0.7;
+
+#[allow(clippy::too_many_arguments)]
 fn correct_and_reference(
     cfg: &DisplacementWorkflow,
     displacement: &mut Array3<f64>,
@@ -1211,6 +1217,7 @@ fn correct_and_reference(
     reference: Option<(usize, usize)>,
     ownership: Option<ArrayView3<'_, u32>>,
     support: ArrayView2<'_, bool>,
+    ramp_fit: Option<(&[f64], ArrayView2<'_, f64>)>,
 ) -> Result<CorrectionLayers> {
     let mut options = cfg.correction_options.clone();
     if !cfg.input_options.acquisition_metadata.is_empty() {
@@ -1271,6 +1278,16 @@ fn correct_and_reference(
             Some(support),
         )?
     };
+    if cfg.correction_options.nonlinear_ramp {
+        let (days, temporal_coherence) = ramp_fit.context(
+            "correction_options.nonlinear_ramp needs acquisition days and temporal coherence",
+        )?;
+        let fit = ndarray::Zip::from(support)
+            .and(temporal_coherence)
+            .map_collect(|&valid, &coherence| valid && coherence >= RAMP_FIT_COHERENCE_FLOOR);
+        dolphin_corrections::ramp::remove_nonlinear_ramp(displacement, days, fit.view())
+            .context("removing the time-varying frame ramp")?;
+    }
     if let Some(point) = reference {
         reference_to_point(displacement, point);
     }
@@ -9242,6 +9259,7 @@ mod tests {
                 Some((1, 0)),
                 None,
                 support.view(),
+                None,
             )
             .unwrap();
             assert!(disp

@@ -594,6 +594,11 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "CFG-CORRECTIONS",
         "correction_options.plate_motion_model is set"
     ),
+    conditional!(
+        "correction_options.nonlinear_ramp",
+        "CFG-CORRECTIONS",
+        "correction_options.nonlinear_ramp is true"
+    ),
     consumed!("output_options.strides", "CFG-BOUNDS-CROP"),
     conditional!(
         "output_options.epsg",
@@ -1426,6 +1431,15 @@ pub struct CorrectionOptions {
     /// rigid-rotation velocity into line of sight needs the full LOS unit
     /// vector). dolphinRust-only forward divergence, **unset by default**.
     pub plate_motion_model: Option<PlateMotionModel>,
+    /// Remove the per-date frame plane of the temporally detrended series after the
+    /// atmospheric corrections (eo #582; `dolphin_corrections::ramp`). Per-pixel
+    /// linear rates are unchanged by construction; only the non-linear part of a
+    /// frame-wide gradient is removed. Fitted on valid pixels with temporal
+    /// coherence at least 0.7. dolphinRust-only forward divergence, **off by
+    /// default**, and omitted from serialized configs while off so existing
+    /// correction digests are unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nonlinear_ramp: bool,
 }
 
 impl Default for CorrectionOptions {
@@ -1444,6 +1458,7 @@ impl Default for CorrectionOptions {
             solid_earth_tide: false,
             max_outside_static_fraction: None,
             plate_motion_model: None,
+            nonlinear_ramp: false,
         }
     }
 }
