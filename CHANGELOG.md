@@ -7,6 +7,18 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Time-varying frame ramp removal** (eo #582). `correction_options.nonlinear_ramp` (off by
+  default; omitted from serialized configs while off, so existing correction digests are
+  unchanged) runs `dolphin_corrections::ramp::remove_nonlinear_ramp` after the atmospheric
+  corrections: the per-date plane of the temporally detrended series, fitted on valid pixels with
+  temporal coherence at least 0.7. Per-pixel linear rates are unchanged by construction. On eo's
+  Houston full-data site against 12 NGL pairs it cut the detrended InSAR-GNSS residual from 14.46
+  to 7.88 mm (T034) and 10.10 to 5.89 mm (T143), with no pair worse and the mean rate error down
+  (receipt `eo/md/reports/full-data-site-2026-11/atmos/ramp-engine.json`).
+- `dolphin-corrections` examples `station_corrections` (solid-earth tide and IONEX delay at single
+  points through the workflow's own functions) and `ramp_export` (the ramp removal on a validation
+  export), for scoring against GNSS without rerunning a stack.
+- Contract test for the solid-earth tide through the NISAR `radarGrid` LOS cube (eo #876).
 - **Raw NISAR front end** (issue #230, NISAR half). `dolphin nisar` builds the geocoded NISAR
   stack from raw L1 RSLC (`NISAR_L1_RSLC_PROVISIONAL_V1`) in Rust: windowed HTTP range reads of
   the RSLC through ASF's signed URL, native-Doppler baseband sinc interpolation (937–968 Hz

@@ -1846,6 +1846,122 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// eo #876: the tide through NISAR's native geometry — the `radarGrid` LOS cube
+    /// interpolated at the ellipsoidal DEM height, left-looking (east > 0) — equals
+    /// the direct ENU·LOS of the tidal displacement at each pixel, and is subtracted
+    /// at L-band.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn solid_earth_tide_through_the_nisar_radar_grid() {
+        let _hdf5 = hdf5_guard();
+        const GROUP: &str = "/science/LSAR/GSLC/metadata/radarGrid";
+        let (epsg, rows, cols) = (32612_u32, 3_usize, 3_usize);
+        let gt = [500_000.0, 60.0, 0.0, 4_200_000.0, 0.0, -60.0];
+        let dir = std::env::temp_dir().join(format!("dolphin-nisar-set-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let geometry = dir.join("gslc.h5");
+        let dem = dir.join("ellipsoidal_dem.tif");
+        // LOS east varies with height, so the DEM-height interpolation is exercised.
+        let heights = [-500.0_f64, 5000.0];
+        let (east_lo, east_hi, north) = (0.60_f64, 0.64_f64, -0.11_f64);
+        let step = 100.0;
+        let n = 6;
+        let x: Vec<f64> = (0..n).map(|i| gt[0] - 50.0 + i as f64 * step).collect();
+        let y: Vec<f64> = (0..n).map(|i| gt[3] + 50.0 - i as f64 * step).collect();
+        {
+            let _ = std::fs::remove_file(&geometry);
+            let file = hdf5::File::create(&geometry).unwrap();
+            let g = file.create_group(GROUP).unwrap();
+            g.new_dataset_builder()
+                .with_data(&x)
+                .create("xCoordinates")
+                .unwrap();
+            g.new_dataset_builder()
+                .with_data(&y)
+                .create("yCoordinates")
+                .unwrap();
+            g.new_dataset_builder()
+                .with_data(&heights)
+                .create("heightAboveEllipsoid")
+                .unwrap();
+            let projection = g.new_dataset::<i64>().create("projection").unwrap();
+            projection.write_scalar(&i64::from(epsg)).unwrap();
+            projection
+                .new_attr::<i64>()
+                .create("epsg_code")
+                .unwrap()
+                .write_scalar(&i64::from(epsg))
+                .unwrap();
+            let east = Array3::from_shape_fn((2, n, n), |(h, _, _)| [east_lo, east_hi][h]);
+            g.new_dataset_builder()
+                .with_data(east.view())
+                .create("losUnitVectorX")
+                .unwrap();
+            g.new_dataset_builder()
+                .with_data(Array3::from_elem((2, n, n), north).view())
+                .create("losUnitVectorY")
+                .unwrap();
+        }
+        let dem_height = 1500.0;
+        dolphin_io::write_raster(
+            &dem,
+            Array2::from_elem((rows, cols), dem_height).view(),
+            gt,
+            Some(epsg),
+            None,
+        )
+        .unwrap();
+        let utc = ["2025-12-01T12:00:00Z", "2025-12-13T00:30:00Z"]
+            .map(|s| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc());
+        let opts = CorrectionOptions {
+            solid_earth_tide: true,
+            geometry_files: vec![geometry.clone()],
+            nisar_geometry_group: Some(GROUP.into()),
+            nisar_ellipsoidal_dem_file: Some(dem.clone()),
+            acquisition_utc: utc.to_vec(),
+            ..Default::default()
+        };
+        let files = vec![PathBuf::from("gslc-a.h5"), PathBuf::from("gslc-b.h5")];
+        let wavelength = 0.238_403_545;
+        let mut disp = Array3::<f64>::zeros((1, rows, cols));
+        let layers =
+            apply_corrections(&opts, Some(wavelength), &mut disp, &files, epsg, gt, None).unwrap();
+        let tide = layers.solid_earth_tide.expect("NISAR tide layer");
+
+        let east =
+            east_lo + (east_hi - east_lo) * (dem_height - heights[0]) / (heights[1] - heights[0]);
+        let up = (1.0 - east * east - north * north).sqrt();
+        let corners = dolphin_io::grid_corner_lonlat(gt, rows, cols, epsg).unwrap();
+        let lonlat = LonLatGrid::from_corners(corners, rows, cols);
+        let meters_per_radian = -wavelength / (4.0 * std::f64::consts::PI);
+        for (t, stamp) in utc.iter().enumerate() {
+            for (row, col) in [(0, 0), (1, 2), (2, 1)] {
+                let (lon, lat) = lonlat.at(row, col);
+                let enu = dolphin_corrections::solid_earth_tide::tide_displacement_enu(
+                    stamp.naive_utc(),
+                    lon,
+                    lat,
+                    0.0,
+                );
+                let toward = enu[0] * east + enu[1] * north + enu[2] * up;
+                assert!(
+                    (tide[(t, row, col)] - toward).abs() < 1e-9,
+                    "date {t} pixel ({row},{col}): {} vs {toward}",
+                    tide[(t, row, col)]
+                );
+            }
+        }
+        let relative = &tide.index_axis(Axis(0), 1) - &tide.index_axis(Axis(0), 0);
+        assert!(
+            relative.iter().any(|v| v.abs() > 1e-3),
+            "tide differential cancelled"
+        );
+        for ((_, r, c), phase) in disp.indexed_iter() {
+            assert!((phase * meters_per_radian + relative[(r, c)]).abs() < 1e-10);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Issue #103, the default: plate motion is unset, so `apply_corrections`
     /// is a no-op on displacement and emits no plate-motion layer.
     #[test]

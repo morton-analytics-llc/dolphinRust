@@ -34,6 +34,7 @@ pub mod geometry;
 pub mod ionosphere;
 pub mod plate_motion;
 pub mod raider;
+pub mod ramp;
 pub mod solid_earth_tide;
 pub mod split_spectrum;
 pub mod troposphere;

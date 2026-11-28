@@ -131,6 +131,7 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "correction_options.solid_earth_tide",
     "correction_options.max_outside_static_fraction",
     "correction_options.plate_motion_model",
+    "correction_options.nonlinear_ramp",
     "output_options.strides",
     "output_options.epsg",
     "output_options.bounds",
@@ -500,6 +501,7 @@ fn audit_corrections(value: CorrectionOptions, paths: &mut Vec<&'static str>) {
             solid_earth_tide,
             max_outside_static_fraction,
             plate_motion_model,
+            nonlinear_ramp,
         ]
     );
     let _ = (
@@ -516,6 +518,7 @@ fn audit_corrections(value: CorrectionOptions, paths: &mut Vec<&'static str>) {
         solid_earth_tide,
         max_outside_static_fraction,
         plate_motion_model,
+        nonlinear_ramp,
     );
 }
 
