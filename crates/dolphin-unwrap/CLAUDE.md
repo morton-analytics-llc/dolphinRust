@@ -22,5 +22,9 @@ ships its own unwrapper and only falls back to a subprocess on request.
 - SNAPHU is **not** a hard dependency — it is required only when `unwrap_method` selects
   `snaphu` or `tophu`. Fail fast, with the method named, if a selected backend's binary is
   absent; never silently substitute another backend.
+- Native edge costs are directed: `+1`/`-1` cycle costs are the first-unit marginal of a
+  Gaussian misfit about the 7×7 box-mean wrapped slope, weighted by CRLB precision `γ²/(1−γ²)`
+  (#149). A coherence-only cost misroutes cuts through steep coherent slopes. Whirlwind's
+  per-edge-constant Carballo cost measured worse in this solver.
 - Seam tie-breaks must be deterministic (no `HashMap` iteration order) — non-determinism here
   produced a one-fringe slip that failed the GNSS gate on 2026-07-14.
