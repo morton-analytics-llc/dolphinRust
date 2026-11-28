@@ -264,6 +264,15 @@ All notable changes to dolphinRust are documented here. The format follows
   are unchanged with the term unset.
 
 ### Changed
+- **Native unwrapper cost sees the phase gradient** (issue #149). Each edge now has its own
+  `+1` and `-1` cycle cost: the first-unit marginal of the smooth (Gaussian) cost about the 7×7
+  box-mean wrapped slope, weighted by the existing CRLB precision `γ²/(1−γ²)`. Before, both
+  directions cost the same, set by coherence alone. On uniform-coherence ramps the old cost
+  misrouted cuts through coherent steep slopes (0.38% of pixels wrong at 2 rad/px, γ 0.5, L4;
+  72% at 2.5 rad/px, γ 0.7, L1); the new cost is ≤ 0.025% (contract
+  `native_gradient_cost_contract`). Native-vs-SNAPHU disagreement on the committed dense CI scene
+  goes from 0.0043% to 0%. Whirlwind's Carballo/Touzi cost was measured in the native solver and
+  rejected: it left steep ramps at 0.09–3% and was worse than the old cost on the dense scenes.
 - **NISAR staging geocodes in tiles** (issue #251). `geocode_band` locates, windows and
   samples the output grid in 1024 × 1024 tiles, each with its own RSLC read window. On
   T091A-F026 2026-10-06 (A+B, HH, ionosphere on) peak RSS drops from 1.81 GB to 0.92 GB and the
