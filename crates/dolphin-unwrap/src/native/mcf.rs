@@ -11,7 +11,7 @@
 
 use ndarray::{Array2, ArrayView2};
 
-use super::cost::edge_costs;
+use super::cost::{edge_costs, DirectedCosts};
 use super::simplex::MinCostFlow;
 use super::CostMode;
 
@@ -30,7 +30,7 @@ pub fn solve(
     if res.iter().all(|&r| r == 0) {
         return None;
     }
-    let (wx, wy) = edge_costs(corr, mode);
+    let (wx, wy) = edge_costs(ax, ay, corr, mode);
     let (rows, cols) = (ax.dim().0, ay.dim().1); // pixel grid
     let mut grid = Grid::build(rows, cols, &res, &wx, &wy);
     let flows = grid
@@ -72,8 +72,8 @@ impl Grid {
         rows: usize,
         cols: usize,
         res: &Array2<i32>,
-        wx: &Array2<i64>,
-        wy: &Array2<i64>,
+        wx: &DirectedCosts,
+        wy: &DirectedCosts,
     ) -> Self {
         let ground = (rows - 1) * (cols - 1);
         let cap = res.iter().map(|&r| r.unsigned_abs() as i64).sum::<i64>() + 1;
@@ -96,32 +96,35 @@ impl Grid {
 
     /// Horizontal dual arcs: positive `k` flows from the face above the edge to
     /// the face below (or ground on the boundary), so `curl(k) = -residue`.
-    fn add_x_edges(&mut self, rows: usize, cols: usize, wx: &Array2<i64>, cap: i64) {
+    fn add_x_edges(&mut self, rows: usize, cols: usize, wx: &DirectedCosts, cap: i64) {
         let ground = (rows - 1) * (cols - 1);
         let face = |i: usize, j: usize| i * (cols - 1) + j;
-        for ((i, j), &w) in wx.indexed_iter() {
+        for ((i, j), &plus) in wx.plus.indexed_iter() {
             let upper = if i == 0 { ground } else { face(i - 1, j) };
             let lower = if i == rows - 1 { ground } else { face(i, j) };
-            self.dual_arc(upper, lower, w, cap, KVar::X(i, j));
+            let costs = (plus, wx.minus[(i, j)]);
+            self.dual_arc(upper, lower, costs, cap, KVar::X(i, j));
         }
     }
 
     /// Vertical dual arcs: positive `k` flows from the face right of the edge to
     /// the face left (or ground on the boundary).
-    fn add_y_edges(&mut self, rows: usize, cols: usize, wy: &Array2<i64>, cap: i64) {
+    fn add_y_edges(&mut self, rows: usize, cols: usize, wy: &DirectedCosts, cap: i64) {
         let ground = (rows - 1) * (cols - 1);
         let face = |i: usize, j: usize| i * (cols - 1) + j;
-        for ((i, j), &w) in wy.indexed_iter() {
+        for ((i, j), &plus) in wy.plus.indexed_iter() {
             let left = if j == 0 { ground } else { face(i, j - 1) };
             let right = if j == cols - 1 { ground } else { face(i, j) };
-            self.dual_arc(right, left, w, cap, KVar::Y(i, j));
+            let costs = (plus, wy.minus[(i, j)]);
+            self.dual_arc(right, left, costs, cap, KVar::Y(i, j));
         }
     }
 
-    /// A bidirectional dual edge `u <-> v` of cost `w`; `k = flow(u->v) - flow(v->u)`.
-    fn dual_arc(&mut self, u: usize, v: usize, w: i64, cap: i64, k: KVar) {
-        let fwd = self.mcf.add_arc(u, v, w, cap);
-        let bwd = self.mcf.add_arc(v, u, w, cap);
+    /// A bidirectional dual edge `u <-> v` with costs `(plus, minus)` of a
+    /// `+1` / `-1` correction; `k = flow(u->v) - flow(v->u)`.
+    fn dual_arc(&mut self, u: usize, v: usize, (plus, minus): (i64, i64), cap: i64, k: KVar) {
+        let fwd = self.mcf.add_arc(u, v, plus, cap);
+        let bwd = self.mcf.add_arc(v, u, minus, cap);
         self.handles.push((k, fwd, bwd));
     }
 

@@ -43,7 +43,7 @@ fn ns_matches_ssp_optimal_cost() {
         if res.iter().all(|&r| r == 0) {
             continue;
         }
-        let (wx, wy) = edge_costs(corr.view(), CostMode::Smooth);
+        let (wx, wy) = edge_costs(&ax, &ay, corr.view(), CostMode::Smooth);
 
         let (kx, ky) = solve(&ax, &ay, corr.view(), CostMode::Smooth).expect("residues present");
         let ns_cost = flow_cost(&kx, &ky, &wx, &wy);
@@ -74,7 +74,7 @@ fn network_simplex_outpaces_ssp_reference() {
     let res = residues(&ax, &ay);
     let n_res = res.iter().filter(|&&r| r != 0).count();
     assert!(n_res > 250, "need a residue-dense instance, got {n_res}");
-    let (wx, wy) = edge_costs(corr.view(), CostMode::Smooth);
+    let (wx, wy) = edge_costs(&ax, &ay, corr.view(), CostMode::Smooth);
 
     let t = Instant::now();
     let ssp_cost = ssp_ref::optimal_cost(&res, &wx, &wy);
@@ -91,11 +91,21 @@ fn network_simplex_outpaces_ssp_reference() {
     );
 }
 
-/// Total routing cost `sum w * |k|`, the objective both solvers minimize.
-fn flow_cost(kx: &Array2<f64>, ky: &Array2<f64>, wx: &Array2<i64>, wy: &Array2<i64>) -> i64 {
-    let cx: i64 = kx.iter().zip(wx).map(|(&k, &w)| (k.abs() as i64) * w).sum();
-    let cy: i64 = ky.iter().zip(wy).map(|(&k, &w)| (k.abs() as i64) * w).sum();
-    cx + cy
+/// Total routing cost: each edge pays its `plus` cost per `+1` cycle and its
+/// `minus` cost per `-1` cycle — the objective both solvers minimize.
+fn flow_cost(kx: &Array2<f64>, ky: &Array2<f64>, wx: &DirectedCosts, wy: &DirectedCosts) -> i64 {
+    directed_cost(kx, wx) + directed_cost(ky, wy)
+}
+
+fn directed_cost(k: &Array2<f64>, w: &DirectedCosts) -> i64 {
+    k.iter()
+        .zip(&w.plus)
+        .zip(&w.minus)
+        .map(|((&k, &plus), &minus)| match k >= 0.0 {
+            true => k as i64 * plus,
+            false => -k as i64 * minus,
+        })
+        .sum()
 }
 
 /// A noisy wrapped-gradient field + correlation seeded reproducibly. Steep
@@ -119,10 +129,11 @@ fn random_field(seed: u64, rows: usize, cols: usize) -> (Array2<f64>, Array2<f64
 /// Reference successive-shortest-paths MCF (the prior production solver), kept
 /// only as a known-optimal oracle for the network-simplex cross-check.
 mod ssp_ref {
+    use super::DirectedCosts;
     use ndarray::Array2;
 
-    /// Optimal total cost `sum w*|k|` for the residue field, by SSP min-cost flow.
-    pub fn optimal_cost(res: &Array2<i32>, wx: &Array2<i64>, wy: &Array2<i64>) -> i64 {
+    /// Optimal total directed cost for the residue field, by SSP min-cost flow.
+    pub fn optimal_cost(res: &Array2<i32>, wx: &DirectedCosts, wy: &DirectedCosts) -> i64 {
         let (rf, cf) = res.dim();
         let (rows, cols) = (rf + 1, cf + 1);
         let mut net = Network::new(rows, cols, res);
@@ -141,7 +152,7 @@ mod ssp_ref {
     struct Network {
         edges: Vec<Edge>,
         adj: Vec<Vec<usize>>,
-        unit_cost: Vec<(usize, i64)>,
+        unit_cost: Vec<(usize, i64, i64)>,
         source: usize,
         sink: usize,
         big: i64,
@@ -202,35 +213,39 @@ mod ssp_ref {
             self.adj[v].push(b);
         }
 
-        fn add_edges(&mut self, rows: usize, cols: usize, wx: &Array2<i64>, wy: &Array2<i64>) {
+        fn add_edges(&mut self, rows: usize, cols: usize, wx: &DirectedCosts, wy: &DirectedCosts) {
             let ground = (rows - 1) * (cols - 1);
             let face = |i: usize, j: usize| i * (cols - 1) + j;
-            for ((i, j), &w) in wx.indexed_iter() {
+            for ((i, j), &plus) in wx.plus.indexed_iter() {
                 let upper = if i == 0 { ground } else { face(i - 1, j) };
                 let lower = if i == rows - 1 { ground } else { face(i, j) };
-                self.dual_edge(upper, lower, w);
+                self.dual_edge(upper, lower, (plus, wx.minus[(i, j)]));
             }
-            for ((i, j), &w) in wy.indexed_iter() {
+            for ((i, j), &plus) in wy.plus.indexed_iter() {
                 let left = if j == 0 { ground } else { face(i, j - 1) };
                 let right = if j == cols - 1 { ground } else { face(i, j) };
-                self.dual_edge(right, left, w);
+                self.dual_edge(right, left, (plus, wy.minus[(i, j)]));
             }
         }
 
-        fn dual_edge(&mut self, u: usize, v: usize, cost: i64) {
+        fn dual_edge(&mut self, u: usize, v: usize, (plus, minus): (i64, i64)) {
             let fwd = self.edges.len();
-            self.link(u, v, self.big, cost);
-            self.link(v, u, self.big, cost);
-            self.unit_cost.push((fwd, cost));
+            self.link(u, v, self.big, plus);
+            self.link(v, u, self.big, minus);
+            self.unit_cost.push((fwd, plus, minus));
         }
 
-        /// Total routed cost `sum cost*|net flow|` over the dual edges.
+        /// Total routed cost over the dual edges: `plus` per unit of positive
+        /// net flow, `minus` per unit of negative net flow.
         fn total_cost(&self) -> i64 {
             self.unit_cost
                 .iter()
-                .map(|&(fwd, cost)| {
+                .map(|&(fwd, plus, minus)| {
                     let net = self.edges[fwd].flow - self.edges[fwd + 2].flow;
-                    net.abs() * cost
+                    match net >= 0 {
+                        true => net * plus,
+                        false => -net * minus,
+                    }
                 })
                 .sum()
         }
