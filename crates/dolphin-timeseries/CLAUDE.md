@@ -20,6 +20,14 @@
   unit-capacity circulation dual. Corrects a pixel only when the optimum is unique; ties are
   left for the gate. Junction offsets in the linked phase cancel in every loop, so closure
   only ever sees per-interferogram unwrap errors. Off by default, requires the gate.
+- **Integer LAD with shared-threshold rounding (`integer_ambiguities.rs`, issue #178)** —
+  port of dolphin v0.42.8 `invert_stack_l1_integer` (PR #743): inputs are *integer cycle*
+  edge observations `round((u − Aθ)/2π)`, not radians. Continuous L1/ADMM, then
+  `floor(x + t)` with one threshold `t` shared by every date and the zero reference; the best
+  `t` never increases the LAD objective (each edge's mean over `t` equals its continuous
+  value). Rejects disconnected graphs, malformed rows and non-integer observations with
+  `IntegerAmbiguityError`. Array API only — not wired into the workflow, which keeps the
+  continuous `invert_stack_l1` unchanged. The fixed ADMM budget certifies nothing.
 
 - **Velocity time-function terms (`velocity_model.rs`, issues #22, #102)** — an annual
   sinusoid, configured Heaviside steps, and/or exponential relaxations

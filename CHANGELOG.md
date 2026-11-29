@@ -7,6 +7,12 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Opt-in integer LAD inversion** (issue #178). `dolphin_timeseries::invert_stack_l1_integer`
+  ports dolphin v0.42.8's shared-threshold rounding (PR #743): integer-cycle edge observations
+  are solved with the existing L1/ADMM, then every date is rounded with one common threshold,
+  which never increases the LAD objective. Array API only; the displacement workflow and
+  `invert_stack_l1` are unchanged. Matches dolphin's `_round_ambiguities` on 250 random cases
+  (identical roundings, objective difference 0).
 - **Time-varying frame ramp removal** (eo #582). `correction_options.nonlinear_ramp` (off by
   default; omitted from serialized configs while off, so existing correction digests are
   unchanged) runs `dolphin_corrections::ramp::remove_nonlinear_ramp` after the atmospheric

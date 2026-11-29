@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 pub mod cycle_steps;
+pub mod integer_ambiguities;
 pub mod inversion;
 pub mod loop_closure;
 pub mod loop_correction;
@@ -21,6 +22,9 @@ pub use cycle_steps::{
     detect_cycle_steps, detect_cycle_steps_with_junctions, neighbourhood_residuals,
     CycleStepDateSummary, CycleStepDetection, DEFAULT_CYCLE_STEP_HALF_WINDOW,
     DEFAULT_CYCLE_STEP_TOLERANCE_CYCLES, JUNCTION_SUPPORT_LOOK_RADII, MIN_CYCLE_STEP_NEIGHBOURS,
+};
+pub use integer_ambiguities::{
+    invert_stack_l1_integer, round_ambiguities, IntegerAmbiguityError, IntegerL1Output,
 };
 pub use inversion::{
     estimate_velocity, estimate_velocity_with_diagnostics, estimate_velocity_with_precisions,
