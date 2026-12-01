@@ -202,7 +202,7 @@ Entry format:
 - **Source**: competitive (isce-framework/isce3, release `R05.03.0`/`v0.25.18`, 2026-09-24,
   verified against the releases page: PR #288 "Support multiple preprocessing mask types for
   unwrap", alongside PR #367 adding a native whirlwind unwrap backend in the same release)
-- **Issue**: #187 (enhancement-labeled, NOT backlog-ready)
+- **Issue**: #267 (enhancement-labeled, NOT backlog-ready)
 - **Re-entry gate**: PR #288's actual diff is read (release notes give only the PR title, not
   the mask-type list or dispatch mechanics) to confirm ISCE3's pre-unwrap masking is genuinely
   richer than dolphinRust's current masking (every `UnwrapBackend` gates on a single
@@ -218,7 +218,7 @@ Entry format:
 - **Source**: competitive (comet-licsar/LiCSBAS releases `v1.16`/`v1.17`, read directly:
   automatic or user-specified earthquake-date lookup via an optional `comcat` extra, feeding
   a per-pixel step offset or interferogram nulling at the inversion step)
-- **Issue**: #188 (enhancement-labeled, NOT backlog-ready)
+- **Issue**: #268 (enhancement-labeled, NOT backlog-ready)
 - **Re-entry gate**: a production run shows manually supplying `timeseries_options.
   velocity_step_dates` (shipped, issue #22) is a practical operational bottleneck — e.g. a
   frame-automation path where no human reviews the config per run before a coseismic event.
@@ -234,7 +234,7 @@ Entry format:
 - **Source**: researcher (arXiv:2611.20125, "Spatial phase coherence and its applications to
   masking and adaptive neighborhood sizing in multitemporal InSAR", found 2026-11; only
   title/abstract-fragment snippets read — direct arXiv fetch was DNS-blocked this run)
-- **Issue**: #189 (enhancement-labeled, NOT backlog-ready)
+- **Issue**: #269 (enhancement-labeled, NOT backlog-ready)
 - **Re-entry gate**: the full paper is read (unread this run) to confirm the actual method and
   validation, **and** a production AOI shows `dolphin-shp`'s fixed-size GLRT/KS/Rect windows
   (plus still-deferred D20 Gaussian) producing PS/DS density or clustering issues an
