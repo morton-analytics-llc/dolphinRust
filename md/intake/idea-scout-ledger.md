@@ -51,17 +51,6 @@ Entry format:
   shortfall — neither has happened yet. No new issue opened; re-check at the next
   scheduled run once NISAR validation work (if any) produces a residual measurement.
 
-### D7 — NISAR azimuth-block splitting for parallel full-frame processing
-- **Source**: researcher (isce-framework/dolphin PR #717 + #723, merged 2026-06, unreleased on `main`)
-- **Issue**: #105 (enhancement-labeled, NOT backlog-ready)
-- **Re-entry gate**: a real full-frame NISAR GSLC processing case exists (validation
-  harness or GroundPulse NISAR integration) where single-block wall-clock or memory is
-  measured as an actual bottleneck.
-- **Design sketch**: azimuth-block-splitting pass ahead of the existing burst-pool
-  dispatch in `dolphin-workflows`, matching dolphin's halo computation, plus a
-  compressed-SLC/output stitcher for block boundaries.
-- **Added**: 2026-09-01 by scheduled scout run
-
 ### D8 — COFI-PL sequential covariance-fitting phase linking (third estimator)
 - **Source**: researcher (El Hajjar et al., arXiv:2502.09248 / arXiv:2403.08646)
 - **Issue**: #106
@@ -166,30 +155,6 @@ Entry format:
   fixture first (the paper's own closed-form bounds).
 - **Added**: 2026-10-01 by scheduled scout run
 
-### D16 — spurt-style joint spatiotemporal (3D) unwrapping
-- **Source**: competitive (isce-framework/spurt) + inbound (issue #138 production evidence)
-- **Issue**: #146 — high bar, needs a design review, do not commit without the gate
-- **Re-entry gate**: a design review weighing (a) whether issue #139's loop-closure
-  integer-correction approach, once built and measured on the Houston stack, closes
-  enough of its 79.3%-rejection gap on its own, against (b) the complexity of a
-  clean-room joint spatiotemporal solver (comparable effort to the native MCF unwrapper
-  build) and how it fits the existing `UnwrapBackend` trait seam.
-- **Design sketch**: none yet — needs the design review; the trait seam
-  ("3D-unwrap-ready dispatch interface," v1.4.0) already exists unused.
-- **Added**: 2026-10-01 by scheduled scout run
-
-### D17 — GPU-accelerated unwrap solve
-- **Source**: competitive (PyGMTSAR) + inbound (issue #104 bottleneck measurement)
-- **Issue**: #147
-- **Re-entry gate**: a feasibility spike reads PyGMTSAR's actual unwrap algorithm (not
-  just its benchmark numbers) and assesses whether dolphinRust's network-simplex MCF, or
-  an alternative GPU-amenable formulation, could realize a comparable win without
-  regressing `native_tiling_contract.rs`/`native_dense_parity.rs`.
-- **Design sketch**: none yet — feasibility unconfirmed; network-simplex/MCF is a
-  graph-structured, largely sequential algorithm family, unlike the embarrassingly
-  parallel per-pixel covariance/EVD/EMI kernels the existing GPU backend already covers.
-- **Added**: 2026-10-01 by scheduled scout run
-
 ### D18 — StaMPS-style iterative PS-selection refinement and proximity weeding
 - **Source**: competitive (StaMPS)
 - **Issue**: #148
@@ -199,20 +164,6 @@ Entry format:
 - **Design sketch**: optional iterative refinement pass in `dolphin-ps` gated by a new
   `ps_options` flag — relaxed D_A start, phase-stability tightening, spatial-proximity
   weeding on the final candidate set.
-- **Added**: 2026-10-01 by scheduled scout run
-
-### D19 — Richer edge-cost model for the native unwrapper (joint phase-gradient + coherence)
-- **Source**: researcher + competitive, independently (Whirlwind / ISCE3, Huang et al.,
-  arXiv:2609.36267)
-- **Issue**: #149
-- **Re-entry gate**: (a) the full paper is read (this run only had abstract/summary —
-  arxiv.org direct fetch was proxy-blocked) to extract the exact cost formula, **and**
-  (b) a real residue-dense scene shows the current CRLB-only cost model
-  (`native/cost.rs`) producing branch cuts that visibly misroute through
-  high-phase-gradient-but-still-coherent regions.
-- **Design sketch**: none yet — gated on reading the paper in full. Note: Whirlwind's
-  *solver* (SSP) is not of interest — dolphinRust's network-simplex already beats SSP
-  in-house; only its edge-cost formulation is.
 - **Added**: 2026-10-01 by scheduled scout run
 
 ### D20 — Gaussian-weighted multilook SHP method with ENL quality metric
@@ -247,7 +198,73 @@ Entry format:
   output when disabled.
 - **Added**: 2026-11-01 by scheduled scout run
 
+### D22 — ISCE3 unwrap preprocessing: multiple mask types (isce-framework/isce3 PR #288)
+- **Source**: competitive (isce-framework/isce3, release `R05.03.0`/`v0.25.18`, 2026-09-24,
+  verified against the releases page: PR #288 "Support multiple preprocessing mask types for
+  unwrap", alongside PR #367 adding a native whirlwind unwrap backend in the same release)
+- **Issue**: #187 (enhancement-labeled, NOT backlog-ready)
+- **Re-entry gate**: PR #288's actual diff is read (release notes give only the PR title, not
+  the mask-type list or dispatch mechanics) to confirm ISCE3's pre-unwrap masking is genuinely
+  richer than dolphinRust's current masking (every `UnwrapBackend` gates on a single
+  correlation threshold; the separate `unwrap_options.run_interpolation` pre-unwrap stage
+  masks on similarity-or-correlation but is a distinct code path, not an unwrap-backend mask
+  type), **and** a production AOI shows a concrete case the single mask type mishandles.
+- **Design sketch**: none yet — gated on reading the PR. Note this is a different axis from
+  D19 (closed/shipped edge-*cost* model, #149): this is pre-unwrap *masking*, not the MCF
+  solver's edge weighting.
+- **Added**: 2026-12-01 by scheduled scout run
+
+### D23 — Automatic earthquake-offset date detection (USGS ComCat) for the velocity step term
+- **Source**: competitive (comet-licsar/LiCSBAS releases `v1.16`/`v1.17`, read directly:
+  automatic or user-specified earthquake-date lookup via an optional `comcat` extra, feeding
+  a per-pixel step offset or interferogram nulling at the inversion step)
+- **Issue**: #188 (enhancement-labeled, NOT backlog-ready)
+- **Re-entry gate**: a production run shows manually supplying `timeseries_options.
+  velocity_step_dates` (shipped, issue #22) is a practical operational bottleneck — e.g. a
+  frame-automation path where no human reviews the config per run before a coseismic event.
+  Note dolphinRust's step term already handles the *math* once given a date (#22); the gap is
+  narrower than #22's — only the date-sourcing step is missing, not the estimator.
+- **Design sketch**: none yet — candidate shape is a USGS ComCat/earthquake-catalog lookup
+  feeding `velocity_step_dates` automatically given the AOI bounding box and acquisition date
+  range, upstream of the existing joint WLS fit; no changes needed inside `velocity_model.rs`
+  itself.
+- **Added**: 2026-12-01 by scheduled scout run
+
+### D24 — Adaptive-neighborhood SHP sizing via a spatial phase coherence statistic
+- **Source**: researcher (arXiv:2611.20125, "Spatial phase coherence and its applications to
+  masking and adaptive neighborhood sizing in multitemporal InSAR", found 2026-11; only
+  title/abstract-fragment snippets read — direct arXiv fetch was DNS-blocked this run)
+- **Issue**: #189 (enhancement-labeled, NOT backlog-ready)
+- **Re-entry gate**: the full paper is read (unread this run) to confirm the actual method and
+  validation, **and** a production AOI shows `dolphin-shp`'s fixed-size GLRT/KS/Rect windows
+  (plus still-deferred D20 Gaussian) producing PS/DS density or clustering issues an
+  adaptively-sized neighborhood would plausibly fix (same evidentiary shape as D11/D18/D20).
+- **Design sketch**: none yet — gated on reading the paper in full. Distinct axis from D11
+  (different *test distribution*, same fixed window) and D18 (iterative *refinement* of a
+  fixed-size candidate set) — this is adaptive window *sizing* itself, from a per-pixel
+  coherence statistic.
+- **Added**: 2026-12-01 by scheduled scout run
+
 ## SHIPPED
+
+### D19 — Richer edge-cost model for the native unwrapper (joint phase-gradient + coherence)
+- **Source**: researcher + competitive, independently (Whirlwind / ISCE3, Huang et al.,
+  arXiv:2609.36267)
+- **Issue**: #149
+- **Gate result**: the full paper was read; gate (a) met. Gate (b) confirmed on the dense
+  synthetic/real goldens: the old coherence-only cost misrouted cuts through coherent steep
+  slopes (0.38–72% wrong depending on gradient/coherence), and a per-edge `+1`/`-1` first-unit
+  marginal of the smooth (Gaussian) cost about the 7×7 box-mean wrapped slope, weighted by the
+  existing CRLB precision, brought disagreement to ≤0.025% (contract
+  `native_gradient_cost_contract`) and the committed dense CI scene to 0%.
+- **Design sketch**: as sketched — new edge-cost term in `dolphin-unwrap/src/native/cost.rs`,
+  combined multiplicatively with the existing CRLB-precision weight; Whirlwind's own
+  Carballo/Touzi cost was measured and rejected (worse on the dense scenes) — only the
+  phase-gradient *axis* of the idea was adopted, not Whirlwind's specific formula.
+- **Added**: 2026-10-01 by scheduled scout run
+- **Shipped**: 2026-11-28 by manual contract-first implementation (issue #149 closed
+  completed; `fix(unwrap): native MCF edge cost sees the phase gradient (#149)`, `9b981a1`,
+  PR #260)
 
 ### D6 — Expose orbit ephemeris class (POE/RESORB) for processing provenance
 - **Source**: inbound (cross-repo signal, `../eo`#483 — Table 5 processing-provenance audit)
@@ -300,6 +317,75 @@ Entry format:
 - **Shipped**: 2026-07-21 by manual contract-first implementation
 
 ## OUT OF SCOPE
+
+### D7 — NISAR azimuth-block splitting for parallel full-frame processing
+- **Source**: researcher (isce-framework/dolphin PR #717 + #723, merged 2026-06)
+- **Issue**: #105 (closed 2026-11-23, `not_planned`)
+- **Disposition**: the gap dolphin's PR fixes (a Python `ProcessPoolExecutor` dispatching by
+  burst, so a burst-less NISAR frame ran single-worker) does not exist in dolphinRust.
+  dolphinRust parallelizes inside each kernel over output pixels via rayon
+  (`covariance.rs`, `fused.rs`, `estimator.rs`, `glrt.rs`, `dolphin-ps/src/lib.rs`), so a
+  single NISAR spatial group already gets full core-level parallelism; and every burst
+  (NISAR frame included) is already split into memory-bounded, haloed tiles
+  (`phase_link_tiled_impl`/`tiling::plan_tiles`) stitched bit-for-bit. Confirmed by running
+  `tiled_phase_link_is_bit_identical_to_whole_burst` and the tiling tests on `main`.
+- **Re-entry gate** (unchanged, still open): a real full-frame NISAR GSLC processing case
+  exists (validation harness or GroundPulse NISAR integration) where single-block wall-clock
+  or memory is measured as an actual bottleneck despite the existing tiling.
+- **Added**: 2026-09-01 by scheduled scout run
+- **Closed**: 2026-11-23 by backlog-runner gate check (workflow run 45171369756)
+- **Reconciled**: 2026-12-01 scheduled scout run (ledger still listed this as DEFERRED
+  after the backlog runner had already closed it)
+
+### D16 — spurt-style joint spatiotemporal (3D) unwrapping
+- **Source**: competitive (isce-framework/spurt) + inbound (issue #138 production evidence)
+- **Issue**: #146 (closed 2026-11-28, `completed`)
+- **Disposition**: design review done (`md/research/unwrap-spurt-3d-2026-10.md`,
+  merged in PR #256). Conclusion: **DEFER, do not build.** spurt is sparse-point EMCF
+  (Pepe & Lanari 2006), not a joint Hooper & Zebker solve, and underperforms a plain 2D
+  unwrapper on GNSS agreement in its own published head-to-head (arXiv:2609.36267 Table
+  III: 37/103 stations at r=0.77 vs. 101/103 at r=0.93 for 2D). The review's reopen
+  condition 1 (#142's loop-closure correction lands and Houston frame-rejection is still
+  >20%) was re-checked this cycle and **did not hold**: #142 landed in PR #180
+  (`a46abbf`); on the real Houston T034-071054-IW3 crop the valid fraction is 0.904 with no
+  gate, 0.823 with the gate alone, and 0.893 with gate+correction — a residual loss of
+  ~1.1 points, far under the 20% threshold.
+- **Re-entry gate** (unchanged, still open): all three conditions in the design review's
+  "Reopen when" list — condition 1 now confirmed unmet; conditions 2–3 (component-interior
+  failure analysis; a dense-grid EMCF/spurt prototype beating #142-corrected per-pair
+  results on GNSS agreement) remain unevaluated.
+- **Added**: 2026-10-01 by scheduled scout run
+- **Closed**: 2026-11-28 by backlog-runner gate check (workflow run 46086610089)
+- **Reconciled**: 2026-12-01 scheduled scout run
+
+### D17 — GPU-accelerated unwrap solve
+- **Source**: competitive (PyGMTSAR) + inbound (issue #104 bottleneck measurement)
+- **Issue**: #147 (closed 2026-11-28, `completed`)
+- **Disposition**: feasibility spike done (`md/research/unwrap-gpu-solve-2026-10.md`,
+  merged in PR #256). Conclusion: **REJECT the GPU solve.** PyGMTSAR itself unwraps with
+  SNAPHU; its successor InSAR.dev's GPU unwrapper (`irls_unwrap_2d`) is IRLS/DCT-CG, a
+  continuous relaxation not congruent mod 2π (not a comparable algorithm family to MCF), and
+  is under a non-commercial license. A CPU profile put the MCF solve at ~97% of native
+  unwrap CPU with no SIMT mapping (network simplex's pivots are sequentially dependent), so
+  moving every data-parallel part to GPU caps the gain at ~1.09× for the unwrap stage. Both
+  recommended CPU-solver arms from the doc have since shipped: Arm A (thread/depth arrays in
+  `simplex.rs`, issue #161) and Arm B (`WhirlwindBackend`, issue #169, 5.1–6.3× lower CPU at
+  matched accuracy).
+- **Re-entry gate** (unchanged, still open): the data-parallel share of unwrap CPU exceeds
+  ~30% post-Arm-A/B (not re-measured since #161/#169 landed), **or** a published
+  *congruent* GPU MCF/SSP unwrapper appears under a commercially usable license with SNAPHU
+  per-component parity reported.
+- **New evidence (2026-12-01 scheduled scout run, does not meet the gate)**: Remote Sensing
+  18(11):1801, "FAUST-ADMM" (doi:10.3390/rs18111801) reports a GPU weighted-L1/ADMM
+  unwrapper, 99.7% pixel agreement with SNAPHU on a real Sentinel-1 scene, 10–100× claimed
+  speedups. This is the kind of "alternative GPU-amenable formulation" the gate's first
+  clause anticipates, but it is ADMM/continuous-relaxation like the already-rejected IRLS
+  path, not an MCF/SSP formulation, and its congruence-mod-2π property and exact publication
+  date are both unconfirmed from search snippets alone. Logged for whoever next evaluates
+  this gate; does not reopen it on its own.
+- **Added**: 2026-10-01 by scheduled scout run
+- **Closed**: 2026-11-28 by backlog-runner gate check (workflow run — see PR #256 discussion)
+- **Reconciled**: 2026-12-01 scheduled scout run
 
 ### D4 — Possible output-grid geometry ambiguity under asymmetric strides
 - **Source**: inbound (cross-repo signal, `../eo`#277 — P1 production incident, unconfirmed hypothesis)
