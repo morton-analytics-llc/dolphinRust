@@ -34,8 +34,10 @@ modelling + raster subtraction, no solver.
   Contract fixture: `tests/fixtures/IGS0OPSFIN_20230010000_01D_02H_GIM.maps01_13.INX`
   (two genuine IGS GIM maps; its COMMENT records list the source lines kept).
 
-- **Troposphere (non-dispersive).** Same delay in meters for L- and C-band. Primary
-  source: the public OPERA L4 tropospheric netCDF (DISP-S1-aligned), read via GDAL's
+- **Troposphere (non-dispersive).** Same delay in meters for L- and C-band. GroundPulse
+  policy (settled 2026-11-03): serve uncorrected by default; HRRR via RAiDER primary, OPERA
+  TROPO (HRES) backup; adopt per site only when it beats uncorrected against GNSS. Code path
+  for the OPERA product: the public OPERA L4 tropospheric netCDF (DISP-S1-aligned), read via GDAL's
   `NETCDF:` driver and resampled onto the frame grid — `resample_bilinear` when the
   product shares the frame CRS, `warp_to_frame` (GDAL bilinear `reproject`) when it
   differs (the global EPSG:4326 L4 product → a UTM frame). The L4 grid carries no CRS
@@ -64,8 +66,8 @@ modelling + raster subtraction, no solver.
   (it dominates otherwise: 153 s → 13 s on a 9.7 Mpx × 13-date frame). Ocean tidal loading
   is **not** modelled.
 
-- **Per-pixel LOS geometry (`geometry.rs`).** Ingests the OPERA **CSLC-S1-STATIC** companion
-  product's ground→sensor LOS unit-vector components (`/data/los_east`, `/data/los_north`, f32,
+- **Per-pixel LOS geometry (`geometry.rs`).** Ingests the **CSLC-S1-STATIC**-layout layers
+  (built in-house by `dolphin-l1::static_layers` in production) — ground→sensor LOS unit-vector components (`/data/los_east`, `/data/los_north`, f32,
   read by `dolphin-io::read_los_layers`) and resolves them onto the frame grid, replacing the
   scalar `incidence_angle_deg` when supplied. `up = +sqrt(max(0, 1−e²−n²))`, ellipsoidal
   incidence `= acos(up)·180/π` (character-identical to dolphin `atmosphere/ionosphere.py`; this
