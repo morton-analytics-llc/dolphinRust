@@ -1680,15 +1680,19 @@ fn apply_loop_closure_qc(
         DEFAULT_CLOSURE_TOLERANCE_CYCLES,
     )?;
     qc.correction = correction;
-    let masked = qc.bad_loop_count.iter().filter(|&&n| n > 0.0).count();
+    let failed = qc.failed_mask().iter().filter(|&&bad| bad).count();
+    let masked = qc.masked_pixel_mask().iter().filter(|&&bad| bad).count();
+    let masked_interferogram_values = qc.masked_interferograms.iter().filter(|&&m| m).count();
     tracing::info!(
         stage = "loop_closure",
+        failed_loop_pixels = failed,
         masked_pixels = masked,
+        masked_interferogram_values,
         pixels = qc.bad_loop_count.len(),
         unjudged_small_triple_pixels = qc.unjudged_small_triple_pixels,
         small_root_triples = qc.small_root_triples,
         min_root_pixels = dolphin_timeseries::MIN_ROOT_PIXELS,
-        "masked pixels whose unwrapped loops did not close"
+        "blanked the interferograms failed loops were attributed to; masked pixels whose failures could not be attributed"
     );
     mask_failed_loops(dphi_rad, &qc);
     Ok(Some(qc))
@@ -2065,7 +2069,7 @@ fn emit_displacement(
     let closure_masked = spatial
         .loop_closure
         .as_ref()
-        .map(|qc| qc.failed_mask().iter().filter(|&&bad| bad).count());
+        .map(|qc| qc.masked_pixel_mask().iter().filter(|&&bad| bad).count());
     let closure_correction = spatial
         .loop_closure
         .as_ref()
@@ -2818,6 +2822,7 @@ impl SpatialProducts {
             qc.bad_loop_count = trim2(&qc.bad_loop_count, target);
             qc.evaluable_loop_count = trim2(&qc.evaluable_loop_count, target);
             qc.worst_residual_cycles = trim2(&qc.worst_residual_cycles, target);
+            qc.masked_interferograms = trim3(&qc.masked_interferograms, target);
             if let Some(correction) = qc.correction.as_mut() {
                 correction.status = trim2(&correction.status, target);
                 correction.corrected_interferogram_count =
@@ -6863,6 +6868,7 @@ mod tests {
                 worst_residual_cycles: Array2::from_elem((2, 2), 3.0),
                 unjudged_small_triple_pixels: 0,
                 small_root_triples: 0,
+                masked_interferograms: Array3::from_elem((1, 2, 2), true),
                 correction: Some(dolphin_timeseries::LoopClosureCorrection {
                     status: Array2::from_elem(
                         (2, 2),
@@ -7027,6 +7033,7 @@ mod tests {
                 worst_residual_cycles: Array2::from_elem((6, 8), 0.25),
                 unjudged_small_triple_pixels: 0,
                 small_root_triples: 0,
+                masked_interferograms: Array3::from_elem((1, 6, 8), false),
                 correction: None,
             }),
             junctions: Vec::new(),
@@ -7084,6 +7091,7 @@ mod tests {
         assert_eq!(qc.bad_loop_count.dim(), (3, 4));
         assert_eq!(qc.evaluable_loop_count.dim(), (3, 4));
         assert_eq!(qc.worst_residual_cycles.dim(), (3, 4));
+        assert_eq!(qc.masked_interferograms.dim(), (1, 3, 4));
         assert_eq!(qc.bad_loop_count[(0, 0)], 23.0);
     }
 
@@ -8210,6 +8218,7 @@ mod tests {
                 worst_residual_cycles: Array2::from_elem((2, 2), 1.0),
                 unjudged_small_triple_pixels: 0,
                 small_root_triples: 0,
+                masked_interferograms: Array3::from_elem((1, 2, 2), true),
                 correction: None,
             }),
             junctions: Vec::new(),

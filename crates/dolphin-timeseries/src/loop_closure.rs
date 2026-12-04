@@ -119,6 +119,11 @@ pub struct LoopClosureQc {
     /// Component triples, over every loop, that had fewer than
     /// [`MIN_ROOT_PIXELS`] finite residuals and so contributed no root.
     pub small_root_triples: usize,
+    /// Interferograms to blank before the SBAS solve, `(n_ifgs, rows, cols)`:
+    /// at each pixel, the members its failed loops are attributed to (see
+    /// [`blanked_interferograms`]). Every interferogram of a pixel is blanked
+    /// only when a failed loop cannot be attributed.
+    pub masked_interferograms: Array3<bool>,
     /// Integer-cycle correction applied to the stack before this QC ran
     /// (issue #142), when enabled. With it, every layer above describes the
     /// **corrected** stack: `worst_residual_cycles` is the residual closure
@@ -134,6 +139,21 @@ impl LoopClosureQc {
     pub fn failed_mask(&self) -> Array2<bool> {
         Array2::from_shape_fn(self.bad_loop_count.dim(), |index| {
             self.bad_loop_count[index] > 0.0
+        })
+    }
+
+    /// Pixels that lose every interferogram before the SBAS solve: a failed
+    /// loop there could not be attributed to particular interferograms.
+    #[must_use]
+    pub fn masked_pixel_mask(&self) -> Array2<bool> {
+        let (n_ifgs, rows, cols) = self.masked_interferograms.dim();
+        Array2::from_shape_fn((rows, cols), |(row, col)| {
+            n_ifgs > 0
+                && self
+                    .masked_interferograms
+                    .slice(ndarray::s![.., row, col])
+                    .iter()
+                    .all(|&masked| masked)
         })
     }
 }
@@ -223,6 +243,12 @@ pub fn loop_closure_qc(
     let layer = |pick: fn(&PixelLoopStats) -> f64| {
         Array2::from_shape_fn((rows, cols), |(r, c)| pick(&per_pixel[r * cols + c]))
     };
+    let mut masked_interferograms = Array3::from_elem(unwrapped.dim(), false);
+    for (index, stats) in per_pixel.iter().enumerate() {
+        for &k in &stats.blanked {
+            masked_interferograms[(k, index / cols, index % cols)] = true;
+        }
+    }
     Ok(LoopClosureQc {
         bad_loop_count: layer(|stats| stats.bad),
         evaluable_loop_count: layer(|stats| stats.evaluable),
@@ -232,6 +258,7 @@ pub fn loop_closure_qc(
             .filter(|stats| stats.evaluable == 0.0 && stats.withheld_small_triple)
             .count(),
         small_root_triples,
+        masked_interferograms,
         correction: None,
     })
 }
@@ -251,6 +278,8 @@ struct PixelLoopStats {
     /// At least one loop through the pixel was withheld because its component
     /// triple fell below [`MIN_ROOT_PIXELS`].
     withheld_small_triple: bool,
+    /// Interferograms to blank here (see [`blanked_interferograms`]).
+    blanked: Vec<usize>,
 }
 
 pub(crate) fn triangle_residual(
@@ -336,6 +365,7 @@ fn pixel_loop_stats(
     let mut evaluable = 0.0;
     let mut worst = f64::NAN;
     let mut withheld_small_triple = false;
+    let mut verdicts = Vec::new();
     for (triplet, loop_roots) in triplets.iter().zip(roots) {
         let root = match component_key(connected_components, triplet, (row, col))
             .and_then(|key| loop_roots.get(&key))
@@ -357,30 +387,86 @@ fn pixel_loop_stats(
             true => cycles,
             false => worst.max(cycles),
         };
-        bad += f64::from(residual.abs() > tolerance);
+        let failed = residual.abs() > tolerance;
+        bad += f64::from(failed);
+        verdicts.push((*triplet, failed));
     }
     PixelLoopStats {
         bad,
         evaluable,
         worst_residual_cycles: worst,
         withheld_small_triple,
+        blanked: blanked_interferograms(&verdicts, unwrapped.dim().0),
     }
 }
 
-/// Blank every interferogram at pixels where a loop failed to close, so a bad
-/// unwrap becomes missing data rather than a confident wrong number in the SBAS
-/// solve. Pixels with no evaluable loop are left alone.
-pub fn mask_failed_loops(unwrapped: &mut Array3<f64>, qc: &LoopClosureQc) {
-    let failed = qc.failed_mask();
-    for mut band in unwrapped.outer_iter_mut() {
-        ndarray::Zip::from(&mut band)
-            .and(&failed)
-            .for_each(|value, &bad| {
-                if bad {
-                    *value = f64::NAN;
-                }
-            });
+/// The interferograms one pixel's failed loops are attributed to.
+///
+/// An unwrap error in one interferogram fails every loop through it and no
+/// other, so each member of a still-unexplained failed loop is scored by the
+/// unexplained failed loops through it less the closed loops through it, and
+/// the best-scoring members are blanked (all of them on a tie: at the end of a
+/// nearest-2 stack the short pair and the span share their only loop, and the
+/// loop cannot say which is wrong). Their loops are then explained, and the
+/// scoring repeats until none is left. A failed loop whose best member scores
+/// no more than zero is attributed to nothing, and the pixel loses every
+/// interferogram, so no failed loop ever reaches the solve.
+///
+/// Blanking the pixel at the first failed loop, as this gate did, made a
+/// pixel's survival fall as `(1 − p)^(n − 2)` with stack length `n`.
+fn blanked_interferograms(verdicts: &[(Triplet, bool)], n_ifgs: usize) -> Vec<usize> {
+    let members = |t: &Triplet| [t.early, t.late, t.span];
+    let mut closed = vec![0_i64; n_ifgs];
+    for (triplet, _) in verdicts.iter().filter(|(_, failed)| !failed) {
+        for k in members(triplet) {
+            closed[k] += 1;
+        }
     }
+    let mut unexplained: Vec<Triplet> = verdicts
+        .iter()
+        .filter(|(_, failed)| *failed)
+        .map(|(triplet, _)| *triplet)
+        .collect();
+    let mut blanked = Vec::new();
+    while !unexplained.is_empty() {
+        let mut failures = vec![0_i64; n_ifgs];
+        for triplet in &unexplained {
+            for k in members(triplet) {
+                failures[k] += 1;
+            }
+        }
+        let score = |k: usize| failures[k] - closed[k];
+        let best = unexplained
+            .iter()
+            .flat_map(members)
+            .map(score)
+            .max()
+            .unwrap_or(0);
+        if best <= 0 {
+            return (0..n_ifgs).collect();
+        }
+        let chosen: Vec<usize> = (0..n_ifgs)
+            .filter(|&k| failures[k] > 0 && score(k) == best)
+            .collect();
+        unexplained.retain(|triplet| !members(triplet).iter().any(|k| chosen.contains(k)));
+        blanked.extend(chosen);
+    }
+    blanked.sort_unstable();
+    blanked
+}
+
+/// Blank the interferograms each pixel's failed loops are attributed to, so a
+/// bad unwrap becomes missing data rather than a confident wrong number in the
+/// SBAS solve, while the pixel keeps the rest of its network. Pixels with no
+/// evaluable loop are left alone.
+pub fn mask_failed_loops(unwrapped: &mut Array3<f64>, qc: &LoopClosureQc) {
+    ndarray::Zip::from(unwrapped)
+        .and(&qc.masked_interferograms)
+        .for_each(|value, &masked| {
+            if masked {
+                *value = f64::NAN;
+            }
+        });
 }
 
 #[cfg(test)]
@@ -514,23 +600,78 @@ mod tests {
         assert!(!qc.failed_mask()[(0, 0)], "unjudged is not masked");
     }
 
-    /// Masking turns a bad unwrap into missing data across every interferogram,
-    /// leaving good pixels untouched.
+    /// Masking blanks the interferogram every one of whose loops failed and
+    /// nothing else: the pixel keeps the rest of its network, and good pixels are
+    /// untouched.
     #[test]
-    fn masking_blanks_only_the_failed_pixels() {
+    fn masking_blanks_only_the_failed_interferogram() {
         let (pairs, mut unwrapped) = consistent_network();
-        unwrapped[(1, 2, 0)] += std::f64::consts::TAU;
+        let bad = pairs.iter().position(|&pair| pair == (1, 2)).unwrap();
+        unwrapped[(bad, 2, 0)] += std::f64::consts::TAU;
         let qc = qc(&unwrapped, &pairs);
         mask_failed_loops(&mut unwrapped, &qc);
 
-        assert!(unwrapped
-            .slice(ndarray::s![.., 2, 0])
-            .iter()
-            .all(|v| v.is_nan()));
+        for (k, value) in unwrapped.slice(ndarray::s![.., 2, 0]).iter().enumerate() {
+            assert_eq!(value.is_nan(), k == bad, "interferogram {:?}", pairs[k]);
+        }
+        assert!(
+            !qc.masked_pixel_mask()[(2, 0)],
+            "the pixel keeps its network"
+        );
         assert!(unwrapped
             .slice(ndarray::s![.., 0, 0])
             .iter()
             .all(|v| v.is_finite()));
+    }
+
+    /// The contract behind the change: one unwrap error in a long nearest-2
+    /// stack costs that pixel one interferogram, not its whole series. Blanking
+    /// the pixel made survival fall as `(1 − p)^(n − 2)` with stack length.
+    #[test]
+    fn one_error_in_a_long_stack_keeps_the_pixel() {
+        let dates = 57;
+        let days: Vec<f64> = (0..dates).map(|d| 12.0 * d as f64).collect();
+        let pairs = build_network(
+            dates,
+            &days,
+            &NetworkConfig {
+                max_bandwidth: Some(2),
+                ..Default::default()
+            },
+        );
+        let mut unwrapped = Array3::from_shape_fn((pairs.len(), SIDE, SIDE), |(k, _, _)| {
+            let (i, j) = pairs[k];
+            0.1 * (j as f64 - i as f64)
+        });
+        let bad = pairs.iter().position(|&pair| pair == (30, 31)).unwrap();
+        unwrapped[(bad, 3, 3)] += std::f64::consts::TAU;
+        let qc = qc(&unwrapped, &pairs);
+        mask_failed_loops(&mut unwrapped, &qc);
+
+        let blanked: Vec<usize> = (0..pairs.len())
+            .filter(|&k| unwrapped[(k, 3, 3)].is_nan())
+            .collect();
+        assert_eq!(blanked, vec![bad]);
+        assert!(!qc.masked_pixel_mask().iter().any(|&masked| masked));
+    }
+
+    /// At the end of the stack a failed loop cannot say which of its two
+    /// one-loop members is wrong; both are blanked rather than guessing.
+    #[test]
+    fn a_tie_blanks_every_candidate() {
+        let (pairs, mut unwrapped) = consistent_network();
+        let first = pairs.iter().position(|&pair| pair == (0, 1)).unwrap();
+        let span = pairs.iter().position(|&pair| pair == (0, 2)).unwrap();
+        unwrapped[(first, 4, 4)] += std::f64::consts::TAU;
+        let qc = qc(&unwrapped, &pairs);
+        mask_failed_loops(&mut unwrapped, &qc);
+
+        let blanked: Vec<usize> = (0..pairs.len())
+            .filter(|&k| unwrapped[(k, 4, 4)].is_nan())
+            .collect();
+        let mut expected = vec![first, span];
+        expected.sort_unstable();
+        assert_eq!(blanked, expected);
     }
 
     /// Each interferogram is unwrapped independently, so it carries its own
