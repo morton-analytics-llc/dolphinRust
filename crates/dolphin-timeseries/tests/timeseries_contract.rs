@@ -492,3 +492,35 @@ fn l1_inversion_matches_oracle() {
         .fold(0.0_f64, f64::max);
     assert!(perr < 1e-5, "L1 displacement error {perr}");
 }
+
+/// A blanked (non-finite) interferogram costs the L1 solve that observation,
+/// not the pixel: it solves on the rest, as the L2 path does, and is NaN only
+/// when what is left no longer connects every date.
+#[test]
+fn l1_drops_blanked_interferograms_and_blanks_split_networks() {
+    let pairs = build_network(
+        4,
+        &[0.0, 12.0, 24.0, 36.0],
+        &NetworkConfig {
+            max_bandwidth: Some(2),
+            ..Default::default()
+        },
+    );
+    let a = get_incidence_matrix(&pairs);
+    let truth = [1.3, 2.9, 4.1];
+    let phase_at = |date: usize| if date == 0 { 0.0 } else { truth[date - 1] };
+    let mut dphi = Array3::from_shape_fn((pairs.len(), 1, 2), |(k, _, _)| {
+        phase_at(pairs[k].1) - phase_at(pairs[k].0)
+    });
+    let index = |pair| pairs.iter().position(|&p| p == pair).unwrap();
+    dphi[(index((1, 2)), 0, 0)] = f64::NAN;
+    // Date 0's only links: without them nothing ties the series to its datum.
+    dphi[(index((0, 1)), 0, 1)] = f64::NAN;
+    dphi[(index((0, 2)), 0, 1)] = f64::NAN;
+
+    let phase = invert_stack_l1(a.view(), dphi.view(), L1Config::default());
+    for (date, expected) in truth.iter().enumerate() {
+        assert!((phase[(date, 0, 0)] - expected).abs() < 1e-9);
+        assert!(phase[(date, 0, 1)].is_nan());
+    }
+}

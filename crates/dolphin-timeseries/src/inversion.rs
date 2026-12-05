@@ -351,34 +351,81 @@ fn shrinkage(a: f64, kappa: f64) -> f64 {
 /// ADMM/LAD — dolphin's default inversion, robust to unwrapping outliers.
 /// `dphi` is `(n_ifgs, rows, cols)`; returns `(n_dates, rows, cols)`. Port of
 /// dolphin `least_absolute_deviations` / `invert_stack_l1`.
+///
+/// A non-finite interferogram (one the loop-closure QC blanked) is dropped
+/// from that pixel's solve, as the L2 path does; the pixel is NaN only when the
+/// interferograms left no longer connect every date.
 #[must_use]
 pub fn invert_stack_l1(a: ArrayView2<f64>, dphi: ArrayView3<f64>, cfg: L1Config) -> Array3<f64> {
     let (n_ifgs, rows, cols) = dphi.dim();
     let n = a.ncols();
-    let ata = Mat::from_fn(n, n, |i, j| {
-        (0..n_ifgs).map(|k| a[(k, i)] * a[(k, j)]).sum::<f64>()
-    });
-    let llt = ata
-        .cholesky(Side::Lower)
-        .expect("AtA not SPD (rank-deficient network)");
+    let all: Vec<usize> = (0..n_ifgs).collect();
+    let llt = normal_cholesky(a, &all).expect("AtA not SPD (rank-deficient network)");
     let columns: Vec<Vec<f64>> = (0..rows * cols)
         .into_par_iter()
-        .map(|idx| lad_pixel(a, dphi, &llt, (idx / cols, idx % cols), cfg))
+        .map(|idx| {
+            let pixel = (idx / cols, idx % cols);
+            let finite: Vec<usize> = (0..n_ifgs)
+                .filter(|&k| dphi[(k, pixel.0, pixel.1)].is_finite())
+                .collect();
+            if finite.len() == n_ifgs {
+                lad_pixel(a, dphi, &llt, &all, pixel, cfg)
+            } else {
+                normal_cholesky(a, &finite).map_or_else(
+                    || vec![f64::NAN; n],
+                    |llt| lad_pixel(a, dphi, &llt, &finite, pixel, cfg),
+                )
+            }
+        })
         .collect();
     Array3::from_shape_fn((n, rows, cols), |(d, r, c)| columns[r * cols + c][d])
 }
 
-/// Least-absolute-deviations ADMM solve for one pixel.
+/// Cholesky factor of `AᵀA` over the interferograms `used`, or `None` when
+/// they do not connect every date, so the normal matrix is singular.
+/// Connectivity is decided on the pair graph rather than by the factorization,
+/// which can return a tiny positive pivot for an exactly singular matrix.
+fn normal_cholesky(
+    a: ArrayView2<f64>,
+    used: &[usize],
+) -> Option<faer::linalg::solvers::Cholesky<f64>> {
+    let n = a.ncols();
+    // Column `i` is date `i + 1`; date 0 is the deleted first column, so a row
+    // with a single nonzero entry ties its date to date 0.
+    let pairs: Vec<(usize, usize)> = used
+        .iter()
+        .filter_map(|&k| {
+            let mut dates = (0..n).filter(|&i| a[(k, i)] != 0.0).map(|i| i + 1);
+            match (dates.next(), dates.next()) {
+                (Some(only), None) => Some((0, only)),
+                (Some(first), Some(second)) => Some((first, second)),
+                _ => None,
+            }
+        })
+        .collect();
+    if crate::network::network_components(n + 1, &pairs).len() != 1 {
+        return None;
+    }
+    Mat::from_fn(n, n, |i, j| {
+        used.iter().map(|&k| a[(k, i)] * a[(k, j)]).sum::<f64>()
+    })
+    .cholesky(Side::Lower)
+    .ok()
+}
+
+/// Least-absolute-deviations ADMM solve for one pixel over the interferograms
+/// `used`; `llt` factors `AᵀA` over the same rows.
 fn lad_pixel(
     a: ArrayView2<f64>,
     dphi: ArrayView3<f64>,
     llt: &faer::linalg::solvers::Cholesky<f64>,
+    used: &[usize],
     pixel: (usize, usize),
     cfg: L1Config,
 ) -> Vec<f64> {
     let n = a.ncols();
-    let m = a.nrows();
-    let b: Vec<f64> = (0..m).map(|k| dphi[(k, pixel.0, pixel.1)]).collect();
+    let m = used.len();
+    let b: Vec<f64> = used.iter().map(|&k| dphi[(k, pixel.0, pixel.1)]).collect();
     let mut x = vec![0.0; n];
     let mut z = vec![0.0; m];
     let mut z_old = vec![0.0; m];
@@ -387,19 +434,20 @@ fn lad_pixel(
 
     for _ in 0..cfg.max_iter {
         let q = Mat::from_fn(n, 1, |i, _| {
-            (0..m)
-                .map(|k| a[(k, i)] * (b[k] + z[k] - u[k]))
+            used.iter()
+                .enumerate()
+                .map(|(row, &k)| a[(k, i)] * (b[row] + z[row] - u[row]))
                 .sum::<f64>()
         });
         let xs = llt.solve(&q);
         (0..n).for_each(|i| x[i] = xs[(i, 0)]);
 
         let mut z_new = vec![0.0; m];
-        for k in 0..m {
+        for (row, &k) in used.iter().enumerate() {
             let ax = (0..n).map(|i| a[(k, i)] * x[i]).sum::<f64>();
-            let ax_hat = cfg.alpha * ax + (1.0 - cfg.alpha) * (z_old[k] + b[k]);
-            z_new[k] = shrinkage(ax_hat - b[k] + u[k], kappa);
-            u[k] += ax_hat - z_new[k] - b[k];
+            let ax_hat = cfg.alpha * ax + (1.0 - cfg.alpha) * (z_old[row] + b[row]);
+            z_new[row] = shrinkage(ax_hat - b[row] + u[row], kappa);
+            u[row] += ax_hat - z_new[row] - b[row];
         }
         z_old = z;
         z = z_new;
