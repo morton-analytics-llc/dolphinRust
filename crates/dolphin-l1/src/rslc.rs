@@ -48,8 +48,14 @@ use crate::geometry::LookSide;
 use crate::orbit::{parse_utc, Orbit, Vec3};
 use crate::safe::read_complex_window;
 
-/// CMR collection of the provisional NISAR L1 RSLC.
-pub const RSLC_COLLECTION: &str = "C2853145197-ASF";
+/// CMR collection of the NISAR L1 RSLC (`NISAR_L1_RSLC_V1`): the
+/// production collection, holding the refined (medium/precise orbit)
+/// reprocessings.
+pub const RSLC_COLLECTION: &str = "C3622236985-ASF";
+/// CMR collection of the provisional NISAR L1 RSLC
+/// (`NISAR_L1_RSLC_PROVISIONAL_V1`, acquisitions to 2026-10-20, mostly
+/// near-real-time orbits).
+pub const RSLC_PROVISIONAL_COLLECTION: &str = "C2853145197-ASF";
 /// CMR collection of the NISAR ionosphere TEC ancillary (`NISAR_ANC_TEC`).
 pub const TEC_COLLECTION: &str = "C3622219145-ASF";
 const CMR_GRANULES: &str = "https://cmr.earthdata.nasa.gov/search/granules.json";
@@ -130,11 +136,74 @@ impl CmrEntry {
     }
 }
 
-/// The RSLC granule-name fields used to pick one granule per acquisition:
-/// (acquisition start token, product counter).
-fn rslc_identity(name: &str) -> Option<(&str, u32)> {
+/// The RSLC granule-name fields that rank versions of one acquisition:
+/// `(acquisition start token, version rank)`. Names end
+/// `<CRID>_<accuracy>_<coverage>_<source>_<counter>`; the rank orders
+/// orbit accuracy first (`P` precise > `M` medium > `N` near-real-time >
+/// `F` forecast), then the composite release id, then the product counter,
+/// so the most refined processing of an acquisition ranks highest.
+fn rslc_identity(name: &str) -> Option<(&str, (u8, u32, u32))> {
     let fields: Vec<&str> = name.split('_').collect();
-    Some((fields.get(11)?, fields.last()?.parse().ok()?))
+    let n = fields.len();
+    let counter = fields.last()?.parse().ok()?;
+    let accuracy = match *fields.get(n.checked_sub(4)?)? {
+        "P" => 4,
+        "M" => 3,
+        "N" => 2,
+        "F" => 1,
+        _ => 0,
+    };
+    let crid = fields
+        .get(n.checked_sub(5)?)?
+        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+        .parse()
+        .ok()?;
+    Some((fields.get(11)?, (accuracy, crid, counter)))
+}
+
+/// Polarisations the granule's mode token (field 9, e.g. `QPDH`: frequency A
+/// quad-pol, frequency B dual-pol H) says `frequency` carries; `None` when the
+/// name has no recognisable token, so the caller cannot rule the granule out.
+fn mode_polarizations(name: &str, frequency: char) -> Option<&'static [&'static str]> {
+    let token = name.split('_').nth(9)?;
+    let half = match frequency {
+        'A' => token.get(..2)?,
+        'B' => token.get(2..4)?,
+        _ => return None,
+    };
+    Some(match half {
+        "SH" => &["HH"],
+        "SV" => &["VV"],
+        "DH" => &["HH", "HV"],
+        "DV" => &["VV", "VH"],
+        "QP" | "QD" => &["HH", "HV", "VH", "VV"],
+        "NA" => &[],
+        _ => return None,
+    })
+}
+
+/// Whether the granule can carry every requested polarisation on every
+/// requested frequency, by its mode token ([`mode_polarizations`]).
+fn carries(name: &str, frequencies: &[char], polarizations: &[String]) -> bool {
+    frequencies.iter().all(|&f| {
+        mode_polarizations(name, f)
+            .is_none_or(|pols| polarizations.iter().all(|p| pols.contains(&p.as_str())))
+    })
+}
+
+/// One granule per acquisition: the highest-ranked version
+/// ([`rslc_identity`]) across all `records`, oldest acquisition first.
+fn most_refined(mut records: Vec<GranuleRecord>) -> Vec<GranuleRecord> {
+    records.sort_by(|a, b| {
+        let (ka, kb) = (rslc_identity(&a.name), rslc_identity(&b.name));
+        ka.map(|k| k.0)
+            .cmp(&kb.map(|k| k.0))
+            .then(kb.map(|k| k.1).cmp(&ka.map(|k| k.1)))
+    });
+    records.dedup_by(|later, kept| {
+        rslc_identity(&later.name).map(|k| k.0) == rslc_identity(&kept.name).map(|k| k.0)
+    });
+    records
 }
 
 /// ASF/CMR client holding the Earthdata bearer token.
@@ -173,9 +242,11 @@ impl AsfClient {
             .collect()
     }
 
-    /// RSLC granules of `frame` acquired in `[start, end)`, oldest first.
-    /// When an acquisition was processed more than once, the granule with
-    /// the highest product counter (the reprocessing) is kept.
+    /// RSLC granules of `frame` acquired in `[start, end)` whose mode carries
+    /// `polarizations` on `frequencies`, oldest first, from the production
+    /// and provisional collections. When an acquisition
+    /// exists more than once (a provisional near-real-time version and a
+    /// refined reprocessing), the most refined is kept ([`rslc_identity`]).
     ///
     /// # Errors
     /// CMR failures.
@@ -184,34 +255,37 @@ impl AsfClient {
         frame: NisarFrame,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        frequencies: &[char],
+        polarizations: &[String],
     ) -> Result<Vec<GranuleRecord>> {
         let pattern = format!(
             "NISAR_L1_*_RSLC_*_{:03}_{}_{:03}_*",
             frame.track, frame.direction, frame.frame
         );
-        let query = [
-            ("collection_concept_id", RSLC_COLLECTION.to_string()),
-            ("readable_granule_name", pattern),
-            ("options[readable_granule_name][pattern]", "true".into()),
-            (
-                "temporal",
-                format!("{},{}", start.to_rfc3339(), end.to_rfc3339()),
-            ),
-            ("sort_key", "start_date".into()),
-            ("page_size", "2000".into()),
-        ];
-        let mut records = self.cmr(&query, ".h5")?;
+        let mut records = Vec::new();
+        for collection in [RSLC_COLLECTION, RSLC_PROVISIONAL_COLLECTION] {
+            let query = [
+                ("collection_concept_id", collection.to_string()),
+                ("readable_granule_name", pattern.clone()),
+                ("options[readable_granule_name][pattern]", "true".into()),
+                (
+                    "temporal",
+                    format!("{},{}", start.to_rfc3339(), end.to_rfc3339()),
+                ),
+                ("sort_key", "start_date".into()),
+                ("page_size", "2000".into()),
+            ];
+            records.extend(self.cmr(&query, ".h5")?);
+        }
         records.retain(|r| r.start >= start && r.start < end);
-        records.sort_by(|a, b| {
-            let (ka, kb) = (rslc_identity(&a.name), rslc_identity(&b.name));
-            ka.map(|k| k.0)
-                .cmp(&kb.map(|k| k.0))
-                .then(kb.map(|k| k.1).cmp(&ka.map(|k| k.1)))
+        records.retain(|r| {
+            let keep = carries(&r.name, frequencies, polarizations);
+            if !keep {
+                tracing::info!(granule = %r.name, ?frequencies, ?polarizations, "skipping RSLC whose mode lacks a requested polarisation");
+            }
+            keep
         });
-        records.dedup_by(|later, kept| {
-            rslc_identity(&later.name).map(|k| k.0) == rslc_identity(&kept.name).map(|k| k.0)
-        });
-        Ok(records)
+        Ok(most_refined(records))
     }
 
     /// The newest `NISAR_ANC_TEC` file whose validity covers
@@ -762,10 +836,55 @@ mod tests {
         assert!(!lut.contains(10.1, 100.0));
     }
 
-    /// Reprocessed acquisitions keep the highest product counter.
+    fn record(name: &str) -> GranuleRecord {
+        GranuleRecord {
+            name: name.into(),
+            url: String::new(),
+            start: Utc::now(),
+            end: Utc::now(),
+        }
+    }
+
     #[test]
-    fn rslc_identity_reads_start_and_counter() {
+    fn rslc_identity_reads_start_and_version_rank() {
         let name = "NISAR_L1_PR_RSLC_031_005_A_020_4005_DHDH_A_20260906T125217_20260906T125252_P05023_N_F_J_002";
-        assert_eq!(rslc_identity(name), Some(("20260906T125217", 2)));
+        assert_eq!(rslc_identity(name), Some(("20260906T125217", (2, 5023, 2))));
+    }
+
+    /// Per acquisition the most refined version wins: orbit accuracy first
+    /// (a precise-orbit V1 reprocessing beats the provisional near-real-time
+    /// granule whatever its counter), then the release id, then the counter.
+    #[test]
+    fn mode_token_decides_the_carried_polarizations() {
+        let quad = "NISAR_L1_PR_RSLC_034_018_A_023_2005_QPDH_A_20261025T103236_20261025T103239_P05036_N_P_J_001";
+        let dual = "NISAR_L1_PR_RSLC_034_018_A_023_2005_DHDH_A_20261025T103229_20261025T103259_P05036_N_F_J_001";
+        let all: Vec<String> = ["HH", "HV", "VH", "VV"].map(String::from).to_vec();
+        let co_cross: Vec<String> = ["HH", "HV"].map(String::from).to_vec();
+        assert!(carries(quad, &['A'], &all));
+        assert!(!carries(dual, &['A'], &all));
+        assert!(carries(dual, &['A'], &co_cross));
+        assert!(carries(quad, &['A', 'B'], &co_cross));
+        assert!(!carries(quad, &['B'], &all));
+    }
+
+    #[test]
+    fn most_refined_version_is_kept_per_acquisition() {
+        let a = "NISAR_L1_PR_RSLC_031_005_A_020_4005_DHDH_A_20260906T125217_20260906T125252";
+        let b = "NISAR_L1_PR_RSLC_032_005_A_020_4005_DHDH_A_20260918T125217_20260918T125252";
+        let kept = most_refined(vec![
+            record(&format!("{a}_P05023_N_F_J_003")),
+            record(&format!("{a}_P05036_P_F_J_001")),
+            record(&format!("{a}_P05036_M_F_J_002")),
+            record(&format!("{b}_P05023_N_F_J_001")),
+            record(&format!("{b}_P05036_N_F_J_001")),
+        ]);
+        let names: Vec<&str> = kept.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                format!("{a}_P05036_P_F_J_001"),
+                format!("{b}_P05036_N_F_J_001")
+            ]
+        );
     }
 }

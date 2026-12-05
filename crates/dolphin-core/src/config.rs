@@ -143,6 +143,11 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
         evidence: "dolphin-workflows::displacement_contract::{groundpulse_output_policy_preserves_arrays_and_emits_only_coherence, distinct_phase_linking_coherence_raster_is_written_when_enabled}",
     },
     ConfigBehaviorContract {
+        id: "CFG-POLARIMETRY",
+        reader: "dolphin-workflows::displacement::{read_linking_tile, validate_config} and dolphin-workflows::scattering::write_scattering_products",
+        evidence: "dolphin-workflows::displacement::polarimetry_contract plus dolphin-phaselink::polarimetric unit contracts",
+    },
+    ConfigBehaviorContract {
         id: "CFG-COMPUTE-BACKEND",
         reader: "dolphin-workflows::displacement::{configured_compute_backend, run_displacement_with_output_policy, run_displacement_resumable, update_displacement}",
         evidence: "dolphin-workflows::displacement workflow-backend mapping contract plus dolphin-phaselink::engine_contract and dolphin-workflows::gpu_e2e_contract",
@@ -237,6 +242,24 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "CFG-PS",
         "ps_options.enabled is true"
     ),
+    consumed!("polarimetry", "CFG-POLARIMETRY"),
+    consumed!("polarimetry.channels", "CFG-POLARIMETRY"),
+    conditional!(
+        "polarimetry.method",
+        "CFG-POLARIMETRY",
+        "polarimetry.channels is nonempty"
+    ),
+    conditional!(
+        "polarimetry.max_lag",
+        "CFG-POLARIMETRY",
+        "polarimetry.channels is nonempty"
+    ),
+    conditional!(
+        "polarimetry.max_iterations",
+        "CFG-POLARIMETRY",
+        "polarimetry.channels is nonempty and polarimetry.method is esm"
+    ),
+    consumed!("polarimetry.write_scattering_products", "CFG-POLARIMETRY"),
     consumed!("phase_linking.ministack_size", "CFG-PHASE-LINK"),
     consumed!("phase_linking.max_num_compressed", "CFG-PHASE-LINK"),
     consumed!("phase_linking.output_reference_idx", "CFG-PHASE-LINK"),
@@ -1632,6 +1655,57 @@ pub struct DisplacementWorkflow {
     /// Dolphin YAML compatibility only; the Rust CLI configures logging
     /// independently and rejects a nonempty value.
     pub log_file: Option<PathBuf>,
+    /// Polarimetric phase linking and scattering products (not in dolphin).
+    pub polarimetry: PolarimetryOptions,
+}
+
+/// How the scattering mechanism feeding phase linking is chosen per pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolarimetricMethod {
+    /// Multibaseline equal-scattering-mechanism coherence optimisation
+    /// (Neumann et al. 2008; Navarro-Sanchez et al. 2014).
+    #[default]
+    Esm,
+    /// The single channel with the highest windowed coherence per pixel.
+    Best,
+}
+
+/// Polarimetric options. Not part of dolphin; defaults leave a run
+/// single-channel and unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolarimetryOptions {
+    /// Polarisation channels phase-linked together with the one
+    /// `input_options.subdataset` names, as dataset names in the same HDF5
+    /// group: `[HV]` for NISAR DHDH (`…/frequencyA/HV`), `[VH]` for
+    /// Sentinel-1 IW (`/data/VH`), `[HV, VH, VV]` for NISAR quad-pol. Empty
+    /// (default): single-channel phase linking.
+    pub channels: Vec<String>,
+    /// Scattering-mechanism selection when `channels` is nonempty.
+    pub method: PolarimetricMethod,
+    /// Largest epoch lag whose pairs enter the coherence objective; unset
+    /// uses `phase_linking.ministack_size - 1`.
+    pub max_lag: Option<usize>,
+    /// Fixed-point iterations of the ESM optimisation.
+    pub max_iterations: usize,
+    /// Write per-date scattering products (calibrated backscatter per
+    /// channel, cross/co ratio, span, H/A/alpha, Pauli and Yamaguchi powers
+    /// by acquisition mode) on the displacement grid under
+    /// `<work_directory>/scattering/`.
+    pub write_scattering_products: bool,
+}
+
+impl Default for PolarimetryOptions {
+    fn default() -> Self {
+        Self {
+            channels: Vec::new(),
+            method: PolarimetricMethod::Esm,
+            max_lag: None,
+            max_iterations: 20,
+            write_scattering_products: false,
+        }
+    }
 }
 
 impl Default for DisplacementWorkflow {
@@ -1653,6 +1727,7 @@ impl Default for DisplacementWorkflow {
             work_directory: PathBuf::from("."),
             worker_settings: WorkerSettings::default(),
             log_file: None,
+            polarimetry: PolarimetryOptions::default(),
         }
     }
 }

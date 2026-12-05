@@ -32,6 +32,7 @@ use dolphin_io::{
     CovarianceOperatorBlock, CovarianceOperatorBlockReader, CovarianceOperatorPlan,
     CovarianceOperatorWriter,
 };
+use dolphin_phaselink::polarimetric::{link_polarimetric, PolarimetricParams};
 use dolphin_phaselink::{
     compress, compress_with_replay, AverageCoherenceAggregate, CompressionReplayGrid,
     ComputeEngine, FusedParams, PhaseReplayGrid, ResolvedBackend,
@@ -1928,6 +1929,168 @@ fn run_sequential_resumable_impl(
         ps,
     );
     Ok((output, state))
+}
+
+/// Run the sequential estimator over a `P`-channel polarimetric stack:
+/// `channels[p]` is channel `p`'s `(nslc, rows, cols)` stack, co-pol first.
+///
+/// Each ministack is phase-linked through its per-pixel optimal scattering
+/// mechanism ([`link_polarimetric`]); every channel carries its own compressed
+/// SLC, formed with the shared linked phase (compression is linear in the
+/// channels, so the carried compressed SLCs project exactly like the real
+/// dates). PS are selected and filled from the co-pol channel. Only the
+/// rectangular window is supported (validated by the workflow), and the
+/// returned `compressed_slcs` are the co-pol channel's.
+///
+/// # Errors
+/// Returns `Err` if the channels differ in shape, planning fails, or a
+/// covariance window exceeds the stack.
+pub fn run_sequential_polarimetric(
+    channels: &[ArrayView3<Cf64>],
+    native_validity: Option<ArrayView2<bool>>,
+    cfg: &SequentialConfig,
+    polarimetric: PolarimetricParams,
+    ps: Option<PsSelection>,
+) -> Result<SequentialOutput, &'static str> {
+    let primary = *channels
+        .first()
+        .ok_or("polarimetric phase linking needs channels")?;
+    let (nslc, rows, cols) = primary.dim();
+    if channels.iter().any(|c| c.dim() != (nslc, rows, cols)) {
+        return Err("polarimetric channels differ in shape");
+    }
+    let valid_mask = match native_validity {
+        Some(mask) => nontrivial_mask(mask, (rows, cols))?,
+        None => None,
+    };
+    let plans = planner_for(nslc, cfg)?.plan(cfg.ministack_size)?;
+    let mut carry: Vec<Vec<Array2<Cf64>>> = vec![Vec::new(); channels.len()];
+    let mut out = Drive {
+        compressed: Vec::new(),
+        phases: Vec::new(),
+        temp_coh: Vec::new(),
+        average_coherence: Vec::new(),
+        crlb: Vec::new(),
+        closure: Vec::new(),
+        ps_sealed: None,
+        ps_final: None,
+    };
+    for &ms in &plans {
+        let ms_ps = ps
+            .map(|selection| ministack_ps(&mut out.ps_final, primary, ms, valid_mask, selection))
+            .transpose()?;
+        let combined: Vec<Array3<Cf64>> = channels
+            .iter()
+            .zip(&carry)
+            .map(|(channel, carried)| assemble(carried, *channel, ms))
+            .collect();
+        let (r, compressed) = link_and_compress_polarimetric(
+            &combined,
+            ms,
+            valid_mask,
+            cfg,
+            polarimetric,
+            ms_ps.as_ref(),
+        )?;
+        out.phases
+            .push(r.cpx.slice(s![ms.num_compressed.., .., ..]).to_owned());
+        for (carried, value) in carry.iter_mut().zip(compressed) {
+            carried.push(value);
+        }
+        out.compressed.push(r.compressed);
+        out.temp_coh.push(r.temp_coh);
+        out.average_coherence.extend(r.average_coherence);
+        out.crlb.extend(r.crlb_sigma);
+        out.closure.extend(r.closure_phase);
+    }
+    build_output(
+        &out.phases,
+        out.compressed.clone(),
+        &out.temp_coh,
+        &out.average_coherence,
+        out.crlb.clone(),
+        out.closure.clone(),
+        looked_validity(valid_mask, (rows, cols), cfg.strides),
+        series_ps(ps, &out, valid_mask),
+    )
+}
+
+/// [`link_and_compress`] for a polarimetric ministack: the combined stack of
+/// every channel in, the linked products and each channel's compressed SLC
+/// out.
+fn link_and_compress_polarimetric(
+    combined: &[Array3<Cf64>],
+    ms: MiniStack,
+    valid_mask: Option<ArrayView2<bool>>,
+    cfg: &SequentialConfig,
+    polarimetric: PolarimetricParams,
+    ps: Option<&MinistackPs>,
+) -> Result<(MinistackResult, Vec<Array2<Cf64>>), &'static str> {
+    let output_reference_idx = ms.resolved_output_reference_idx()?;
+    let compressed_reference_idx = ms.resolved_compressed_reference_idx()?;
+    let inputs: Vec<Array3<Cf64>> = combined
+        .iter()
+        .map(|stack| match valid_mask {
+            Some(mask) => mask_stack(stack.view(), mask),
+            None => stack.clone(),
+        })
+        .collect();
+    let link_inputs: Vec<Array3<Cf64>> = match ps.filter(|ps| ps.mask_input) {
+        Some(ps) => inputs
+            .iter()
+            .map(|stack| mask_stack(stack.view(), ps.mask.mapv(|is_ps| !is_ps).view()))
+            .collect(),
+        None => inputs.clone(),
+    };
+    let views: Vec<ArrayView3<Cf64>> = link_inputs.iter().map(Array3::view).collect();
+    let mut fused = link_polarimetric(
+        &views,
+        cfg.half_window,
+        cfg.strides,
+        fused_params(ms, cfg, output_reference_idx),
+        polarimetric,
+    )?
+    .estimate;
+    if let Some(ps) = ps {
+        fill_ps_pixels(
+            &mut fused.cpx_phase,
+            &mut fused.temporal_coherence,
+            inputs[0].view(),
+            ps.mask.view(),
+            cfg.strides,
+            output_reference_idx,
+            Some(ps.mean.view()),
+        );
+    }
+    let mut compressed: Vec<Array2<Cf64>> = inputs
+        .iter()
+        .map(|stack| {
+            compress(
+                stack.view(),
+                fused.cpx_phase.view(),
+                ms.num_compressed,
+                Some(compressed_reference_idx),
+            )
+        })
+        .collect();
+    let mut result = MinistackResult {
+        cpx: fused.cpx_phase,
+        compressed: compressed[0].clone(),
+        temp_coh: fused.temporal_coherence,
+        average_coherence: fused.average_coherence,
+        crlb_sigma: fused
+            .crlb_sigma
+            .map(|sigma| sigma.slice(s![ms.num_compressed.., .., ..]).to_owned()),
+        closure_phase: fused.closure_phase,
+    };
+    if let Some(mask) = valid_mask {
+        let output_validity = looked_validity(Some(mask), mask.dim(), cfg.strides);
+        apply_output_validity(&mut result, output_validity.view());
+        for value in &mut compressed {
+            mask_native_complex(value, mask);
+        }
+    }
+    Ok((result, compressed))
 }
 
 /// Fold newly-arrived real SLCs into an existing sequential series. Only the open

@@ -109,6 +109,10 @@ pub struct S1Burst {
     pub measurement: PathBuf,
     /// Annotation XML.
     pub annotation: PathBuf,
+    /// Calibration constant β such that β⁰ = |DN|² / β² (the burst's
+    /// `betaNought` LUT, constant across the burst for IPF ≥ 2.9); `None`
+    /// when the SAFE carries no calibration annotation.
+    pub beta_nought: Option<f64>,
 }
 
 impl S1Burst {
@@ -140,6 +144,8 @@ impl S1Burst {
         burst.measurement = measurement;
         burst.annotation = annotation;
         burst.ipf_version = manifest_ipf_version(safe)?;
+        burst.beta_nought =
+            beta_nought(&safe.join("annotation").join("calibration"), polarization)?;
         Ok(burst)
     }
 
@@ -200,6 +206,7 @@ impl S1Burst {
             )?,
             measurement: PathBuf::new(),
             annotation: PathBuf::new(),
+            beta_nought: None,
         })
     }
 
@@ -496,6 +503,44 @@ fn text_at<'a>(root: roxmltree::Node<'a, '_>, path: &str) -> Result<&'a str> {
         .ok_or_else(|| L1Error::Product(format!("annotation {path} is empty")))
 }
 
+/// Mean of the `betaNought` calibration LUT of `polarization` in the burst's
+/// `annotation/calibration/calibration-*.xml` (the directory also holds the
+/// `noise-*.xml` annotation); `None` when the directory is absent.
+fn beta_nought(dir: &Path, polarization: &str) -> Result<Option<f64>> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let tag = format!("-{}-", polarization.to_ascii_lowercase());
+    let path = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("calibration-") && n.contains(&tag) && n.ends_with(".xml")
+            })
+        })
+        .ok_or_else(|| {
+            L1Error::NotFound(format!("{polarization} calibration in {}", dir.display()))
+        })?;
+    parse_beta_nought(&std::fs::read_to_string(path)?).map(Some)
+}
+
+fn parse_beta_nought(text: &str) -> Result<f64> {
+    let doc = roxmltree::Document::parse(text)?;
+    let values: Vec<f64> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("betaNought"))
+        .filter_map(|n| n.text())
+        .flat_map(str::split_whitespace)
+        .map(|v| v.parse::<f64>().map_err(product))
+        .collect::<Result<_>>()?;
+    match values.is_empty() {
+        true => Err(L1Error::Product(
+            "calibration annotation has no betaNought".into(),
+        )),
+        false => Ok(values.iter().sum::<f64>() / values.len() as f64),
+    }
+}
+
 fn find_file(dir: &Path, polarization: &str, extension: &str) -> Result<PathBuf> {
     let tag = format!("-{}-", polarization.to_ascii_lowercase());
     std::fs::read_dir(dir)?
@@ -514,6 +559,18 @@ fn find_file(dir: &Path, polarization: &str, extension: &str) -> Result<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// β is the mean of every `betaNought` vector entry (the LUT is
+    /// constant across a burst; the mean guards a non-constant one).
+    #[test]
+    fn beta_nought_is_the_lut_mean() {
+        let xml = "<calibration><calibrationVectorList>\
+            <calibrationVector><betaNought count=\"2\">224.0 224.0</betaNought></calibrationVector>\
+            <calibrationVector><betaNought count=\"2\">226.0 226.0</betaNought></calibrationVector>\
+            </calibrationVectorList></calibration>";
+        assert!((parse_beta_nought(xml).unwrap() - 225.0).abs() < 1e-12);
+        assert!(parse_beta_nought("<calibration/>").is_err());
+    }
 
     #[test]
     fn range_polynomial_evaluates_in_range_time() {
