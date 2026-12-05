@@ -106,6 +106,15 @@ def cslc_files(fixture: Path) -> list[Path]:
     return files
 
 
+def logged(command: list[str], log_path: Path) -> None:
+    """Run `command` into `log_path`; on failure print the log tail and raise."""
+    with log_path.open("w") as log:
+        code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+    if code != 0:
+        print("".join(log_path.read_text().splitlines(keepends=True)[-40:]), file=sys.stderr)
+        raise subprocess.CalledProcessError(code, command)
+
+
 def run_oracle(files: list[Path], work: Path, python: str) -> float:
     """dolphin with the production settings it has (it has no loop-error mask
     or coherent-support reference)."""
@@ -130,13 +139,7 @@ cfg.to_yaml({str(work / "config.yaml")!r})
 """
     subprocess.run([python, "-c", script], check=True)
     started = time.time()
-    with (work / "oracle.log").open("w") as log:
-        subprocess.run(
-            [str(Path(python).parent / "dolphin"), "run", str(work / "config.yaml")],
-            check=True,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+    logged([str(Path(python).parent / "dolphin"), "run", str(work / "config.yaml")], work / "oracle.log")
     return time.time() - started
 
 
@@ -178,13 +181,7 @@ def run_rust(binary: Path, files: list[Path], work: Path, arm: dict) -> float:
     config = work / "config.yaml"
     config.write_text(rust_config(files, work, arm))
     started = time.time()
-    with (work / "rust.log").open("w") as log:
-        subprocess.run(
-            [str(binary), "run", "--config", str(config)],
-            check=True,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+    logged([str(binary), "run", "--config", str(config)], work / "rust.log")
     return time.time() - started
 
 
