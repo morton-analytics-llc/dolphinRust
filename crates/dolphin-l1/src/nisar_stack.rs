@@ -331,7 +331,13 @@ pub fn process_nisar_stack(
     client: &AsfClient,
     request: &NisarStackRequest,
 ) -> Result<Vec<StackOutput>> {
-    let records = client.search_rslc(request.frame, request.start, request.end)?;
+    let records = client.search_rslc(
+        request.frame,
+        request.start,
+        request.end,
+        &request.frequencies,
+        &request.polarizations,
+    )?;
     if records.is_empty() {
         return Err(L1Error::NotFound(format!(
             "no NISAR RSLC for {} in the window",

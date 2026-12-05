@@ -844,6 +844,7 @@ dependencies = [
  "dolphin-stack",
  "dolphin-timeseries",
  "dolphin-unwrap",
+ "faer",
  "gdal",
  "gdal-sys",
  "hdf5-metno",

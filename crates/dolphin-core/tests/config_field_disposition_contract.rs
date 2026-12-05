@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use dolphin_core::config::{
     ConfigFieldDisposition, CorrectionOptions, DisplacementWorkflow, EmpiricalSourceFactorOptions,
-    InputOptions, InterferogramNetwork, OutputOptions, PhaseLinkingOptions, PreprocessOptions,
-    PsOptions, ReferenceSelectionMethod, SnaphuOptions, TimeseriesOptions, TophuOptions,
-    UnwrapMethod, UnwrapOptions, WorkerSettings, CONFIG_BEHAVIOR_CONTRACTS,
+    InputOptions, InterferogramNetwork, OutputOptions, PhaseLinkingOptions, PolarimetryOptions,
+    PreprocessOptions, PsOptions, ReferenceSelectionMethod, SnaphuOptions, TimeseriesOptions,
+    TophuOptions, UnwrapMethod, UnwrapOptions, WorkerSettings, CONFIG_BEHAVIOR_CONTRACTS,
     CONFIG_FIELD_DISPOSITIONS,
 };
 use dolphin_core::CoreError;
@@ -38,6 +38,12 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "log_file",
     "ps_options.enabled",
     "ps_options.amp_dispersion_threshold",
+    "polarimetry",
+    "polarimetry.channels",
+    "polarimetry.method",
+    "polarimetry.max_lag",
+    "polarimetry.max_iterations",
+    "polarimetry.write_scattering_products",
     "phase_linking.ministack_size",
     "phase_linking.max_num_compressed",
     "phase_linking.output_reference_idx",
@@ -174,6 +180,7 @@ fn audited_config_paths() -> Vec<&'static str> {
             work_directory,
             worker_settings,
             log_file,
+            polarimetry,
         ]
     );
 
@@ -186,6 +193,7 @@ fn audited_config_paths() -> Vec<&'static str> {
     audit_unwrap(unwrap_options, &mut paths);
     audit_corrections(correction_options, &mut paths);
     audit_worker(worker_settings, &mut paths);
+    audit_polarimetry(polarimetry, &mut paths);
     let _ = (
         cslc_file_list,
         amplitude_dispersion_files,
@@ -519,6 +527,29 @@ fn audit_corrections(value: CorrectionOptions, paths: &mut Vec<&'static str>) {
         max_outside_static_fraction,
         plate_motion_model,
         nonlinear_ramp,
+    );
+}
+
+fn audit_polarimetry(value: PolarimetryOptions, paths: &mut Vec<&'static str>) {
+    audit_fields!(
+        value,
+        PolarimetryOptions,
+        paths,
+        "polarimetry.",
+        [
+            channels,
+            method,
+            max_lag,
+            max_iterations,
+            write_scattering_products,
+        ]
+    );
+    let _ = (
+        channels,
+        method,
+        max_lag,
+        max_iterations,
+        write_scattering_products,
     );
 }
 

@@ -26,6 +26,7 @@ use dolphin_io::{
     CovarianceOperatorWriter, CovarianceReplayStatus, GeoInfo, SourceReplayIdentity,
     StitchedCovarianceStatus,
 };
+use dolphin_phaselink::polarimetric::{PolarimetricMethod, PolarimetricParams};
 use dolphin_phaselink::{
     all_non_finite_acquisition_indices, correct_phase_bias, estimate_bias_velocity, ComputeEngine,
 };
@@ -76,7 +77,7 @@ use crate::provenance::{
 };
 use crate::sequential::{
     run_sequential_masked_with_covariance_capture,
-    run_sequential_masked_with_covariance_capture_and_source_factors,
+    run_sequential_masked_with_covariance_capture_and_source_factors, run_sequential_polarimetric,
     run_sequential_resumable_with_ps, run_sequential_with_covariance_capture,
     run_sequential_with_covariance_capture_and_source_factors, update_sequential_with_ps,
     PsSelection, SequentialConfig, SequentialCovarianceCaptureRequest, SequentialOutput,
@@ -496,14 +497,28 @@ pub fn run_displacement_with_output_policy(
     let covariance_replay = covariance
         .map(|covariance| covariance.finish(prepared_masks))
         .transpose()?;
-    finish_displacement(
+    let output = finish_displacement(
         cfg,
         bursts,
         &excluded_bursts,
         crop.as_ref(),
         output_policy,
         covariance_replay,
-    )
+    )?;
+    if cfg.polarimetry.write_scattering_products {
+        timed("scattering_products", || {
+            crate::scattering::write_scattering_products(
+                cfg,
+                crate::scattering::OutputGrid {
+                    epsg: output.epsg,
+                    geotransform: output.geotransform,
+                    shape: output.temporal_coherence.dim(),
+                },
+                output.los_geometry.as_ref(),
+            )
+        })?;
+    }
+    Ok(output)
 }
 
 /// Classifies one burst's `link_one_burst` outcome for the dispatch loop: a
@@ -3397,8 +3412,8 @@ fn link_one_burst(
         files.len(),
         engine,
         |block| {
-            read_burst_tile(
-                cfg.input_options.input_type,
+            read_linking_tile(
+                cfg,
                 &files,
                 &subdataset,
                 offset_block(block, source.row_start, source.col_start),
@@ -3566,7 +3581,10 @@ fn phase_link_tiled_impl(
         let all_masked = tile_mask
             .as_ref()
             .is_some_and(|mask| !mask.iter().any(|valid| *valid));
-        let missing = record_finite_acquisitions(stack.view(), &mut stats.acquisition_has_finite);
+        let missing = record_finite_acquisitions(
+            primary_channel(cfg, stack.view()),
+            &mut stats.acquisition_has_finite,
+        );
         let (rss_kib, peak_rss_kib) = memory_kib();
         tracing::debug!(
             stage = "phase_linking_tile",
@@ -3677,6 +3695,91 @@ fn record_finite_acquisitions(stack: ArrayView3<Cf64>, seen: &mut [bool]) -> Vec
         *global |= local;
     }
     missing
+}
+
+/// Polarimetric options the workflow can honour.
+fn validate_polarimetry(cfg: &DisplacementWorkflow) -> Result<()> {
+    let polarimetry = &cfg.polarimetry;
+    if polarimetry.channels.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        polarimetry.max_iterations > 0,
+        "polarimetry.max_iterations must be at least 1"
+    );
+    anyhow::ensure!(
+        !cfg.phase_linking.write_covariance_operator,
+        "polarimetry.channels cannot be combined with phase_linking.write_covariance_operator: \
+         the covariance source replay reads a single channel"
+    );
+    anyhow::ensure!(
+        cfg.phase_linking.shp_method == dolphin_core::config::ShpMethod::Rect,
+        "polarimetry.channels requires phase_linking.shp_method = rect"
+    );
+    let primary = cfg
+        .input_options
+        .subdataset
+        .as_deref()
+        .and_then(|s| s.rsplit('/').next())
+        .unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::from([primary]);
+    for channel in &polarimetry.channels {
+        anyhow::ensure!(
+            seen.insert(channel.as_str()),
+            "polarimetry.channels repeats {channel} (or the input_options.subdataset channel)"
+        );
+    }
+    Ok(())
+}
+
+/// The phase-linking input of one tile: the configured channel, or, with
+/// `polarimetry.channels`, every channel stacked channel-major along the date
+/// axis (`(channels · nslc, h, w)`, co-pol first) for [`phase_link`] to split.
+fn read_linking_tile(
+    cfg: &DisplacementWorkflow,
+    files: &[PathBuf],
+    subdataset: &str,
+    block: BlockIndices,
+) -> Result<Array3<Cf64>> {
+    let input_type = cfg.input_options.input_type;
+    let mut channels = vec![read_burst_tile(input_type, files, subdataset, block)?];
+    for channel in &cfg.polarimetry.channels {
+        let dataset = channel_subdataset(subdataset, channel)?;
+        channels.push(
+            read_burst_tile(input_type, files, &dataset, block)
+                .with_context(|| format!("reading polarimetric channel {dataset}"))?,
+        );
+    }
+    match channels.len() {
+        1 => Ok(channels.remove(0)),
+        _ => {
+            let views: Vec<ArrayView3<Cf64>> = channels.iter().map(Array3::view).collect();
+            Ok(ndarray::concatenate(Axis(0), &views)?)
+        }
+    }
+}
+
+/// Number of channels [`read_linking_tile`] stacks.
+fn channel_count(cfg: &DisplacementWorkflow) -> usize {
+    1 + cfg.polarimetry.channels.len()
+}
+
+/// The co-pol (first) channel of a [`read_linking_tile`] stack.
+fn primary_channel<'a>(
+    cfg: &DisplacementWorkflow,
+    stack: ArrayView3<'a, Cf64>,
+) -> ArrayView3<'a, Cf64> {
+    let nslc = stack.dim().0 / channel_count(cfg);
+    stack.slice_move(s![..nslc, .., ..])
+}
+
+/// `subdataset` with its last path component replaced by `channel`
+/// (`/data/VV` + `VH` → `/data/VH`).
+pub(crate) fn channel_subdataset(subdataset: &str, channel: &str) -> Result<String> {
+    let (group, _) = subdataset
+        .rsplit_once('/')
+        .with_context(|| format!("subdataset {subdataset} has no group to find {channel} in"))?;
+    Ok(format!("{group}/{channel}"))
 }
 
 /// Read one tile's input (`block`, including halo) across all `files` epochs as a
@@ -4552,6 +4655,10 @@ fn link_one_burst_resumable(
         .context("input_options.subdataset is required to read CSLC HDF5")?;
     let source = burst_source_window(&files[0], subdataset, bounded)?;
     let mask_state = mask.map(PreparedBurstMask::resumable_state).transpose()?;
+    anyhow::ensure!(
+        cfg.polarimetry.channels.is_empty(),
+        "polarimetry.channels is unsupported for resumable runs: run the stack in batch"
+    );
     let stack = read_burst_tile(cfg.input_options.input_type, &files, subdataset, source)?;
     let native_validity = mask
         .as_ref()
@@ -4843,6 +4950,13 @@ pub fn update_displacement(
         !cfg.phase_linking.write_covariance_operator,
         "phase_linking.write_covariance_operator is unsupported for resumable updates"
     );
+    // The carried compressed SLCs were formed from the earlier stack projected
+    // onto mechanisms estimated without the new epochs; projecting the new
+    // epochs onto re-estimated mechanisms would break the datum between them.
+    anyhow::ensure!(
+        cfg.polarimetry.channels.is_empty(),
+        "polarimetry.channels is unsupported for incremental updates: rerun the stack in batch"
+    );
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
     let masks = resolve_layover_shadow_masks(
@@ -4954,6 +5068,7 @@ fn update_one_burst(
 
 fn validate_config(cfg: &DisplacementWorkflow) -> Result<()> {
     cfg.validate_supported_options()?;
+    validate_polarimetry(cfg)?;
     anyhow::ensure!(
         !cfg.timeseries_options.correct_unwrap_loop_errors
             || cfg.timeseries_options.mask_unwrap_loop_errors,
@@ -5396,6 +5511,20 @@ fn phase_link(
     engine: &ComputeEngine,
     valid_mask: Option<ArrayView2<bool>>,
 ) -> Result<SequentialOutput> {
+    if !cfg.polarimetry.channels.is_empty() {
+        let nslc = stack.dim().0 / channel_count(cfg);
+        let channels: Vec<ArrayView3<Cf64>> = (0..channel_count(cfg))
+            .map(|p| stack.slice(s![p * nslc..(p + 1) * nslc, .., ..]))
+            .collect();
+        return run_sequential_polarimetric(
+            &channels,
+            valid_mask,
+            &sequential_config(cfg),
+            polarimetric_params(cfg),
+            ps_selection(cfg),
+        )
+        .map_err(anyhow::Error::msg);
+    }
     run_sequential_resumable_with_ps(
         stack,
         valid_mask,
@@ -5415,6 +5544,21 @@ fn apply_phase_bias(pl: &mut Array3<Cf64>, closure: Option<&Array3<f64>>) -> Res
     let beta = estimate_bias_velocity(closure.view());
     correct_phase_bias(pl, beta.view());
     Ok(())
+}
+
+/// The workflow's polarimetric mechanism-selection parameters.
+fn polarimetric_params(cfg: &DisplacementWorkflow) -> PolarimetricParams {
+    let polarimetry = &cfg.polarimetry;
+    PolarimetricParams {
+        method: match polarimetry.method {
+            dolphin_core::config::PolarimetricMethod::Esm => PolarimetricMethod::Esm,
+            dolphin_core::config::PolarimetricMethod::Best => PolarimetricMethod::Best,
+        },
+        max_lag: polarimetry
+            .max_lag
+            .unwrap_or_else(|| cfg.phase_linking.ministack_size.saturating_sub(1)),
+        max_iterations: polarimetry.max_iterations,
+    }
 }
 
 /// Map the workflow config onto the sequential-estimator config (shared by the
@@ -10876,5 +11020,93 @@ mod tests {
             (rate_gradient - 0.01 * 365.25).abs() < 1e-9,
             "rate gradient {rate_gradient} — the step must not leak into it"
         );
+    }
+}
+
+#[cfg(test)]
+mod polarimetry_contract {
+    use super::*;
+    use dolphin_core::config::ShpMethod;
+
+    fn polarimetric_cfg() -> DisplacementWorkflow {
+        let mut cfg = DisplacementWorkflow::default();
+        cfg.input_options.subdataset = Some("/science/LSAR/GSLC/grids/frequencyA/HH".into());
+        cfg.phase_linking.shp_method = ShpMethod::Rect;
+        cfg.polarimetry.channels = vec!["HV".into()];
+        cfg
+    }
+
+    /// The configurations the polarimetric path cannot honour are refused up
+    /// front, not silently run single-channel.
+    #[test]
+    fn unsupported_polarimetric_configurations_are_rejected() {
+        assert!(validate_polarimetry(&polarimetric_cfg()).is_ok());
+        let mut repeated = polarimetric_cfg();
+        repeated.polarimetry.channels = vec!["HH".into()];
+        assert!(validate_polarimetry(&repeated).is_err());
+        let mut adaptive = polarimetric_cfg();
+        adaptive.phase_linking.shp_method = ShpMethod::Glrt;
+        assert!(validate_polarimetry(&adaptive).is_err());
+        let mut operator = polarimetric_cfg();
+        operator.phase_linking.write_covariance_operator = true;
+        assert!(validate_polarimetry(&operator).is_err());
+        let mut no_iterations = polarimetric_cfg();
+        no_iterations.polarimetry.max_iterations = 0;
+        assert!(validate_polarimetry(&no_iterations).is_err());
+    }
+
+    /// The channel dataset path swaps only the polarisation component.
+    #[test]
+    fn channel_subdataset_replaces_the_polarisation() {
+        assert_eq!(
+            channel_subdataset("/science/LSAR/GSLC/grids/frequencyA/HH", "HV").unwrap(),
+            "/science/LSAR/GSLC/grids/frequencyA/HV"
+        );
+        assert_eq!(channel_subdataset("/data/VV", "VH").unwrap(), "/data/VH");
+    }
+
+    /// One channel through the polarimetric driver is the single-channel
+    /// sequential estimator, ministack by ministack, so enabling the path
+    /// changes nothing until a second channel is added.
+    #[test]
+    fn single_channel_polarimetric_run_matches_sequential() {
+        let (nslc, rows, cols) = (8, 12, 12);
+        let mut state = 7u64;
+        let stack = Array3::from_shape_fn((nslc, rows, cols), |_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let a = (state >> 11) as f64 / (1u64 << 53) as f64;
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let b = (state >> 11) as f64 / (1u64 << 53) as f64;
+            Cf64::from_polar(1.0 + a, 6.0 * b)
+        });
+        let mut cfg = polarimetric_cfg();
+        cfg.phase_linking.ministack_size = 4;
+        cfg.phase_linking.half_window = dolphin_core::HalfWindow { y: 2, x: 2 };
+        cfg.output_options.strides = dolphin_core::Strides { y: 1, x: 1 };
+        let seq = sequential_config(&cfg);
+        let engine = ComputeEngine::new(dolphin_core::config::ComputeBackend::Cpu);
+        let single = crate::sequential::run_sequential(stack.view(), &seq, &engine).unwrap();
+        let polar = run_sequential_polarimetric(
+            &[stack.view()],
+            None,
+            &seq,
+            polarimetric_params(&cfg),
+            None,
+        )
+        .unwrap();
+        let phase = (&single.cpx_phase - &polar.cpx_phase)
+            .iter()
+            .map(|z| z.norm())
+            .fold(0.0, f64::max);
+        assert!(phase < 1e-9, "phase diff {phase}");
+        let coherence = (&single.temporal_coherence - &polar.temporal_coherence)
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0, f64::max);
+        assert!(coherence < 1e-9, "temporal coherence diff {coherence}");
     }
 }

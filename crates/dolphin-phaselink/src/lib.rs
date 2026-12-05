@@ -20,6 +20,7 @@ pub mod fused;
 pub mod gpu;
 pub mod interpolation;
 pub mod phasebias;
+pub mod polarimetric;
 pub mod quality;
 pub mod similarity;
 pub mod source_influence;

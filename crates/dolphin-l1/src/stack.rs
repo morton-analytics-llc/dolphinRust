@@ -25,7 +25,7 @@ use chrono::{DateTime, Duration, Utc};
 use dolphin_corrections::ionosphere::IonexMaps;
 
 use crate::cdse::{BurstId, BurstQuery, BurstRecord, CdseClient};
-use crate::cslc_h5::{write_cslc, CslcProvenance};
+use crate::cslc_h5::{write_cslc, write_cslc_polarization, CslcProvenance};
 use crate::dem::{Dem, LonLatBounds};
 use crate::error::{L1Error, Result};
 use crate::geocode::{geocode_burst, GeocodedBurst};
@@ -47,6 +47,10 @@ pub struct StackRequest {
     pub burst_id: BurstId,
     /// Polarisation, e.g. `VV`.
     pub polarization: String,
+    /// Further polarisations of the same bursts written into each date's
+    /// file beside `polarization` (`/data/<POL>`), e.g. `["VH"]` for the
+    /// full IW dual-pol pair; empty for single-pol.
+    pub additional_polarizations: Vec<String>,
     /// First acquisition time (inclusive).
     pub start: DateTime<Utc>,
     /// Last acquisition time (exclusive).
@@ -194,6 +198,9 @@ pub fn process_stack(client: &mut CdseClient, request: &StackRequest) -> Result<
             .join(output_name(request, &acquisition.burst));
         let geocoded = acquisition.geocode(dem, request)?;
         write_date(&path, &geocoded, &acquisition, request)?;
+        for polarization in &request.additional_polarizations {
+            write_polarization(client, request, &acquisition, polarization, dem, &path)?;
+        }
         tracing::info!(file = %path.display(), orbit = %acquisition.orbit.orbit_type, "wrote CSLC");
         outputs.push(StackOutput {
             sensing_start: acquisition.burst.sensing_start,
@@ -226,7 +233,15 @@ fn current_output(
     let Some(path) = found else {
         return Ok(None);
     };
-    let orbit_type = hdf5::File::open(&path)?
+    let file = hdf5::File::open(&path)?;
+    let complete = request
+        .additional_polarizations
+        .iter()
+        .all(|pol| file.dataset(&format!("data/{pol}")).is_ok());
+    if !complete {
+        return Ok(None);
+    }
+    let orbit_type = file
         .dataset("metadata/orbit/orbit_type")?
         .read_scalar::<hdf5::types::FixedAscii<64>>()?;
     if orbit_type.as_str() == "POEORB" {
@@ -239,6 +254,56 @@ fn current_output(
         record.azimuth_time + margin + Duration::seconds(4),
     )?;
     Ok((!best.is_precise()).then_some(path))
+}
+
+/// Geocode `polarization` of `acquisition`'s burst (same date, orbit, DEM
+/// and ionosphere) and add it to the date's file at `path`.
+fn write_polarization(
+    client: &mut CdseClient,
+    request: &StackRequest,
+    acquisition: &Acquisition,
+    polarization: &str,
+    dem: &Dem,
+    path: &Path,
+) -> Result<()> {
+    let time = acquisition.record.azimuth_time;
+    let query = BurstQuery {
+        burst_id: request.burst_id,
+        polarization: polarization.to_string(),
+        start: time - Duration::seconds(2),
+        end: time + Duration::seconds(2),
+    };
+    let record = client
+        .search_bursts(&query)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            L1Error::NotFound(format!(
+                "{polarization} burst of {} at {time}",
+                request.burst_id.opera()
+            ))
+        })?;
+    let cache = &request.cache_dir;
+    let safe = client.download_burst(&record, &cache.join("bursts"))?;
+    let iw2 = match record.swath_identifier.as_str() {
+        "IW2" => None,
+        _ => Some(client.download_iw2_annotation(&record, &cache.join("annotations"))?),
+    };
+    let burst = S1Burst::open(&safe, polarization, iw2.as_deref())?;
+    let geocoded = geocode_burst(
+        &burst,
+        &acquisition.orbit,
+        dem,
+        &request.grid,
+        false,
+        acquisition.ionosphere.as_ref(),
+    )?;
+    write_cslc_polarization(path, &geocoded, &burst)?;
+    tracing::info!(file = %path.display(), polarization, "added polarisation");
+    if let Some(burst_dir) = safe.parent().filter(|d| d.is_dir() && !request.keep_raw) {
+        std::fs::remove_dir_all(burst_dir)?;
+    }
+    Ok(())
 }
 
 fn stack_dem(first: &Acquisition) -> Result<Dem> {

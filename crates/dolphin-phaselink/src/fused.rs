@@ -158,7 +158,7 @@ pub struct SourceReplayEstimate {
 }
 
 /// One output pixel's fused products — the only thing retained per pixel.
-struct PixelFused {
+pub(crate) struct PixelFused {
     phase: Array1<Cf64>,
     temp_coh: f64,
     crlb: Option<Array1<f64>>,
@@ -589,7 +589,7 @@ fn fixed_branch_status(
 
 /// Run every fused consumer against a precomputed coherence matrix, retaining
 /// only the per-pixel products. Shared by the masked and unmasked paths.
-fn fused_from_coh(c: Array2<Cf64>, p: FusedParams) -> PixelFused {
+pub(crate) fn fused_from_coh(c: Array2<Cf64>, p: FusedParams) -> PixelFused {
     let est = process_coherence_matrix(
         c.view(),
         p.use_evd,
@@ -659,7 +659,7 @@ fn unit_phasor(z: Cf64) -> Cf64 {
 
 /// Pack per-pixel fused products into the stacked output arrays, idx-ordered the
 /// same way the separate stages assemble theirs (`r = idx/out_cols`).
-fn pack(
+pub(crate) fn pack(
     pixels: Vec<PixelFused>,
     shape: (usize, usize, usize),
     params: &FusedParams,

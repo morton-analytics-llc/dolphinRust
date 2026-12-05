@@ -62,6 +62,9 @@ enum Command {
         /// Polarisation.
         #[arg(long, default_value = "VV")]
         polarization: String,
+        /// Further polarisations written into the same files, e.g. `VH`.
+        #[arg(long, value_delimiter = ',')]
+        additional_polarizations: Vec<String>,
         /// First acquisition date (YYYY-MM-DD, inclusive).
         #[arg(long)]
         start: chrono::NaiveDate,
@@ -154,6 +157,7 @@ fn main() -> Result<()> {
         Command::Cslc {
             burst_id,
             polarization,
+            additional_polarizations,
             start,
             end,
             burst_db,
@@ -180,6 +184,7 @@ fn main() -> Result<()> {
             let request = dolphin_l1::stack::StackRequest {
                 burst_id,
                 polarization,
+                additional_polarizations,
                 start: day(start).context("start date")?,
                 end: day(end + chrono::Duration::days(1)).context("end date")?,
                 grid,
