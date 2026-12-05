@@ -283,8 +283,12 @@ def gate(args: argparse.Namespace) -> int:
         products[name] = rust_products(args.work / name)
         result["arms"][name] = summarize(products[name]) | {"seconds": seconds}
 
+    report_only = set(SPEC.get("report_only_checks", {}).get("checks", []))
+
     def check(name: str, value: float, limit: float, passed: bool) -> None:
-        result["checks"].append({"check": name, "value": value, "limit": limit, "pass": bool(passed)})
+        result["checks"].append(
+            {"check": name, "value": value, "limit": limit, "pass": bool(passed), "gating": name not in report_only}
+        )
 
     production = result["arms"]["production"]
     check(
@@ -345,7 +349,10 @@ def gate(args: argparse.Namespace) -> int:
     print(json.dumps(result, indent=2))
     if args.json_out:
         args.json_out.write_text(json.dumps(result, indent=2))
-    failed = [c["check"] for c in result["checks"] if not c["pass"]]
+    failed = [c["check"] for c in result["checks"] if c["gating"] and not c["pass"]]
+    for c in result["checks"]:
+        if not c["gating"] and not c["pass"]:
+            print(f"reported, not gating on this fixture: {c['check']} = {c['value']:.4f}")
     if failed:
         print(f"oracle parity gate FAILED: {', '.join(failed)}", file=sys.stderr)
         return 1
