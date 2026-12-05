@@ -319,6 +319,29 @@ All notable changes to dolphinRust are documented here. The format follows
   not worse than the old on any frozen metric, and no reduction in junction steps was measured.
 
 ### Fixed
+- **Publication no longer drops a pixel for lacking an unwrap component in one interferogram**
+  (PR #273 oracle parity gate). `restrict_component_mask` kept a pixel only if it had a nonzero
+  component in every interferogram, and the reference's component when there was one, so one
+  season of fragmented interferograms removed the pixel from the whole series: 2.4% of pixels
+  survived on the 57-date Missoula stack where dolphin 0.42.0 keeps 55.2%. dolphin applies no
+  such mask: its default L1 inversion (`timeseries.invert_unw_network`) never reads the
+  conncomps, and they only steer `select_reference_point` (`_get_largest_conncomp_mask`), which
+  dolphinRust's reference selection already mirrors. The mask is gone; 62.6% now survive.
+- **The L1 inversion drops a blanked interferogram instead of the pixel.** `invert_stack_l1`
+  propagated any NaN observation to every date, so each interferogram the loop-closure QC
+  blanked cost the pixel its series under the production L1 solve. It now solves on the finite
+  interferograms, as the L2 path already did, and is NaN only when they no longer connect every
+  date.
+- **Loop-closure QC never cuts a date out of a pixel's network.** Blanking both members of a
+  stack-end tie, or every interferogram of one bad acquisition, left a date with no
+  interferogram, and the pixel lost every date (86 of 8,000 pixels on the Missoula stack, 1.08%
+  against the gate's 1%). A blanking that would split the network is not made and the loop is
+  left to the L1 solve, as dolphin leaves every failed loop; an unattributable failed loop
+  blanks its own three members rather than the whole pixel. The QC now removes no pixel there.
+- **The oracle parity gate reads the CSLCs the right way up.** dolphin opens them through GDAL's
+  netCDF driver, which reads them bottom-up, so its rasters were flipped north-south against the
+  HDF5 array and dolphinRust (mean-amplitude correlation 0.04 as compared, 0.90 flipped).
+  `validation/oracle_parity.py` runs the oracle with `GDAL_NETCDF_BOTTOMUP=NO`.
 - **A spawn no longer races an HDF5 close-then-reopen** (issue #258). Marking descriptors
   close-on-exec (#214) left the window between `fork` and `exec`: a child forked while an HDF5
   file was open still shared its `flock` until it exec'd, so a reopen in that window failed
@@ -438,6 +461,10 @@ All notable changes to dolphinRust are documented here. The format follows
   `velocity_sigma.tif`, now scores.
 
 ### Breaking changes
+- `PublicationQuality` loses `component_rejected_pixels`, `component_rejected_per_band` and
+  `component_worst_band`: publication no longer rejects pixels by component membership, so
+  there is nothing to count. eo's `gp-dolphin` reads them into manifest annotations and must
+  drop those reads when it bumps.
 - **GLRT SHP selection now uses whole-stack amplitude statistics, as dolphin does** (issue
   #165). The sequential pass used to compare each ministack's own amplitude mean and variance
   (about 15 dates). dolphin computes one mean/dispersion pair over the whole input stack before

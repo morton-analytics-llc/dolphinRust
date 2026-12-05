@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -106,10 +107,10 @@ def cslc_files(fixture: Path) -> list[Path]:
     return files
 
 
-def logged(command: list[str], log_path: Path) -> None:
+def logged(command: list[str], log_path: Path, env: dict[str, str] | None = None) -> None:
     """Run `command` into `log_path`; on failure print the log tail and raise."""
     with log_path.open("w") as log:
-        code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env).returncode
     if code != 0:
         print("".join(log_path.read_text().splitlines(keepends=True)[-40:]), file=sys.stderr)
         raise subprocess.CalledProcessError(code, command)
@@ -137,9 +138,14 @@ cfg = DisplacementWorkflow(
 )
 cfg.to_yaml({str(work / "config.yaml")!r})
 """
-    subprocess.run([python, "-c", script], check=True)
+    # dolphin opens the CSLCs through GDAL's netCDF driver, which does not take
+    # their y_coordinates as a CF axis and so reads them bottom-up by default:
+    # the oracle's grid came out flipped north-south against the HDF5 array and
+    # dolphinRust. Read the array in file order so the grids align pixel for pixel.
+    env = os.environ | {"GDAL_NETCDF_BOTTOMUP": "NO"}
+    subprocess.run([python, "-c", script], check=True, env=env)
     started = time.time()
-    logged([str(Path(python).parent / "dolphin"), "run", str(work / "config.yaml")], work / "oracle.log")
+    logged([str(Path(python).parent / "dolphin"), "run", str(work / "config.yaml")], work / "oracle.log", env)
     return time.time() - started
 
 

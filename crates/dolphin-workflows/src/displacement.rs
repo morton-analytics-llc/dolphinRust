@@ -162,16 +162,6 @@ impl VelocityEstimator {
 /// Publication eligibility and executed closure QC, not scientific qualification.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PublicationQuality {
-    /// Previously eligible pixels excluded by component membership.
-    pub component_rejected_pixels: usize,
-    /// Eligible pixels each interferogram's component membership rejected on
-    /// its own, indexed like `interferogram_pairs`. With a reference, a pixel
-    /// must share the reference's label in every band, so one interferogram
-    /// that unwrapped as two regions removes the far side for every date; this
-    /// is where that shows. A pixel rejected by several bands counts in each.
-    pub component_rejected_per_band: Vec<usize>,
-    /// The band that rejected the most pixels, `None` when none rejected any.
-    pub component_worst_band: Option<usize>,
     /// Whether the published series carries a final spatial reference.
     pub spatial_reference: SpatialReferenceStatus,
     /// disabled, unavailable_no_triangles, or evaluated.
@@ -1058,9 +1048,8 @@ impl EdgeHalo {
 
 /// Automatic reference among pixels valid on every date, by the configured
 /// rule. `coherent_support` also confines candidates to the largest joint unwrap
-/// component, the region publication keeps when it masks pixels outside the
-/// reference's component (dolphin restricts to the largest region of its
-/// connected-component intersection for the same reason); with no labelled
+/// component, as dolphin 0.42 `select_reference_point` restricts candidates to
+/// the largest region of its connected-component intersection; with no labelled
 /// pixel it proceeds without that restriction, as dolphin does. An empty
 /// candidate pool falls back to `largest_component_centroid`, recorded as such.
 fn select_valid_reference_point(
@@ -2024,43 +2013,6 @@ fn restrict_publication_mask(
     Ok(())
 }
 
-/// Keep only pixels with a component in every interferogram — the reference's
-/// component, when there is one. Returns, per band, how many of the pixels
-/// eligible on entry that band alone rejected; a pixel rejected by several
-/// bands counts in each, so the worst band is visible whatever the band order.
-fn restrict_component_mask(
-    mask: &mut Array2<bool>,
-    components: ndarray::ArrayView3<'_, u32>,
-    interferogram_count: usize,
-    reference: Option<(usize, usize)>,
-) -> Result<Vec<usize>> {
-    anyhow::ensure!(
-        components.dim() == (interferogram_count, mask.nrows(), mask.ncols()),
-        "connected-component dimensions do not match the publication grid and network"
-    );
-    anyhow::ensure!(
-        interferogram_count > 0,
-        "publication requires unwrap connected components"
-    );
-    let eligible = mask.clone();
-    let mut rejected_per_band = Vec::with_capacity(interferogram_count);
-    for band in components.axis_iter(Axis(0)) {
-        let label = reference.map(|point| band.get(point).copied().unwrap_or(0));
-        anyhow::ensure!(label != Some(0), "reference has no connected component");
-        let mut rejected = 0;
-        ndarray::Zip::from(&mut *mask)
-            .and(&eligible)
-            .and(band)
-            .for_each(|valid, &was_eligible, &component| {
-                let keep = component != 0 && label.is_none_or(|value| value == component);
-                rejected += usize::from(was_eligible && !keep);
-                *valid &= keep;
-            });
-        rejected_per_band.push(rejected);
-    }
-    Ok(rejected_per_band)
-}
-
 #[allow(clippy::too_many_lines)]
 fn emit_displacement(
     cfg: &DisplacementWorkflow,
@@ -2121,13 +2073,6 @@ fn emit_displacement(
         },
         &mut spatial.validity_mask,
     )?;
-    let eligible_before_components = spatial.validity_mask.iter().filter(|&&valid| valid).count();
-    let mut component_rejected_per_band = restrict_component_mask(
-        &mut spatial.validity_mask,
-        spatial.unwrap_connected_components.view(),
-        spatial.interferogram_pairs.len(),
-        None,
-    )?;
     let unwrap_component = crop.map(|_| {
         crate::crop::label_unwrap_components(
             spatial.unwrap_connected_components.view(),
@@ -2168,14 +2113,12 @@ fn emit_displacement(
                     "no pixel surviving the publication quality masks meets the configured reference coherence threshold"
                 );
                 let analysed = spatial.validity_mask.len();
-                let component_rejected: usize = component_rejected_per_band.iter().sum();
                 let closure = closure_masked.map_or(String::new(), |masked| {
                     format!("; loop closure masked {masked} of {analysed} analysed pixels")
                 });
                 let reason = format!(
                     "no displacement-valid pixel survives the publication masks \
-                     ({eligible_before_components} of {analysed} analysed pixels were eligible \
-                     before component membership, which rejected {component_rejected}{closure})"
+                     (of {analysed} analysed pixels{closure})"
                 );
                 tracing::warn!(
                     stage = "publication",
@@ -2188,18 +2131,6 @@ fn emit_displacement(
     } else {
         SpatialReferenceStatus::Selected
     };
-    let referenced_rejections = restrict_component_mask(
-        &mut spatial.validity_mask,
-        spatial.unwrap_connected_components.view(),
-        spatial.interferogram_pairs.len(),
-        spatial.reference_point,
-    )?;
-    for (total, rejected) in component_rejected_per_band
-        .iter_mut()
-        .zip(referenced_rejections)
-    {
-        *total += rejected;
-    }
     let unwrap_component_census = unwrap_component.as_ref().map(|labels| {
         crate::crop::unwrap_component_provenance(labels.view(), spatial.reference_point)
     });
@@ -2218,26 +2149,8 @@ fn emit_displacement(
             .into());
         }
     }
-    let component_worst_band = component_rejected_per_band
-        .iter()
-        .enumerate()
-        .filter(|(_, &rejected)| rejected > 0)
-        .max_by_key(|(_, &rejected)| rejected)
-        .map(|(band, _)| band);
-    tracing::info!(
-        stage = "publication",
-        component_rejected_pixels = eligible_before_components
-            - spatial.validity_mask.iter().filter(|&&valid| valid).count(),
-        worst_band = ?component_worst_band,
-        worst_band_pair = ?component_worst_band.map(|band| spatial.interferogram_pairs[band]),
-        "eligible pixels rejected by each interferogram's component membership: {component_rejected_per_band:?}"
-    );
     spatial.apply_validity_mask();
     let publication_quality = PublicationQuality {
-        component_rejected_pixels: eligible_before_components
-            - spatial.validity_mask.iter().filter(|&&valid| valid).count(),
-        component_rejected_per_band,
-        component_worst_band,
         spatial_reference,
         closure_qc_status: if !cfg.timeseries_options.mask_unwrap_loop_errors {
             "disabled"
@@ -6433,25 +6346,6 @@ fn write_bands(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn publication_components_require_each_band_reference_membership() {
-        let components = ndarray::array![[[1, 2, 1, 0]], [[8, 8, 9, 8]]];
-        let mut mask = Array2::from_elem((1, 4), true);
-        let rejected = restrict_component_mask(&mut mask, components.view(), 2, None).unwrap();
-        assert_eq!(mask, ndarray::array![[true, true, true, false]]);
-        assert_eq!(rejected, vec![1, 0], "only band 0 has an unlabelled pixel");
-        let rejected =
-            restrict_component_mask(&mut mask, components.view(), 2, Some((0, 0))).unwrap();
-        assert_eq!(mask, ndarray::array![[true, false, false, false]]);
-        assert_eq!(
-            rejected,
-            vec![1, 1],
-            "each band rejects one eligible pixel on its own"
-        );
-        assert!(restrict_component_mask(&mut mask, components.view(), 1, None).is_err());
-        assert!(restrict_component_mask(&mut mask, components.view(), 2, Some((0, 3))).is_err());
-    }
-
-    #[test]
     fn publication_masks_restrict_support() {
         let path = std::env::temp_dir().join("configured_publication_mask.tif");
         let geo = GeoInfo {
@@ -6928,20 +6822,33 @@ mod tests {
         cfg.timeseries_options.method = TimeseriesMethod::L2;
         cfg.timeseries_options.use_coherence_weights = false;
         cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        let pairs = vec![(0, 1), (1, 2), (0, 2)];
-        // 16 pixels (the root floor) closing exactly, and one whose spanning
+        let pairs = vec![(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)];
+        let phase = [0.0, 1.3, 2.9, 4.1];
+        // 16 pixels (the root floor) closing exactly, and one whose (1, 2)
         // interferogram carries a cycle error the loop QC masks.
-        let mut dphi = Array3::from_shape_fn((3, 4, 4), |(band, _, _)| (band + 1) as f64);
-        dphi[(2, 0, 1)] = 10.0;
+        let mut dphi = Array3::from_shape_fn((pairs.len(), 4, 4), |(k, _, _)| {
+            let (i, j) = pairs[k];
+            phase[j] - phase[i]
+        });
+        dphi[(2, 0, 1)] += std::f64::consts::TAU;
         let components = Array3::from_elem(dphi.dim(), 1);
         let (inversion, qc) =
             solve_time_series(&cfg, dphi, components.view(), &pairs, None, true).unwrap();
         assert!(qc.is_some());
         let retained = inversion.fixed_l2_inputs.unwrap();
-        assert!(retained.pixel_map((0, 0)).is_ok());
         assert_eq!(
-            retained.pixel_map((0, 1)).unwrap_err().status,
-            dolphin_timeseries::inversion::PixelL2MapStatus::InsufficientObservations
+            retained
+                .pixel_map((0, 0))
+                .unwrap()
+                .valid_observation_indices(),
+            &[0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            retained
+                .pixel_map((0, 1))
+                .unwrap()
+                .valid_observation_indices(),
+            &[0, 1, 3, 4]
         );
     }
     #[test]
@@ -8408,8 +8315,6 @@ mod tests {
         assert!(out.validity_mask.iter().all(|&valid| !valid));
         let quality = &out.publication_quality;
         assert_eq!(quality.closure_qc_status, "evaluated");
-        assert_eq!(quality.component_rejected_per_band, vec![0, 0, 0]);
-        assert_eq!(quality.component_worst_band, None);
         match &quality.spatial_reference {
             SpatialReferenceStatus::Unavailable { reason } => {
                 assert!(
@@ -10673,14 +10578,14 @@ mod tests {
         assert_eq!(dphi, original);
     }
 
-    /// Enabled on a network with loops, a 2π error is masked out of every
-    /// interferogram at that pixel before the solve sees it.
+    /// Enabled on a network with loops, a 2π error is masked out of the
+    /// interferogram that carries it before the solve sees it.
     #[test]
     fn loop_closure_gate_masks_a_cycle_error() {
         let mut cfg = DisplacementWorkflow::default();
         cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        let pairs = vec![(0, 1), (0, 2), (1, 2)];
-        let phase = [0.0, 1.3, 2.9];
+        let pairs = vec![(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)];
+        let phase = [0.0, 1.3, 2.9, 4.1];
         let mut dphi = Array3::from_shape_fn((pairs.len(), 4, 4), |(k, _, _)| {
             let (i, j) = pairs[k];
             phase[j] - phase[i]
@@ -10692,7 +10597,9 @@ mod tests {
             .unwrap()
             .expect("qc ran");
         assert!(qc.bad_loop_count[(1, 1)] > 0.0);
-        assert!(dphi.slice(s![.., 1, 1]).iter().all(|v| v.is_nan()));
+        for (k, value) in dphi.slice(s![.., 1, 1]).iter().enumerate() {
+            assert_eq!(value.is_nan(), k == 2, "interferogram {:?}", pairs[k]);
+        }
         assert!(dphi.slice(s![.., 0, 0]).iter().all(|v| v.is_finite()));
     }
 

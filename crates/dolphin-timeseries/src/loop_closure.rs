@@ -50,6 +50,7 @@
 //! graded, and counted in [`LoopClosureQc::unjudged_small_triple_pixels`].
 
 use crate::loop_correction::LoopClosureCorrection;
+use crate::network::network_components;
 use ndarray::{Array2, Array3, ArrayView3};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -121,8 +122,7 @@ pub struct LoopClosureQc {
     pub small_root_triples: usize,
     /// Interferograms to blank before the SBAS solve, `(n_ifgs, rows, cols)`:
     /// at each pixel, the members its failed loops are attributed to (see
-    /// [`blanked_interferograms`]). Every interferogram of a pixel is blanked
-    /// only when a failed loop cannot be attributed.
+    /// [`blanked_interferograms`]).
     pub masked_interferograms: Array3<bool>,
     /// Integer-cycle correction applied to the stack before this QC ran
     /// (issue #142), when enabled. With it, every layer above describes the
@@ -142,8 +142,8 @@ impl LoopClosureQc {
         })
     }
 
-    /// Pixels that lose every interferogram before the SBAS solve: a failed
-    /// loop there could not be attributed to particular interferograms.
+    /// Pixels that lose every interferogram before the SBAS solve, because
+    /// their failed loops cover the whole network.
     #[must_use]
     pub fn masked_pixel_mask(&self) -> Array2<bool> {
         let (n_ifgs, rows, cols) = self.masked_interferograms.dim();
@@ -233,6 +233,7 @@ pub fn loop_closure_qc(
             pixel_loop_stats(
                 unwrapped,
                 connected_components,
+                pairs,
                 &triplets,
                 &roots,
                 (row, col),
@@ -356,6 +357,7 @@ fn rounded_median_cycles(values: &mut [f64]) -> f64 {
 fn pixel_loop_stats(
     unwrapped: ArrayView3<f64>,
     connected_components: ArrayView3<u32>,
+    pairs: &[(usize, usize)],
     triplets: &[Triplet],
     roots: &[ComponentRoots],
     (row, col): (usize, usize),
@@ -396,7 +398,13 @@ fn pixel_loop_stats(
         evaluable,
         worst_residual_cycles: worst,
         withheld_small_triple,
-        blanked: blanked_interferograms(&verdicts, unwrapped.dim().0),
+        blanked: blanked_interferograms(
+            &verdicts,
+            pairs,
+            &(0..pairs.len())
+                .map(|k| unwrapped[(k, row, col)].is_finite())
+                .collect::<Vec<_>>(),
+        ),
     }
 }
 
@@ -408,14 +416,40 @@ fn pixel_loop_stats(
 /// the best-scoring members are blanked (all of them on a tie: at the end of a
 /// nearest-2 stack the short pair and the span share their only loop, and the
 /// loop cannot say which is wrong). Their loops are then explained, and the
-/// scoring repeats until none is left. A failed loop whose best member scores
-/// no more than zero is attributed to nothing, and the pixel loses every
-/// interferogram, so no failed loop ever reaches the solve.
+/// scoring repeats until none is left. Failed loops whose best member scores
+/// no more than zero cannot single out a member, so all three members of each
+/// are blanked, as on a tie.
 ///
-/// Blanking the pixel at the first failed loop, as this gate did, made a
-/// pixel's survival fall as `(1 − p)^(n − 2)` with stack length `n`.
-fn blanked_interferograms(verdicts: &[(Triplet, bool)], n_ifgs: usize) -> Vec<usize> {
+/// A blanking that would split the pixel's network (`finite` marks the
+/// interferograms it has) is not made: it would cost the pixel every date, not
+/// one interferogram. Those loops are left to the solve, as dolphin leaves
+/// every failed loop. Blanking the pixel at the first failed loop, as this gate
+/// did, made a pixel's survival fall as `(1 − p)^(n − 2)` with stack length
+/// `n`; so did blanking a date out of its network at the ends of the stack or
+/// at one bad acquisition.
+fn blanked_interferograms(
+    verdicts: &[(Triplet, bool)],
+    pairs: &[(usize, usize)],
+    finite: &[bool],
+) -> Vec<usize> {
+    let n_ifgs = pairs.len();
+    let n_dates = pairs.iter().map(|&(_, later)| later + 1).max().unwrap_or(0);
     let members = |t: &Triplet| [t.early, t.late, t.span];
+    let mut usable = finite.to_vec();
+    let mut blanked = Vec::new();
+    // Blank `set` if the pixel's remaining network still connects every date.
+    let mut blank = |set: &[usize], usable: &mut Vec<bool>| {
+        let kept: Vec<(usize, usize)> = (0..n_ifgs)
+            .filter(|&k| usable[k] && !set.contains(&k))
+            .map(|k| pairs[k])
+            .collect();
+        if network_components(n_dates, &kept).len() == 1 {
+            for &k in set {
+                usable[k] = false;
+            }
+            blanked.extend_from_slice(set);
+        }
+    };
     let mut closed = vec![0_i64; n_ifgs];
     for (triplet, _) in verdicts.iter().filter(|(_, failed)| !failed) {
         for k in members(triplet) {
@@ -427,7 +461,6 @@ fn blanked_interferograms(verdicts: &[(Triplet, bool)], n_ifgs: usize) -> Vec<us
         .filter(|(_, failed)| *failed)
         .map(|(triplet, _)| *triplet)
         .collect();
-    let mut blanked = Vec::new();
     while !unexplained.is_empty() {
         let mut failures = vec![0_i64; n_ifgs];
         for triplet in &unexplained {
@@ -443,15 +476,23 @@ fn blanked_interferograms(verdicts: &[(Triplet, bool)], n_ifgs: usize) -> Vec<us
             .max()
             .unwrap_or(0);
         if best <= 0 {
-            return (0..n_ifgs).collect();
+            for triplet in &unexplained {
+                let set: Vec<usize> = members(triplet)
+                    .into_iter()
+                    .filter(|&k| usable[k])
+                    .collect();
+                blank(&set, &mut usable);
+            }
+            break;
         }
         let chosen: Vec<usize> = (0..n_ifgs)
             .filter(|&k| failures[k] > 0 && score(k) == best)
             .collect();
         unexplained.retain(|triplet| !members(triplet).iter().any(|k| chosen.contains(k)));
-        blanked.extend(chosen);
+        blank(&chosen, &mut usable);
     }
     blanked.sort_unstable();
+    blanked.dedup();
     blanked
 }
 
@@ -656,22 +697,24 @@ mod tests {
     }
 
     /// At the end of the stack a failed loop cannot say which of its two
-    /// one-loop members is wrong; both are blanked rather than guessing.
+    /// one-loop members is wrong, and blanking both would cut the first date
+    /// out of the pixel's network and cost it every date. The loop is left to
+    /// the solve.
     #[test]
-    fn a_tie_blanks_every_candidate() {
+    fn a_tie_never_splits_the_network() {
         let (pairs, mut unwrapped) = consistent_network();
         let first = pairs.iter().position(|&pair| pair == (0, 1)).unwrap();
-        let span = pairs.iter().position(|&pair| pair == (0, 2)).unwrap();
         unwrapped[(first, 4, 4)] += std::f64::consts::TAU;
         let qc = qc(&unwrapped, &pairs);
+        assert!(qc.failed_mask()[(4, 4)], "the loop still fails");
         mask_failed_loops(&mut unwrapped, &qc);
-
-        let blanked: Vec<usize> = (0..pairs.len())
-            .filter(|&k| unwrapped[(k, 4, 4)].is_nan())
-            .collect();
-        let mut expected = vec![first, span];
-        expected.sort_unstable();
-        assert_eq!(blanked, expected);
+        assert!(
+            unwrapped
+                .slice(ndarray::s![.., 4, 4])
+                .iter()
+                .all(|v| v.is_finite()),
+            "blanking (0, 1) and (0, 2) would leave date 0 with no interferogram"
+        );
     }
 
     /// Each interferogram is unwrapped independently, so it carries its own
