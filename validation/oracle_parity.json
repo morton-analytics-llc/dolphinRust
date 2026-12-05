@@ -24,7 +24,14 @@
     "valid_fraction_below_oracle": 0.02,
     "temporal_coherence_below_oracle": 0.02,
     "velocity_corr_min": 0.95,
-    "velocity_scale_tolerance": 0.02
+    "velocity_scale_tolerance": 0.02,
+    "cycle_step_comment": "velocity_corr and velocity_scale are measured on common pixels where neither engine has a cycle step (see cycle_step), since the offset between unwrap components that no engine can resolve is arbitrary and differs between two independent unwraps. So that the exclusion cannot hide a regression, dolphinRust's cycle-step fraction over its own valid pixels may exceed dolphin's over its own by at most 2 percentage points. The excluded fraction is reported every run.",
+    "cycle_step_fraction_above_oracle": 0.02
+  },
+  "cycle_step": {
+    "comment": "A pixel has a cycle step when, at any date with window_dates dates on each side, the median displacement of the next window_dates dates differs from the median of the previous window_dates by more than min_step_cycles of a cycle (wavelength_m / 2 of LOS displacement; 0.5 cycle = 13.9 mm for Sentinel-1). Computed on each engine's own per-date displacement series over its valid velocity pixels.",
+    "window_dates": 5,
+    "min_step_cycles": 0.5
   },
   "rust_only_steps": {
     "comment": "Steps dolphin does not have. Each is run on and off on the same stack; turning it on may remove at most 1% of the grid's pixels from the valid velocity set. A step that removes more is masking real signal and fails the gate.",

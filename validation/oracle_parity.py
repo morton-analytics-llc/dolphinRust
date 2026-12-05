@@ -207,6 +207,7 @@ def oracle_products(work: Path) -> dict[str, np.ndarray]:
         # dolphin writes masked pixels as 0 in its timeseries rasters.
         "velocity": read(work / "timeseries" / "velocity.tif", zero_is_nodata=True),
         "temporal_coherence": read(coherence[0]),
+        "displacement": np.stack([read(path) for path in sorted((work / "timeseries").glob("2*_2*.tif"))]),
     }
 
 
@@ -214,6 +215,7 @@ def rust_products(work: Path) -> dict[str, np.ndarray]:
     return {
         "velocity": read(work / "velocity.tif"),
         "temporal_coherence": read(work / "temporal_coherence.tif"),
+        "displacement": np.stack([read(path) for path in sorted(work.glob("displacement_*.tif"))]),
     }
 
 
@@ -229,8 +231,31 @@ def summarize(products: dict[str, np.ndarray]) -> dict:
     }
 
 
-def velocity_agreement(oracle: np.ndarray, rust: np.ndarray) -> dict:
+def cycle_steps(displacement: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Pixels whose series carries an integer-cycle unwrap break.
+
+    At every date t with `window_dates` dates on each side, the step is the
+    median of the next `window_dates` displacements minus the median of the
+    previous `window_dates`. A pixel is stepped when any step exceeds
+    `min_step_cycles` of a cycle (one cycle is wavelength / 2 of LOS
+    displacement). Deterministic: a fixed window and threshold, no fitting.
+    """
+    rule = SPEC["cycle_step"]
+    window, limit = rule["window_dates"], rule["min_step_cycles"] * SPEC["wavelength_m"] / 2
+    series = displacement[:, valid]
+    worst = np.zeros(series.shape[1])
+    for t in range(window, series.shape[0] - window + 1):
+        step = np.median(series[t : t + window], axis=0) - np.median(series[t - window : t], axis=0)
+        worst = np.maximum(worst, np.abs(step))
+    stepped = np.zeros(valid.shape, dtype=bool)
+    stepped[valid] = worst > limit
+    return stepped
+
+
+def velocity_agreement(oracle: np.ndarray, rust: np.ndarray, keep: np.ndarray | None = None) -> dict:
     both = np.isfinite(oracle) & np.isfinite(rust)
+    if keep is not None:
+        both &= keep
     o, r = oracle[both], rust[both]
     if o.size < 2:
         return {"pixels_both": int(o.size), "corr": float("nan"), "scale": float("nan"), "offset": float("nan")}
@@ -276,7 +301,32 @@ def gate(args: argparse.Namespace) -> int:
         production["temporal_coherence_mean"]
         >= result["oracle"]["temporal_coherence_mean"] - thresholds["temporal_coherence_below_oracle"],
     )
-    agreement = velocity_agreement(oracle["velocity"], products["production"]["velocity"])
+    rust = products["production"]
+    oracle_valid, rust_valid = np.isfinite(oracle["velocity"]), np.isfinite(rust["velocity"])
+    oracle_steps = cycle_steps(oracle["displacement"], oracle_valid)
+    rust_steps = cycle_steps(rust["displacement"], rust_valid)
+    common = oracle_valid & rust_valid
+    unstepped = ~oracle_steps & ~rust_steps
+    result["cycle_steps"] = {
+        "oracle_fraction": float(oracle_steps.sum() / oracle_valid.sum()),
+        "rust_fraction": float(rust_steps.sum() / rust_valid.sum()),
+        "common_pixels": int(common.sum()),
+        "excluded_pixels": int((common & ~unstepped).sum()),
+        "excluded_fraction": float((common & ~unstepped).sum() / common.sum()),
+    }
+    print(
+        f"velocity agreement excludes {result['cycle_steps']['excluded_pixels']} of "
+        f"{result['cycle_steps']['common_pixels']} common pixels "
+        f"({result['cycle_steps']['excluded_fraction']:.1%}) with a cycle step in either engine"
+    )
+    check(
+        "rust_cycle_step_fraction_vs_oracle",
+        result["cycle_steps"]["rust_fraction"] - result["cycle_steps"]["oracle_fraction"],
+        thresholds["cycle_step_fraction_above_oracle"],
+        result["cycle_steps"]["rust_fraction"]
+        <= result["cycle_steps"]["oracle_fraction"] + thresholds["cycle_step_fraction_above_oracle"],
+    )
+    agreement = velocity_agreement(oracle["velocity"], rust["velocity"], unstepped)
     result["velocity_agreement"] = agreement
     check("velocity_corr", agreement["corr"], thresholds["velocity_corr_min"], agreement["corr"] >= thresholds["velocity_corr_min"])
     check(
