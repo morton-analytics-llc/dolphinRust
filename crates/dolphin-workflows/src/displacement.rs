@@ -51,6 +51,7 @@ use dolphin_unwrap::{CostMode, InitMethod, TophuConfig, UnwrapConfig, WhirlwindC
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, ArrayViewMut2, Axis};
 use sha2::{Digest, Sha256};
 
+use crate::acquisition_screening::screen_inputs;
 use crate::burst::{
     burst_offset, frame_grid, resolve_layover_shadow_masks, workflow_groups, BurstGeo, FrameGrid,
 };
@@ -285,6 +286,10 @@ pub struct DisplacementOutput {
     pub closure_phase: Option<Array3<f64>>,
     /// Acquisition dates as decimal days from acquisition 0, length `n_dates`.
     pub acquisition_days: Vec<f64>,
+    /// Input files `input_options.screen_incoherent_acquisitions` dropped before
+    /// phase linking, in input order. Every per-date array above covers only the
+    /// remaining acquisitions. Empty when the screen is off or dropped nothing.
+    pub screened_acquisitions: Vec<PathBuf>,
     /// EPSG code of the output grid (`None` if neither the CSLC metadata nor the
     /// config supplied one).
     pub epsg: Option<u32>,
@@ -434,6 +439,20 @@ pub fn run_displacement_with_output_policy(
             || output_policy == DisplacementOutputPolicy::Full,
         "phase_linking.write_covariance_operator is unavailable under the GroundPulse output policy"
     );
+    require_raw_inputs(cfg)?;
+    validate_common_burst_dates(cfg, &workflow_groups(cfg)?)?;
+    let inputs = timed("acquisition_screening", || screen_inputs(cfg))?;
+    let mut output = run_screened_displacement(&inputs.config, output_policy)?;
+    output.screened_acquisitions = inputs.screened;
+    Ok(output)
+}
+
+/// [`run_displacement_with_output_policy`] on the acquisitions the screen kept.
+fn run_screened_displacement(
+    cfg: &DisplacementWorkflow,
+    output_policy: DisplacementOutputPolicy,
+) -> Result<DisplacementOutput> {
+    validate_config(cfg)?;
     require_raw_inputs(cfg)?;
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
@@ -2380,6 +2399,7 @@ fn emit_displacement(
             .flatten(),
         closure_phase: spatial.closure_phase,
         acquisition_days: days,
+        screened_acquisitions: Vec::new(),
         epsg,
         geotransform: spatial.geotransform,
         reference_point: spatial.reference_point,
@@ -3699,7 +3719,7 @@ pub(crate) fn channel_subdataset(subdataset: &str, channel: &str) -> Result<Stri
 /// `(nslc, h, w)` `Cf64` stack. Each epoch is read as a `Cf32` window and upcast
 /// in place — the global `Cf32→Cf64` doubling of the whole-burst load is gone;
 /// only one tile (plus one transient `Cf32` window) is ever resident.
-fn read_burst_tile(
+pub(crate) fn read_burst_tile(
     input_type: InputType,
     files: &[std::path::PathBuf],
     subdataset: &str,
@@ -4774,6 +4794,7 @@ pub fn run_displacement_resumable(
         !cfg.phase_linking.write_covariance_operator,
         "phase_linking.write_covariance_operator is supported only by full batch displacement runs"
     );
+    refuse_acquisition_screen(cfg)?;
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
     let masks = resolve_layover_shadow_masks(
@@ -4870,6 +4891,7 @@ pub fn update_displacement(
         cfg.polarimetry.channels.is_empty(),
         "polarimetry.channels is unsupported for incremental updates: rerun the stack in batch"
     );
+    refuse_acquisition_screen(cfg)?;
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
     let masks = resolve_layover_shadow_masks(
@@ -4982,6 +5004,7 @@ fn update_one_burst(
 fn validate_config(cfg: &DisplacementWorkflow) -> Result<()> {
     cfg.validate_supported_options()?;
     validate_polarimetry(cfg)?;
+    validate_acquisition_screen(cfg)?;
     anyhow::ensure!(
         !cfg.timeseries_options.correct_unwrap_loop_errors
             || cfg.timeseries_options.mask_unwrap_loop_errors,
@@ -5504,6 +5527,38 @@ fn ps_selection(cfg: &DisplacementWorkflow) -> Option<PsSelection> {
         amp_dispersion_threshold: cfg.ps_options.amp_dispersion_threshold,
         mask_input_ps: cfg.phase_linking.mask_input_ps,
     })
+}
+
+/// Resumable and incremental runs extend a fixed date prefix, which a screen
+/// that drops dates would break.
+fn refuse_acquisition_screen(cfg: &DisplacementWorkflow) -> Result<()> {
+    anyhow::ensure!(
+        !cfg.input_options.screen_incoherent_acquisitions,
+        "input_options.screen_incoherent_acquisitions is supported only by batch displacement runs"
+    );
+    Ok(())
+}
+
+/// The acquisition screen renumbers dates, so it cannot run with options that
+/// name a date by its position in `cslc_file_list` (other than the first).
+fn validate_acquisition_screen(cfg: &DisplacementWorkflow) -> Result<()> {
+    if !cfg.input_options.screen_incoherent_acquisitions {
+        return Ok(());
+    }
+    let first_or_unset = |index: Option<usize>| index.unwrap_or(0) == 0;
+    anyhow::ensure!(
+        cfg.interferogram_network.indexes.is_none()
+            && first_or_unset(cfg.interferogram_network.reference_idx)
+            && first_or_unset(cfg.phase_linking.output_reference_idx),
+        "input_options.screen_incoherent_acquisitions renumbers dates; it cannot be combined \
+         with interferogram_network.indexes or a nonzero reference_idx/output_reference_idx"
+    );
+    anyhow::ensure!(
+        !cfg.phase_linking.write_covariance_operator,
+        "input_options.screen_incoherent_acquisitions is unavailable with \
+         phase_linking.write_covariance_operator"
+    );
+    Ok(())
 }
 
 /// Refuse, before unwrapping, a pair graph the SBAS inversion cannot solve:

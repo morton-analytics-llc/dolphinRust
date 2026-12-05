@@ -7,6 +7,18 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Opt-in incoherent-acquisition screen** (issue #274). With
+  `input_options.screen_incoherent_acquisitions` (off by default; omitted from serialized configs
+  while off), batch displacement runs drop, before phase linking, every acquisition whose phase is
+  decorrelated from all of its temporal neighbours (`dolphin_workflows::acquisition_screening`):
+  the best-neighbour 90th-percentile windowed coherence, less the same quantile at a decorrelating
+  shift, below half the stack median. Screened files are listed in
+  `DisplacementOutput::screened_acquisitions`, and every per-date output covers only the kept
+  acquisitions. On the 57-date Missoula oracle-parity fixture it drops exactly the S1D
+  2026-06-01 acquisition (excess 0.053 against a stack median of 0.443). Every interferogram then
+  unwraps in at most two components (the four that touched 06-01 had 2–9), and dolphinRust's
+  cycle-step fraction falls from 31.0% to 26.6% of valid pixels. The oracle-parity gate gains an
+  `acquisition_screen_on` arm.
 - **Opt-in integer LAD inversion** (issue #178). `dolphin_timeseries::invert_stack_l1_integer`
   ports dolphin v0.42.8's shared-threshold rounding (PR #743): integer-cycle edge observations
   are solved with the existing L1/ADMM, then every date is rounded with one common threshold,
