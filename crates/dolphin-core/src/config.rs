@@ -798,6 +798,13 @@ pub enum TimeseriesMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceSelectionMethod {
+    /// dolphin v0.42 `timeseries.py:select_reference_point`, as dolphin's
+    /// displacement workflow calls it: temporal coherence above 0.95 inside the
+    /// largest region of the unwrap-component intersection; the pixel nearest the
+    /// centre of mass of the largest 8-connected candidate region, else the
+    /// temporal-coherence maximum.
+    #[default]
+    Dolphin,
     /// The original dolphinRust rule: largest 4-connected region with temporal
     /// coherence above `correlation_threshold`, pixel nearest its
     /// coherence-weighted centroid. No high-coherence floor, so on a frame of
@@ -808,7 +815,6 @@ pub enum ReferenceSelectionMethod {
     /// unwrap component; the largest 8-connected region of those, ranked by
     /// neighbourhood coherence. Falls back to `largest_component_centroid` when
     /// no pixel qualifies, and records that it did.
-    #[default]
     CoherentSupport,
 }
 

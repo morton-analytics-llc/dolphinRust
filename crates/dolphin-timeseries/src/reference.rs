@@ -111,6 +111,66 @@ pub fn select_coherent_reference_point(
     })
 }
 
+/// dolphin v0.42's hard-coded reference candidate threshold
+/// (`workflows/displacement.py:run` passes `reference_candidate_threshold=0.95`).
+pub const DOLPHIN_CANDIDATE_THRESHOLD: f64 = 0.95;
+
+/// Port of dolphin v0.42 `timeseries.py:select_reference_point`.
+///
+/// `in_conncomps` marks pixels whose unwrap component is nonzero in every
+/// interferogram (dolphin's `conncomp_intersection`, nodata excluded as its
+/// `.filled(0)` does). Candidates are finite pixels with `quality > threshold`
+/// inside the largest 8-connected region of that intersection (every pixel when
+/// the intersection is empty or not given). The reference is the pixel of the
+/// largest 8-connected candidate region nearest the region's unweighted centre
+/// of mass; with no candidate, the first maximum of `quality` in row-major
+/// order (`argmax_index`). Equal-size regions and equal distances go to the
+/// first in row-major order, as `scipy.ndimage.label` numbers regions and
+/// `np.argmin` scans. Returns `None` only when no pixel of `quality` is finite.
+#[must_use]
+pub fn select_dolphin_reference_point(
+    quality: ArrayView2<f64>,
+    threshold: f64,
+    in_conncomps: Option<ArrayView2<bool>>,
+) -> Option<(usize, usize)> {
+    let largest_conncomp = in_conncomps
+        .and_then(|mask| largest_component(mask.mapv(f64::from).view(), 0.5, neighbors8))
+        .map(|region| {
+            let mut inside = Array2::from_elem(quality.dim(), false);
+            for point in region {
+                inside[point] = true;
+            }
+            inside
+        });
+    let candidates = Array2::from_shape_fn(quality.dim(), |point| {
+        match largest_conncomp.as_ref().is_none_or(|inside| inside[point]) {
+            true => quality[point],
+            false => f64::NAN,
+        }
+    });
+    let Some(region) = largest_component(candidates.view(), threshold, neighbors8) else {
+        return quality
+            .indexed_iter()
+            .filter(|(_, value)| value.is_finite())
+            .fold(
+                None,
+                |best: Option<((usize, usize), f64)>, (point, &value)| match best {
+                    Some((_, top)) if top >= value => best,
+                    _ => Some((point, value)),
+                },
+            )
+            .map(|(point, _)| point);
+    };
+    let n = region.len() as f64;
+    let centroid_r = region.iter().map(|&(r, _)| r as f64).sum::<f64>() / n;
+    let centroid_c = region.iter().map(|&(_, c)| c as f64).sum::<f64>() / n;
+    region.into_iter().min_by(|&a, &b| {
+        dist2(a, centroid_r, centroid_c)
+            .total_cmp(&dist2(b, centroid_r, centroid_c))
+            .then(a.cmp(&b))
+    })
+}
+
 /// Reference every date band of `series` `(n_dates, rows, cols)` to `point` by
 /// subtracting that pixel's value from the whole band — so the reference pixel
 /// reads zero at every date and all displacements are relative to it.
@@ -284,6 +344,36 @@ mod tests {
     /// Fresno's failure mode: a wide field of middling coherence holds a small
     /// coherent patch off-centre. The legacy rule lands mid-field; coherent
     /// support lands in the patch.
+    #[test]
+    fn dolphin_rule_takes_the_candidate_nearest_the_centre_of_the_largest_region() {
+        let mut quality = Array2::from_elem((7, 9), 0.5);
+        // Largest candidate region: a 3x3 block whose centre is (2, 5).
+        for r in 1..4 {
+            for c in 4..7 {
+                quality[(r, c)] = 0.97;
+            }
+        }
+        quality[(6, 0)] = 0.99;
+        assert_eq!(
+            select_dolphin_reference_point(quality.view(), 0.95, None),
+            Some((2, 5))
+        );
+        // Outside the largest unwrap-component region the block is no candidate,
+        // and with none left the first maximum of the quality wins.
+        let mut conncomp = Array2::from_elem((7, 9), false);
+        for r in 4..7 {
+            for c in 0..9 {
+                conncomp[(r, c)] = true;
+            }
+        }
+        conncomp[(0, 0)] = true;
+        quality[(6, 0)] = 0.5;
+        assert_eq!(
+            select_dolphin_reference_point(quality.view(), 0.95, Some(conncomp.view())),
+            Some((1, 4))
+        );
+    }
+
     #[test]
     fn coherent_support_leaves_the_middling_field() {
         let mut q = Array2::<f64>::from_elem((9, 9), 0.6);

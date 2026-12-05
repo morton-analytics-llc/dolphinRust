@@ -28,6 +28,8 @@ const COLS: usize = 40;
 const N: usize = 5;
 const SENTINEL1_WAVELENGTH_M: f64 = 0.055_465_76;
 const REF_ROW: usize = ROWS / 2;
+/// dolphin's nodata border: `round(half_window / strides)` = 2 output cells.
+const EDGE: usize = 2;
 
 fn snaphu_available() -> bool {
     std::process::Command::new("snaphu")
@@ -109,16 +111,17 @@ fn displacement_sign_matches_ref_conj_sec_convention() {
     cfg.phase_linking.half_window = HalfWindow { y: 2, x: 2 };
     cfg.output_options.strides = Strides { y: 1, x: 1 };
     cfg.interferogram_network.reference_idx = Some(0);
-    // Reference the series to the zero-phase column so the sign at the far column
-    // survives spatial referencing (a uniform offset would otherwise demean away).
-    cfg.timeseries_options.reference_point = Some((REF_ROW, 0));
+    // Reference the series to the first column inside the nodata border so the
+    // sign at the far column survives spatial referencing (a uniform offset would
+    // otherwise demean away).
+    cfg.timeseries_options.reference_point = Some((REF_ROW, EDGE));
 
     let out = run_displacement(&cfg).unwrap();
 
     // displacement bands are dates 1..N; the last band carries the largest ramp.
     let last = out.displacement.dim().0 - 1;
-    let far = out.displacement[(last, REF_ROW, COLS - 1)];
-    let near = out.displacement[(last, REF_ROW, 0)];
+    let far = out.displacement[(last, REF_ROW, COLS - 1 - EDGE)];
+    let near = out.displacement[(last, REF_ROW, EDGE)];
     eprintln!("sign guard: disp[far]={far:+.6e} m, disp[ref-col]={near:+.6e} m");
 
     // Injected SLC phase rises (range shrinks) away from the reference column; under the
@@ -132,7 +135,7 @@ fn displacement_sign_matches_ref_conj_sec_convention() {
     );
     // Monotonic in time: the sign holds across every date, not just the last.
     for t in 0..=last {
-        let v = out.displacement[(t, REF_ROW, COLS - 1)];
+        let v = out.displacement[(t, REF_ROW, COLS - 1 - EDGE)];
         assert!(
             v > 0.0,
             "displacement[{t}] far column sign must be positive, got {v:+.6e}"

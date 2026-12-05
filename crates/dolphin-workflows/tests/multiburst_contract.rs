@@ -17,8 +17,11 @@ use num_complex::Complex;
 
 const ROWS: usize = 24;
 const BCOLS: usize = 32; // per-burst columns
-const COL_OFF_IW2: usize = 28; // IW2 starts here in the frame (4-px overlap)
-const FRAME_COLS: usize = COL_OFF_IW2 + BCOLS; // 60
+const COL_OFF_IW2: usize = 24; // IW2 starts here in the frame (8-px overlap)
+const FRAME_COLS: usize = COL_OFF_IW2 + BCOLS; // 56
+/// dolphin's phase-linking nodata border at half window 2x2, strides 1x1. The
+/// overlap is wider than both bursts' borders, so the seam stays covered.
+const EDGE: usize = 2;
 const N: usize = 5;
 const DX: f64 = 30.0;
 const FRAME_ORIGIN_X: f64 = 1000.0;
@@ -167,20 +170,21 @@ fn two_bursts_stitch_into_a_frame() {
     let mut files = write_burst(&dir, 1, 0);
     files.extend(write_burst(&dir, 2, COL_OFF_IW2));
 
-    // Both invalid pixels are outside the burst overlap, so list-order mapping
-    // cannot be hidden by last-on-top stitching.
-    let iw1_invalid = (8, 2);
-    let iw2_invalid = (16, BCOLS - 2);
+    // Both invalid pixels are outside the burst overlap and the nodata border,
+    // so list-order mapping cannot be hidden by last-on-top stitching.
+    let iw1_invalid = (8, EDGE + 2);
+    let iw2_invalid = (16, BCOLS - EDGE - 3);
     let iw2_global = (iw2_invalid.0, COL_OFF_IW2 + iw2_invalid.1);
     let iw2_nonfinite = (4, BCOLS - 4);
     let iw2_nonfinite_global = (iw2_nonfinite.0, COL_OFF_IW2 + iw2_nonfinite.1);
     let mut iw1_values = Array2::from_elem((ROWS, BCOLS), 1.0_f32);
     iw1_values[iw1_invalid] = 0.0;
-    iw1_values[(0, 0)] = -0.2;
+    let iw1_negative = (EDGE, EDGE);
+    iw1_values[iw1_negative] = -0.2;
     let mut iw2_values = Array2::from_elem((ROWS, BCOLS), 1.0_f32);
     iw2_values[iw2_invalid] = 0.0;
     iw2_values[iw2_nonfinite] = f32::INFINITY;
-    let iw2_positive_fraction = (0, BCOLS - 1);
+    let iw2_positive_fraction = (EDGE, BCOLS - EDGE - 1);
     let iw2_positive_fraction_global = (
         iw2_positive_fraction.0,
         COL_OFF_IW2 + iw2_positive_fraction.1,
@@ -264,7 +268,7 @@ fn two_bursts_stitch_into_a_frame() {
 
     let out = run_displacement(&cfg).unwrap();
 
-    // Stitched onto the 24x60 union frame, not a single 24x32 burst.
+    // Stitched onto the 24x56 union frame, not a single 24x32 burst.
     assert_eq!(
         out.displacement.dim(),
         (N - 1, ROWS, FRAME_COLS),
@@ -306,17 +310,23 @@ fn two_bursts_stitch_into_a_frame() {
             .iter()
             .all(|value| *value == 0));
     }
-    assert!(out.validity_mask[(0, 0)], "negative nonzero is valid");
+    assert!(out.validity_mask[iw1_negative], "negative nonzero is valid");
     assert!(
         out.validity_mask[iw2_positive_fraction_global],
         "positive fractional nonzero is valid"
     );
     let reference = out.reference_point.expect("automatic reference");
     assert!(out.validity_mask[reference]);
-    assert_eq!(
-        out.validity_mask.iter().filter(|valid| !**valid).count(),
-        3,
-        "terrain invalidity must not spread through unwrapping"
+    let on_border = |(row, col): (usize, usize)| {
+        !(EDGE..ROWS - EDGE).contains(&row) || !(EDGE..FRAME_COLS - EDGE).contains(&col)
+    };
+    assert!(
+        out.validity_mask
+            .indexed_iter()
+            .all(|(point, valid)| *valid != on_border(point)
+                || [iw1_invalid, iw2_global, iw2_nonfinite_global].contains(&point)),
+        "only the frame's nodata border and the 3 terrain-invalid pixels are invalid: \
+         terrain invalidity must not spread through unwrapping"
     );
     for ((row, col), &valid) in out.validity_mask.indexed_iter() {
         assert_eq!(out.velocity_mm_yr[(row, col)].is_finite(), valid);

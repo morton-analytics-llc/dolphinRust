@@ -20,6 +20,7 @@ use dolphin_phaselink::ComputeEngine;
 use dolphin_ps::{calc_ps, AmplitudeStats};
 use dolphin_workflows::{
     run_sequential_resumable_with_ps, update_sequential_with_ps, PsSelection, SequentialConfig,
+    SequentialUpdate,
 };
 use ndarray::{s, Array3, Axis};
 
@@ -128,7 +129,7 @@ fn nrt_vs_full(stack: &Array3<Cf64>) -> anyhow::Result<()> {
     let (_, state) =
         run_sequential_resumable_with_ps(stack.slice(s![..split, .., ..]), None, &cfg, ps, &engine)
             .map_err(anyhow::Error::msg)?;
-    let (inc, _) = update_sequential_with_ps(
+    let update = update_sequential_with_ps(
         &state,
         stack.slice(s![split.., .., ..]),
         None,
@@ -137,6 +138,14 @@ fn nrt_vs_full(stack: &Array3<Cf64>) -> anyhow::Result<()> {
         &engine,
     )
     .map_err(anyhow::Error::msg)?;
+    let (inc, _) = match update {
+        SequentialUpdate::Updated(result) => *result,
+        SequentialUpdate::PsSetChanged => {
+            println!("NRT update: the new dates changed the PS set; rerunning the series");
+            run_sequential_resumable_with_ps(stack.view(), None, &cfg, ps, &engine)
+                .map_err(anyhow::Error::msg)?
+        }
+    };
     let phase = inc
         .cpx_phase
         .iter()

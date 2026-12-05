@@ -294,6 +294,39 @@ All notable changes to dolphinRust are documented here. The format follows
   are unchanged with the term unset.
 
 ### Changed
+- **Oracle parity: dolphinRust now follows dolphin v0.42 at five steps** (issue #276). On the
+  deforming Lolo Creek fixture the SNAPHU path moved from cycle-step fraction 0.730, velocity
+  corr 0.756 and scale 0.650 against dolphin's 0.506 to 0.455, 0.995 and 1.002.
+  - **PS are selected once over the whole series** (`workflows/wrapped_phase.py:run` calls
+    `ps.create_ps` over the run's stack), not per ministack from the dates seen so far. The NRT
+    guarantee still holds: `update_sequential_with_ps` returns `SequentialUpdate::Updated`, equal
+    to a full rerun, when the new dates leave the PS selection (mask and the PS each output cell
+    is filled from) unchanged, and `SequentialUpdate::PsSetChanged` when they change it, since
+    every sealed ministack was linked with the old set; the displacement update then reruns the
+    burst from its CSLCs. `dolphin_ps::ps_fill_sources` is the selection `fill_ps_pixels` uses.
+  - **Phase linking leaves dolphin's nodata border** (`io/_blocks.py:StridedBlockManager`,
+    `round(half_window / strides)` output cells on each image edge; `phase_link/_compress.py`
+    compresses only the interior). `SequentialConfig::nodata_border` places a stack in its image;
+    the displacement workflow sets it for every tile and resumable run, covariance capture
+    included. Border cells are nodata and the compressed SLC's matching full-resolution edge is
+    zero.
+  - **SNAPHU gets `NCORRLOOKS` from the phase-linking window and `MINCONNCOMPFRAC 0.001`**
+    (`workflows/displacement.py:run` passes `half_window.to_looks()`;
+    `unwrap/_snaphu_py.py:unwrap_snaphu_py`). `UnwrapConfig` gains `ncorrlooks` and
+    `min_conncomp_frac`.
+  - **L1 inverts referenced interferograms** (`timeseries.py:invert_unw_network` subtracts the
+    reference pixel's phase before `invert_stack_l1`). L1 is not linear, so inverting first and
+    referencing after changed the solution (0.602 vs 0.518 cycle-step fraction on dolphin's own
+    unwrapped interferograms). The final reference keeps that pixel.
+  - **The default reference rule is dolphin's** (`timeseries_options.reference_selection:
+    dolphin`, `timeseries.py:select_reference_point`): coherence above 0.95 in the largest region
+    of the unwrap-component intersection, the pixel nearest the centre of mass of the largest
+    candidate region, else the coherence maximum. `coherent_support` remains selectable.
+- `validation/oracle_parity.py` runs dolphinRust with `unwrap_method: snaphu`, the oracle's
+  unwrapper, with loop-error masking off (dolphinRust's default; on Lolo Creek it raised the
+  cycle-step fraction from 0.455 to 0.469 and lowered velocity corr to 0.951) and the default
+  reference rule. New `native` subcommand and CI job `native-unwrap-parity`: the native unwrapper
+  against dolphinRust-with-SNAPHU, same rows and limits.
 - **Native unwrapper cost sees the phase gradient** (issue #149). Each edge now has its own
   `+1` and `-1` cycle cost: the first-unit marginal of the smooth (Gaussian) cost about the 7×7
   box-mean wrapped slope, weighted by the existing CRLB precision `γ²/(1−γ²)`. Before, both

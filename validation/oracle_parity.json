@@ -1,21 +1,41 @@
 {
-  "description": "Oracle parity gate (validation/oracle_parity.py). Fixture: real Copernicus Sentinel-1 burst T020-041087-IW2 over Missoula, MT (GroundPulse Milltown/Missoula AOI), VV+VH CSLCs produced by dolphin-l1, cropped. Oracle: dolphin (opera-adt) pinned below.",
+  "description": "Oracle parity gate (validation/oracle_parity.py). Fixtures: real Copernicus Sentinel-1 CSLCs on track T020 produced by dolphin-l1 (VV+VH), cropped; each is a release asset checked against its sha256. Oracle: dolphin (opera-adt) pinned below.",
   "oracle": {"package": "dolphin", "version": "0.42.0"},
-  "fixture": {"release_tag": "oracle-parity-fixture-v1", "asset": "oracle-parity-s1-t020-041087-iw2.tar", "sha256": "c1809ae76c53d2772038eadfa67263f64699bff3b9ec10c37ab7bb7e688340d1"},
+  "fixtures": {
+    "missoula": {
+      "comment": "Burst T020-041087-IW2 over Missoula, MT (GroundPulse Milltown/Missoula AOI). Stable ground.",
+      "release_tag": "oracle-parity-fixture-v1",
+      "asset": "oracle-parity-s1-t020-041087-iw2.tar",
+      "sha256": "c1809ae76c53d2772038eadfa67263f64699bff3b9ec10c37ab7bb7e688340d1",
+      "report_only_checks": {
+        "comment": "On this fixture velocity_corr and velocity_scale are reported every run but do not gate. The Missoula T020 crop is stable ground: velocity std over common unstepped pixels is about 3 mm/yr, so correlation and OLS scale there measure noise, not agreement. They gate on a deforming fixture (velocity std >= 10 mm/yr over common pixels). Every other row, including the cycle-step fraction, gates here.",
+        "checks": ["velocity_corr", "velocity_scale"]
+      }
+    },
+    "lolo_creek": {
+      "comment": "Burst T020-041086-IW2 over the Lolo Creek landslides on US-12 west of Lolo, MT (46.7802, -114.4064). Deforming ground: velocity_corr and velocity_scale gate here, with the same cycle-step exclusion, and the oracle's velocity std over all common pixels (before the cycle-step exclusion) must stay >= min_velocity_std_mm_yr so the fixture carries deformation signal.",
+      "release_tag": "oracle-parity-fixture-v2",
+      "asset": "oracle-parity-s1-t020-041086-iw2-lolo.tar",
+      "sha256": "43b10b0ec7c74e3499aa938fe44966064dbba6c5365afe10ff2a03b73bfbaba3",
+      "min_velocity_std_mm_yr": 10.0,
+      "report_only_checks": {"checks": []}
+    }
+  },
+  "oracle_unwrap_method": "snaphu",
+  "oracle_unwrap_comment": "The gate runs dolphinRust with unwrap_method snaphu, the oracle's unwrapper, so it measures the port. dolphinRust's native unwrapper is measured against dolphinRust-with-SNAPHU by `oracle_parity.py native` (CI job native-unwrap-parity) with the same rows and limits.",
   "min_dates": 44,
   "wavelength_m": 0.05546576,
   "production_config": {
-    "comment": "eo crates/gp-dolphin/src/lib.rs displacement config for Sentinel-1 at the time of writing: strides 3x6, ministack 15, half window 6x12 (OPERA DISP-S1), rect SHP, PS on at amplitude dispersion 0.25, network bandwidth 2, loop-error masking on, coherent-support reference with a 0.85 coherence floor, phase-bias correction off.",
+    "comment": "eo crates/gp-dolphin/src/lib.rs displacement config for Sentinel-1: strides 3x6, ministack 15, half window 6x12 (OPERA DISP-S1), rect SHP, PS on at amplitude dispersion 0.25, network bandwidth 2, phase-bias correction off. Reference selection and loop-error masking run at dolphinRust's defaults, which follow dolphin (dolphin v0.42 timeseries.py:select_reference_point; no loop-error masking). Loop-error masking is a dolphinRust-only step measured by the loop_closure_qc_on arm: on the Lolo Creek fixture it raised the cycle-step fraction from 0.451 to 0.546, so it is off by default.",
     "strides": {"y": 3, "x": 6},
     "ministack_size": 15,
     "half_window": {"y": 6, "x": 12},
     "max_bandwidth": 2,
-    "amp_dispersion_threshold": 0.25,
-    "reference_coherence_floor": 0.85
+    "amp_dispersion_threshold": 0.25
   },
   "arms": {
     "production": {},
-    "loop_closure_qc_off": {"mask_unwrap_loop_errors": false},
+    "loop_closure_qc_on": {"mask_unwrap_loop_errors": true},
     "phase_bias_on": {"correct_phase_bias": true},
     "polarimetric_vv_vh": {"channels": ["VH"]},
     "acquisition_screen_on": {"screen_incoherent_acquisitions": true}
@@ -29,10 +49,6 @@
     "cycle_step_comment": "velocity_corr and velocity_scale are measured on common pixels where neither engine has a cycle step (see cycle_step), since the offset between unwrap components that no engine can resolve is arbitrary and differs between two independent unwraps. So that the exclusion cannot hide a regression, dolphinRust's cycle-step fraction over its own valid pixels may exceed dolphin's over its own by at most 2 percentage points. The excluded fraction is reported every run.",
     "cycle_step_fraction_above_oracle": 0.02
   },
-  "report_only_checks": {
-    "comment": "On this fixture velocity_corr and velocity_scale are reported every run but do not gate. The Missoula T020 crop is stable ground: velocity std over common unstepped pixels is about 3 mm/yr, so correlation and OLS scale there measure noise, not agreement. They gate on a deforming fixture (velocity std >= 10 mm/yr over common pixels). Every other row, including the cycle-step fraction, gates here.",
-    "checks": ["velocity_corr", "velocity_scale"]
-  },
   "cycle_step": {
     "comment": "A pixel has a cycle step when, at any date with window_dates dates on each side, the median displacement of the next window_dates dates differs from the median of the previous window_dates by more than min_step_cycles of a cycle (wavelength_m / 2 of LOS displacement; 0.5 cycle = 13.9 mm for Sentinel-1). Computed on each engine's own per-date displacement series over its valid velocity pixels.",
     "window_dates": 5,
@@ -40,7 +56,7 @@
   },
   "rust_only_steps": {
     "comment": "Steps dolphin does not have. Each is run on and off on the same stack; turning it on may remove at most 1% of the grid's pixels from the valid velocity set. A step that removes more is masking real signal and fails the gate.",
-    "loop_closure_qc": {"on": "production", "off": "loop_closure_qc_off", "max_removed_fraction": 0.01},
+    "loop_closure_qc": {"on": "loop_closure_qc_on", "off": "production", "max_removed_fraction": 0.01},
     "phase_bias_correction": {"on": "phase_bias_on", "off": "production", "max_removed_fraction": 0.01},
     "polarimetric_vv_vh": {"on": "polarimetric_vv_vh", "off": "production", "max_removed_fraction": 0.01},
     "acquisition_screen": {"on": "acquisition_screen_on", "off": "production", "max_removed_fraction": 0.01}

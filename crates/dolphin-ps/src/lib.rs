@@ -107,15 +107,28 @@ pub fn fill_ps_pixels(
         Some(v) => v.to_owned(),
         None => average_magnitude(slc_stack),
     };
-    let mag = masked_magnitude(avg.view(), ps_mask);
-    let (out_rows, out_cols) = (cpx_phase.dim().1, cpx_phase.dim().2);
-
-    (0..out_rows * out_cols)
-        .map(|idx| (idx / out_cols, idx % out_cols))
-        .filter_map(|cell| brightest_in_window(mag.view(), cell, strides).map(|src| (cell, src)))
+    let out_shape = (cpx_phase.dim().1, cpx_phase.dim().2);
+    ps_fill_sources(ps_mask, avg.view(), out_shape, strides)
+        .indexed_iter()
+        .filter_map(|(cell, src)| src.map(|src| (cell, src)))
         .for_each(|(cell, src)| {
             fill_cell(cpx_phase, temp_coh, slc_stack, reference_idx, cell, src)
         });
+}
+
+/// The full-resolution PS that [`fill_ps_pixels`] writes into each output cell
+/// of `out_shape`: the brightest PS (by `avg_mag`) in the cell's `strides`
+/// window, `None` where the window holds no PS.
+pub fn ps_fill_sources(
+    ps_mask: ArrayView2<bool>,
+    avg_mag: ArrayView2<f64>,
+    out_shape: (usize, usize),
+    strides: Strides,
+) -> Array2<Option<(usize, usize)>> {
+    let mag = masked_magnitude(avg_mag, ps_mask);
+    Array2::from_shape_fn(out_shape, |cell| {
+        brightest_in_window(mag.view(), cell, strides)
+    })
 }
 
 /// Average magnitude across the stack, ignoring NaNs (`nanmean(|slc|, axis=0)`).

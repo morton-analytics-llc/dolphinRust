@@ -2,8 +2,11 @@
 //!
 //! - a stable pixel (D_A ≈ 0.05) is PS and gets temporal coherence 1; a
 //!   speckle-like one (D_A ≈ 0.40) is not;
-//! - an NRT update equals a full rerun exactly on phase, temporal coherence,
-//!   PS, D_A and mean (PS selection is causal per ministack);
+//! - PS are selected once over the whole series (dolphin
+//!   `workflows/wrapped_phase.py:run`). An NRT update whose new dates leave the
+//!   selection unchanged equals a full rerun exactly on phase, temporal
+//!   coherence, PS, D_A and mean; one whose new dates change it reports
+//!   `PsSetChanged`, because every sealed ministack was linked with the old set;
 //! - `ps: None` is exactly the plain estimator. Covariance capture takes no
 //!   PS options; config validation refuses PS with capture (#233).
 
@@ -12,7 +15,7 @@ use dolphin_core::{Cf64, HalfWindow, Strides};
 use dolphin_phaselink::ComputeEngine;
 use dolphin_workflows::{
     run_sequential, run_sequential_resumable_with_ps, update_sequential_with_ps, PsSelection,
-    SequentialConfig, SequentialOutput, SequentialState,
+    SequentialConfig, SequentialOutput, SequentialState, SequentialUpdate,
 };
 use ndarray::{s, Array3};
 
@@ -107,7 +110,7 @@ fn nrt_update_equals_a_full_rerun_with_ps() {
     let (full, _) = run(data.view(), Some(PS));
     // Split inside a ministack so the update reruns an open one.
     let (_, state) = run(data.slice(s![..12, .., ..]), Some(PS));
-    let (inc, _) = update_sequential_with_ps(
+    let update = update_sequential_with_ps(
         &state,
         data.slice(s![12.., .., ..]),
         None,
@@ -116,12 +119,48 @@ fn nrt_update_equals_a_full_rerun_with_ps() {
         &cpu(),
     )
     .unwrap();
+    let SequentialUpdate::Updated(result) = update else {
+        panic!("a stationary stack keeps its PS set");
+    };
+    let (inc, _) = *result;
     assert_eq!(inc.cpx_phase, full.cpx_phase);
     assert_eq!(inc.temporal_coherence, full.temporal_coherence);
     let (a, b) = (inc.ps.unwrap(), full.ps.unwrap());
     assert_eq!(a.ps, b.ps);
     assert_eq!(a.amp_dispersion, b.amp_dispersion);
     assert_eq!(a.amp_mean, b.amp_mean);
+}
+
+/// `STABLE` turns to speckle from date 12 on, so the dates after the split
+/// drop it from the whole-series PS set.
+#[test]
+fn an_update_whose_dates_change_the_ps_set_asks_for_a_rerun() {
+    let mut data = stack(23);
+    for t in 12..23 {
+        let z = data[(t, STABLE.0, STABLE.1)];
+        let amp = 10.0 * (1.0 + 0.9 * noise(t * 31 + 5));
+        data[(t, STABLE.0, STABLE.1)] = Cf64::from_polar(amp, z.arg());
+    }
+    let (prefix, state) = run(data.slice(s![..12, .., ..]), Some(PS));
+    let (full, _) = run(data.view(), Some(PS));
+    assert_eq!(prefix.ps.as_ref().unwrap().ps[STABLE], 1);
+    assert_eq!(full.ps.as_ref().unwrap().ps[STABLE], 0);
+    // The sealed ministacks were linked with the old set, so reusing them would
+    // not equal the full rerun.
+    assert_ne!(
+        prefix.cpx_phase.slice(s![..10, STABLE.0, STABLE.1]),
+        full.cpx_phase.slice(s![..10, STABLE.0, STABLE.1])
+    );
+    let update = update_sequential_with_ps(
+        &state,
+        data.slice(s![12.., .., ..]),
+        None,
+        &cfg(),
+        Some(PS),
+        &cpu(),
+    )
+    .unwrap();
+    assert!(matches!(update, SequentialUpdate::PsSetChanged));
 }
 
 #[test]
