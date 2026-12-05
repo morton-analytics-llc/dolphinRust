@@ -86,9 +86,50 @@ pub struct SequentialConfig {
     pub shp_method: ShpMethod,
     /// Significance level (false-alarm probability) for the SHP test.
     pub shp_alpha: f64,
-    /// Where this stack sits in the image whose edge carries dolphin's
-    /// phase-linking nodata border; `None` fills every output cell.
+}
+
+impl SequentialConfig {
+    /// This config for a stack placed in an image under `border`.
+    pub fn placed(&self, border: NodataBorder) -> PlacedConfig<'_> {
+        PlacedConfig {
+            config: self,
+            nodata_border: Some(border),
+        }
+    }
+}
+
+/// A [`SequentialConfig`] with where its stack sits in the image whose edge
+/// carries dolphin's phase-linking nodata border. A bare `&SequentialConfig`
+/// converts to one with no border, which fills every output cell.
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedConfig<'a> {
+    /// The estimator settings.
+    pub config: &'a SequentialConfig,
+    /// The stack's place under dolphin's nodata border; `None` for no border.
     pub nodata_border: Option<NodataBorder>,
+}
+
+impl<'a> From<&'a SequentialConfig> for PlacedConfig<'a> {
+    fn from(config: &'a SequentialConfig) -> Self {
+        Self {
+            config,
+            nodata_border: None,
+        }
+    }
+}
+
+impl<'a> From<&PlacedConfig<'a>> for PlacedConfig<'a> {
+    fn from(placed: &PlacedConfig<'a>) -> Self {
+        *placed
+    }
+}
+
+impl std::ops::Deref for PlacedConfig<'_> {
+    type Target = SequentialConfig;
+
+    fn deref(&self) -> &SequentialConfig {
+        self.config
+    }
 }
 
 /// dolphin's phase-linking nodata border, placed on one stack's grid.
@@ -116,7 +157,7 @@ struct BorderInterior {
 impl BorderInterior {
     /// The interior of a `native_shape` stack under `cfg`, or `None` without a
     /// border.
-    fn of(cfg: &SequentialConfig, native_shape: (usize, usize)) -> Option<Self> {
+    fn of(cfg: &PlacedConfig<'_>, native_shape: (usize, usize)) -> Option<Self> {
         let border = cfg.nodata_border?;
         let (margin_y, margin_x) =
             StridedBlockManager::new(native_shape, native_shape, cfg.strides, cfg.half_window)
@@ -165,7 +206,7 @@ impl BorderInterior {
 fn output_validity(
     valid_mask: Option<ArrayView2<bool>>,
     native_shape: (usize, usize),
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
 ) -> Array2<bool> {
     let mut validity = looked_validity(valid_mask, native_shape, cfg.strides);
     if let Some(interior) = BorderInterior::of(cfg, native_shape) {
@@ -585,7 +626,7 @@ fn drive(
     real_stack: ArrayView3<Cf64>,
     seed_compressed: &[Array2<Cf64>],
     valid_mask: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     engine: &ComputeEngine,
     shp_statistics: Option<&ShpStatistics>,
     ps: Option<&RunPs>,
@@ -638,7 +679,7 @@ fn drive_with_covariance_capture<F>(
     seed_compressed: &[Array2<Cf64>],
     valid_mask: Option<ArrayView2<bool>>,
     fixed_validity: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     engine: &ComputeEngine,
     topology: &SequentialReplayTopology,
     request: &SequentialCovarianceCaptureRequest,
@@ -758,11 +799,12 @@ fn build_output(
 ///
 /// # Errors
 /// Returns `Err` if planning fails or a covariance window exceeds the stack.
-pub fn run_sequential(
+pub fn run_sequential<'c>(
     slc_stack: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
 ) -> Result<SequentialOutput, &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     Ok(run_sequential_resumable(slc_stack, cfg, engine)?.0)
 }
 
@@ -773,12 +815,13 @@ pub fn run_sequential(
 /// # Errors
 /// Returns `Err` if the mask grid differs from `slc_stack`, planning fails, or
 /// a covariance window exceeds the stack.
-pub fn run_sequential_masked(
+pub fn run_sequential_masked<'c>(
     slc_stack: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
 ) -> Result<SequentialOutput, &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     Ok(run_sequential_resumable_masked(slc_stack, valid_mask, cfg, engine)?.0)
 }
 
@@ -792,9 +835,9 @@ pub fn run_sequential_masked(
 /// # Errors
 /// Returns a checked scope/identity/topology error, a production replay-capture
 /// failure, or a streaming sink failure.
-pub fn run_sequential_with_covariance_capture<F>(
+pub fn run_sequential_with_covariance_capture<'c, F>(
     slc_stack: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     emit: F,
@@ -802,13 +845,14 @@ pub fn run_sequential_with_covariance_capture<F>(
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), &'static str>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_with_covariance_capture_impl(slc_stack, None, cfg, engine, request, None, emit)
 }
 
 /// Run unmasked sequential capture with an immutable raw-source factor resolver.
-pub fn run_sequential_with_covariance_capture_and_source_factors<F>(
+pub fn run_sequential_with_covariance_capture_and_source_factors<'c, F>(
     slc_stack: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     source_resolver: &mut dyn crate::sequential_covariance::SequentialPrimitiveSourceResolver,
@@ -817,6 +861,7 @@ pub fn run_sequential_with_covariance_capture_and_source_factors<F>(
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), &'static str>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_with_covariance_capture_impl(
         slc_stack,
         None,
@@ -834,10 +879,10 @@ where
 /// # Errors
 /// Returns a checked scope/identity/topology error, a production replay-capture
 /// failure, or a streaming sink failure.
-pub fn run_sequential_masked_with_covariance_capture<F>(
+pub fn run_sequential_masked_with_covariance_capture<'c, F>(
     slc_stack: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     emit: F,
@@ -845,6 +890,7 @@ pub fn run_sequential_masked_with_covariance_capture<F>(
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), &'static str>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_with_covariance_capture_impl(
         slc_stack,
         Some(valid_mask),
@@ -857,10 +903,10 @@ where
 }
 
 /// Run masked sequential capture with an immutable raw-source factor resolver.
-pub fn run_sequential_masked_with_covariance_capture_and_source_factors<F>(
+pub fn run_sequential_masked_with_covariance_capture_and_source_factors<'c, F>(
     slc_stack: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     source_resolver: &mut dyn crate::sequential_covariance::SequentialPrimitiveSourceResolver,
@@ -869,6 +915,7 @@ pub fn run_sequential_masked_with_covariance_capture_and_source_factors<F>(
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), &'static str>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_with_covariance_capture_impl(
         slc_stack,
         Some(valid_mask),
@@ -884,7 +931,7 @@ where
 fn run_sequential_with_covariance_capture_impl<F>(
     slc_stack: ArrayView3<Cf64>,
     native_validity: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     source_resolver: Option<
@@ -1004,14 +1051,15 @@ where
 ///
 /// # Errors
 /// Returns for invalid scope, revision identity, grids, or generation receipts.
-pub fn plan_sequential_covariance_capture(
+pub fn plan_sequential_covariance_capture<'c>(
     num_real_dates: usize,
     native_shape: (usize, usize),
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
 ) -> Result<SequentialCovarianceCapturePlan, SequentialReplayError> {
+    let cfg: &PlacedConfig = &cfg.into();
     let validity = Array2::from_elem(native_shape, true);
     plan_sequential_covariance_capture_impl(
         num_real_dates,
@@ -1028,14 +1076,15 @@ pub fn plan_sequential_covariance_capture(
 ///
 /// # Errors
 /// Returns for invalid scope, revision identity, grids, mask, or generation receipts.
-pub fn plan_sequential_masked_covariance_capture(
+pub fn plan_sequential_masked_covariance_capture<'c>(
     num_real_dates: usize,
     native_validity: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
 ) -> Result<SequentialCovarianceCapturePlan, SequentialReplayError> {
+    let cfg: &PlacedConfig = &cfg.into();
     plan_sequential_covariance_capture_impl(
         num_real_dates,
         native_validity,
@@ -1055,14 +1104,15 @@ pub fn plan_sequential_masked_covariance_capture(
 /// # Errors
 /// Returns before writer creation for identity drift, an empty extension, or
 /// invalid complete-plan generation receipts.
-pub fn plan_sequential_covariance_update(
+pub fn plan_sequential_covariance_update<'c>(
     state: &SequentialCovarianceState,
     new_real_dates: usize,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
 ) -> Result<SequentialCovarianceCapturePlan, SequentialReplayError> {
+    let cfg: &PlacedConfig = &cfg.into();
     if new_real_dates == 0
         || revision.prior_full_source_manifest_digest != Some(state.full_source_manifest_digest)
         || state.normalized_config_digest
@@ -1216,9 +1266,9 @@ fn plan_sequential_covariance_capture_impl(
 /// # Errors
 /// Returns before emission when the revision, generation receipts, or replay
 /// identity do not match the complete ministack plan.
-pub fn run_sequential_resumable_with_covariance_capture<F>(
+pub fn run_sequential_resumable_with_covariance_capture<'c, F>(
     slc_stack: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1227,6 +1277,7 @@ pub fn run_sequential_resumable_with_covariance_capture<F>(
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), SequentialReplayError>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_resumable_with_covariance_capture_impl(
         slc_stack, None, cfg, engine, request, revision, None, emit,
     )
@@ -1234,9 +1285,9 @@ where
 
 /// Run an initial unmasked resumable capture with exact primitive source factors.
 #[allow(clippy::too_many_arguments)]
-pub fn run_sequential_resumable_with_covariance_capture_and_source_factors<F>(
+pub fn run_sequential_resumable_with_covariance_capture_and_source_factors<'c, F>(
     slc_stack: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1246,6 +1297,7 @@ pub fn run_sequential_resumable_with_covariance_capture_and_source_factors<F>(
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), SequentialReplayError>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_resumable_with_covariance_capture_impl(
         slc_stack,
         None,
@@ -1263,10 +1315,10 @@ where
 /// # Errors
 /// Returns before emission when the mask, revision, generation receipts, or
 /// replay identity do not match the complete ministack plan.
-pub fn run_sequential_resumable_masked_with_covariance_capture<F>(
+pub fn run_sequential_resumable_masked_with_covariance_capture<'c, F>(
     slc_stack: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1275,6 +1327,7 @@ pub fn run_sequential_resumable_masked_with_covariance_capture<F>(
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), SequentialReplayError>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_resumable_with_covariance_capture_impl(
         slc_stack,
         Some(valid_mask),
@@ -1289,10 +1342,10 @@ where
 
 /// Run an initial masked resumable capture with exact primitive source factors.
 #[allow(clippy::too_many_arguments)]
-pub fn run_sequential_resumable_masked_with_covariance_capture_and_source_factors<F>(
+pub fn run_sequential_resumable_masked_with_covariance_capture_and_source_factors<'c, F>(
     slc_stack: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1302,6 +1355,7 @@ pub fn run_sequential_resumable_masked_with_covariance_capture_and_source_factor
 where
     F: FnMut(CovarianceOperatorBlock) -> Result<(), SequentialReplayError>,
 {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_resumable_with_covariance_capture_impl(
         slc_stack,
         Some(valid_mask),
@@ -1318,7 +1372,7 @@ where
 fn run_sequential_resumable_with_covariance_capture_impl<F>(
     slc_stack: ArrayView3<Cf64>,
     native_validity: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1470,10 +1524,10 @@ where
 /// Returns on any revision/config/kernel/model/mask/parent drift, insufficient
 /// cap, invalid extension, capture failure, or destination-writer failure.
 #[allow(clippy::too_many_arguments)]
-pub fn update_sequential_with_covariance_capture(
+pub fn update_sequential_with_covariance_capture<'c>(
     state: &SequentialCovarianceState,
     new_slcs: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1481,6 +1535,7 @@ pub fn update_sequential_with_covariance_capture(
     sealed_block_byte_cap: u64,
     destination: &mut CovarianceOperatorWriter,
 ) -> Result<(SequentialOutput, SequentialCovarianceState), SequentialReplayError> {
+    let cfg: &PlacedConfig = &cfg.into();
     update_sequential_with_covariance_capture_impl(
         state,
         new_slcs,
@@ -1498,10 +1553,10 @@ pub fn update_sequential_with_covariance_capture(
 
 /// Extend unmasked covariance state with exact source factors for the recaptured tail.
 #[allow(clippy::too_many_arguments)]
-pub fn update_sequential_with_covariance_capture_and_source_factors(
+pub fn update_sequential_with_covariance_capture_and_source_factors<'c>(
     state: &SequentialCovarianceState,
     new_slcs: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1510,6 +1565,7 @@ pub fn update_sequential_with_covariance_capture_and_source_factors(
     source_resolver: &mut dyn crate::sequential_covariance::SequentialPrimitiveSourceResolver,
     destination: &mut CovarianceOperatorWriter,
 ) -> Result<(SequentialOutput, SequentialCovarianceState), SequentialReplayError> {
+    let cfg: &PlacedConfig = &cfg.into();
     update_sequential_with_covariance_capture_impl(
         state,
         new_slcs,
@@ -1531,11 +1587,11 @@ pub fn update_sequential_with_covariance_capture_and_source_factors(
 /// Returns on any revision/config/kernel/model/mask/parent drift, insufficient
 /// cap, invalid extension, capture failure, or destination-writer failure.
 #[allow(clippy::too_many_arguments)]
-pub fn update_sequential_masked_with_covariance_capture(
+pub fn update_sequential_masked_with_covariance_capture<'c>(
     state: &SequentialCovarianceState,
     new_slcs: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1543,6 +1599,7 @@ pub fn update_sequential_masked_with_covariance_capture(
     sealed_block_byte_cap: u64,
     destination: &mut CovarianceOperatorWriter,
 ) -> Result<(SequentialOutput, SequentialCovarianceState), SequentialReplayError> {
+    let cfg: &PlacedConfig = &cfg.into();
     update_sequential_with_covariance_capture_impl(
         state,
         new_slcs,
@@ -1560,11 +1617,11 @@ pub fn update_sequential_masked_with_covariance_capture(
 
 /// Extend masked covariance state with exact source factors for the recaptured tail.
 #[allow(clippy::too_many_arguments)]
-pub fn update_sequential_masked_with_covariance_capture_and_source_factors(
+pub fn update_sequential_masked_with_covariance_capture_and_source_factors<'c>(
     state: &SequentialCovarianceState,
     new_slcs: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1573,6 +1630,7 @@ pub fn update_sequential_masked_with_covariance_capture_and_source_factors(
     source_resolver: &mut dyn crate::sequential_covariance::SequentialPrimitiveSourceResolver,
     destination: &mut CovarianceOperatorWriter,
 ) -> Result<(SequentialOutput, SequentialCovarianceState), SequentialReplayError> {
+    let cfg: &PlacedConfig = &cfg.into();
     update_sequential_with_covariance_capture_impl(
         state,
         new_slcs,
@@ -1593,7 +1651,7 @@ fn update_sequential_with_covariance_capture_impl(
     state: &SequentialCovarianceState,
     new_slcs: ArrayView3<Cf64>,
     native_validity: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     engine: &ComputeEngine,
     request: &SequentialCovarianceCaptureRequest,
     revision: &SequentialCovarianceRevision,
@@ -1991,11 +2049,12 @@ fn build_covariance_generation_registry(
 ///
 /// # Errors
 /// Returns `Err` if planning fails or a covariance window exceeds the stack.
-pub fn run_sequential_resumable(
+pub fn run_sequential_resumable<'c>(
     slc_stack: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_resumable_impl(slc_stack, None, cfg, None, engine)
 }
 
@@ -2004,12 +2063,13 @@ pub fn run_sequential_resumable(
 /// # Errors
 /// Returns `Err` if the mask grid differs from `slc_stack`, planning fails, or
 /// a covariance window exceeds the stack.
-pub fn run_sequential_resumable_masked(
+pub fn run_sequential_resumable_masked<'c>(
     slc_stack: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_resumable_impl(slc_stack, Some(valid_mask), cfg, None, engine)
 }
 
@@ -2020,20 +2080,21 @@ pub fn run_sequential_resumable_masked(
 ///
 /// # Errors
 /// As [`run_sequential_resumable_masked`].
-pub fn run_sequential_resumable_with_ps(
+pub fn run_sequential_resumable_with_ps<'c>(
     slc_stack: ArrayView3<Cf64>,
     valid_mask: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     ps: Option<PsSelection>,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     run_sequential_resumable_impl(slc_stack, valid_mask, cfg, ps, engine)
 }
 
 fn run_sequential_resumable_impl(
     slc_stack: ArrayView3<Cf64>,
     native_validity: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     ps: Option<PsSelection>,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
@@ -2094,13 +2155,14 @@ fn run_sequential_resumable_impl(
 /// # Errors
 /// Returns `Err` if the channels differ in shape, planning fails, or a
 /// covariance window exceeds the stack.
-pub fn run_sequential_polarimetric(
+pub fn run_sequential_polarimetric<'c>(
     channels: &[ArrayView3<Cf64>],
     native_validity: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     polarimetric: PolarimetricParams,
     ps: Option<PsSelection>,
 ) -> Result<SequentialOutput, &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     let primary = *channels
         .first()
         .ok_or("polarimetric phase linking needs channels")?;
@@ -2174,7 +2236,7 @@ fn link_and_compress_polarimetric(
     combined: &[Array3<Cf64>],
     ms: MiniStack,
     valid_mask: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     polarimetric: PolarimetricParams,
     ps: Option<&MinistackPs>,
 ) -> Result<(MinistackResult, Vec<Array2<Cf64>>), &'static str> {
@@ -2265,12 +2327,13 @@ fn link_and_compress_polarimetric(
 /// # Errors
 /// Returns `Err` if `new_slcs` is empty, its grid differs from `state`'s, or
 /// planning / phase-linking fails.
-pub fn update_sequential(
+pub fn update_sequential<'c>(
     state: &SequentialState,
     new_slcs: ArrayView3<Cf64>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     without_ps(update_sequential_impl(
         state, new_slcs, None, cfg, None, engine,
     )?)
@@ -2282,13 +2345,14 @@ pub fn update_sequential(
 /// # Errors
 /// Returns `Err` if the mask or acquisition grid differs from the series,
 /// `new_slcs` is empty, or planning/phase linking fails.
-pub fn update_sequential_masked(
+pub fn update_sequential_masked<'c>(
     state: &SequentialState,
     new_slcs: ArrayView3<Cf64>,
     valid_mask: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     without_ps(update_sequential_impl(
         state,
         new_slcs,
@@ -2316,14 +2380,15 @@ fn without_ps(
 ///
 /// # Errors
 /// As [`update_sequential_masked`], and when `ps` differs from the series.
-pub fn update_sequential_with_ps(
+pub fn update_sequential_with_ps<'c>(
     state: &SequentialState,
     new_slcs: ArrayView3<Cf64>,
     valid_mask: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: impl Into<PlacedConfig<'c>>,
     ps: Option<PsSelection>,
     engine: &ComputeEngine,
 ) -> Result<SequentialUpdate, &'static str> {
+    let cfg: &PlacedConfig = &cfg.into();
     update_sequential_impl(state, new_slcs, valid_mask, cfg, ps, engine)
 }
 
@@ -2331,7 +2396,7 @@ fn update_sequential_impl(
     state: &SequentialState,
     new_slcs: ArrayView3<Cf64>,
     native_validity: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     ps: Option<PsSelection>,
     engine: &ComputeEngine,
 ) -> Result<SequentialUpdate, &'static str> {
@@ -2654,7 +2719,7 @@ fn link_and_compress_with_covariance_capture(
     ms: MiniStack,
     valid_mask: Option<ArrayView2<bool>>,
     fixed_validity: ArrayView2<bool>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     engine: &ComputeEngine,
     branch_tolerance: f64,
     shp_statistics: Option<&ShpStatistics>,
@@ -2745,7 +2810,7 @@ fn link_and_compress(
     combined: ArrayView3<Cf64>,
     ms: MiniStack,
     valid_mask: Option<ArrayView2<bool>>,
-    cfg: &SequentialConfig,
+    cfg: &PlacedConfig<'_>,
     engine: &ComputeEngine,
     shp_statistics: Option<&ShpStatistics>,
     ps: Option<&MinistackPs>,
@@ -2986,7 +3051,6 @@ mod tests {
             compute_average_coherence: false,
             shp_method,
             shp_alpha: 0.001,
-            nodata_border: None,
         }
     }
 
@@ -3063,7 +3127,7 @@ mod tests {
                 tail,
                 &state.sealed_compressed,
                 None,
-                &cfg,
+                &PlacedConfig::from(&cfg),
                 &cpu(),
                 statistics,
                 None,

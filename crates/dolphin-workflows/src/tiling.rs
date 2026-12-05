@@ -12,7 +12,7 @@
 //! (`round(half_window / strides)` output cells on every image edge, the
 //! [`dolphin_core::StridedBlockManager`] `output_margin`) is applied afterwards
 //! in image coordinates by the sequential estimator
-//! (`SequentialConfig::nodata_border`), so it is the same in every tile.
+//! (`PlacedConfig::nodata_border`), so it is the same in every tile.
 
 use dolphin_core::{BlockIndices, HalfWindow, Strides};
 

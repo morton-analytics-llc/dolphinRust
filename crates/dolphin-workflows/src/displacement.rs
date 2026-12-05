@@ -80,7 +80,7 @@ use crate::sequential::{
     run_sequential_masked_with_covariance_capture_and_source_factors, run_sequential_polarimetric,
     run_sequential_resumable_with_ps, run_sequential_with_covariance_capture,
     run_sequential_with_covariance_capture_and_source_factors, update_sequential_with_ps,
-    NodataBorder, PsSelection, SequentialConfig, SequentialCovarianceCaptureRequest,
+    NodataBorder, PlacedConfig, PsSelection, SequentialConfig, SequentialCovarianceCaptureRequest,
     SequentialOutput, SequentialState, SequentialUpdate,
 };
 use crate::sequential_covariance::{
@@ -3529,6 +3529,7 @@ fn phase_link_tiled_impl(
         read_s: 0.0,
         compute_s: 0.0,
     };
+    let base_cfg = sequential_config(cfg);
     for (tile_offset, plan) in plans.into_iter().enumerate() {
         let tile_index = tile_offset + 1;
         let (rss_kib, peak_rss_kib) = memory_kib();
@@ -3586,14 +3587,14 @@ fn phase_link_tiled_impl(
         }
         let t_pl = Instant::now();
         let valid_mask = tile_mask.as_ref().map(Array2::view);
-        let seq_cfg = placed_sequential_config(
+        let seq_cfg = base_cfg.placed(nodata_border(
             cfg,
             (
                 plan.out.row_start - plan.local_row0,
                 plan.out.col_start - plan.local_col0,
             ),
             full_shape,
-        );
+        ));
         let out = match covariance.as_mut() {
             Some(capture) => {
                 let request = capture.request(&plan, cfg.output_options.strides, valid_mask)?;
@@ -3602,7 +3603,7 @@ fn phase_link_tiled_impl(
                         run_sequential_masked_with_covariance_capture_and_source_factors(
                             stack.view(),
                             mask,
-                            &seq_cfg,
+                            seq_cfg,
                             engine,
                             &request,
                             resolver,
@@ -3612,7 +3613,7 @@ fn phase_link_tiled_impl(
                     (None, Some(resolver)) => {
                         run_sequential_with_covariance_capture_and_source_factors(
                             stack.view(),
-                            &seq_cfg,
+                            seq_cfg,
                             engine,
                             &request,
                             resolver,
@@ -3622,14 +3623,14 @@ fn phase_link_tiled_impl(
                     (Some(mask), None) => run_sequential_masked_with_covariance_capture(
                         stack.view(),
                         mask,
-                        &seq_cfg,
+                        seq_cfg,
                         engine,
                         &request,
                         |block| capture.sink.write_block(block),
                     ),
                     (None, None) => run_sequential_with_covariance_capture(
                         stack.view(),
-                        &seq_cfg,
+                        seq_cfg,
                         engine,
                         &request,
                         |block| capture.sink.write_block(block),
@@ -3637,7 +3638,7 @@ fn phase_link_tiled_impl(
                 }
                 .map_err(|error| anyhow::anyhow!(error))?
             }
-            None => phase_link(cfg, &seq_cfg, stack.view(), engine, valid_mask)?,
+            None => phase_link(cfg, seq_cfg, stack.view(), engine, valid_mask)?,
         };
         stats.compute_s += t_pl.elapsed().as_secs_f64();
         let (rss_kib, peak_rss_kib) = memory_kib();
@@ -4650,7 +4651,11 @@ fn link_one_burst_resumable(
     let (out, state) = run_sequential_resumable_with_ps(
         stack.view(),
         native_validity.as_ref().map(Array2::view),
-        &placed_sequential_config(cfg, (0, 0), (source.height(), source.width())),
+        sequential_config(cfg).placed(nodata_border(
+            cfg,
+            (0, 0),
+            (source.height(), source.width()),
+        )),
         ps_selection(cfg),
         engine,
     )
@@ -5020,16 +5025,17 @@ fn update_one_burst(
         .map(|mask| mask.reader.read(mask.reader.full_block()))
         .transpose()?;
     let native_validity = native_validity.as_ref().map(Array2::view);
-    let seq_cfg = placed_sequential_config(
+    let base_cfg = sequential_config(cfg);
+    let seq_cfg = base_cfg.placed(nodata_border(
         cfg,
         (0, 0),
         (prev.source_window.height(), prev.source_window.width()),
-    );
+    ));
     let update = update_sequential_with_ps(
         &prev.seq,
         new_stack.view(),
         native_validity,
-        &seq_cfg,
+        seq_cfg,
         ps_selection(cfg),
         engine,
     )
@@ -5046,7 +5052,7 @@ fn update_one_burst(
             run_sequential_resumable_with_ps(
                 stack.view(),
                 native_validity,
-                &seq_cfg,
+                seq_cfg,
                 ps_selection(cfg),
                 engine,
             )
@@ -5515,7 +5521,7 @@ fn resolve_burst_geo(
 /// the averaged temporal coherence, and the optional CRLB / closure layers.
 fn phase_link(
     cfg: &DisplacementWorkflow,
-    seq_cfg: &SequentialConfig,
+    seq_cfg: PlacedConfig<'_>,
     stack: ArrayView3<Cf64>,
     engine: &ComputeEngine,
     valid_mask: Option<ArrayView2<bool>>,
@@ -5585,24 +5591,19 @@ fn sequential_config(cfg: &DisplacementWorkflow) -> SequentialConfig {
         compute_average_coherence: cfg.phase_linking.calc_average_coh,
         shp_method: cfg.phase_linking.shp_method,
         shp_alpha: cfg.phase_linking.shp_alpha,
-        nodata_border: None,
     }
 }
 
-/// [`sequential_config`] for a stack whose output cell `(0, 0)` is output cell
-/// `origin` of an image of native shape `image_shape`, so phase linking leaves
-/// dolphin's nodata border around that image.
-fn placed_sequential_config(
+/// dolphin's nodata border for a stack whose output cell `(0, 0)` is output
+/// cell `origin` of an image of native shape `image_shape`.
+fn nodata_border(
     cfg: &DisplacementWorkflow,
     origin: (usize, usize),
     image_shape: (usize, usize),
-) -> SequentialConfig {
-    SequentialConfig {
-        nodata_border: Some(NodataBorder {
-            origin,
-            out_shape: cfg.output_options.strides.out_shape(image_shape),
-        }),
-        ..sequential_config(cfg)
+) -> NodataBorder {
+    NodataBorder {
+        origin,
+        out_shape: cfg.output_options.strides.out_shape(image_shape),
     }
 }
 
@@ -8874,8 +8875,9 @@ mod tests {
         let cfg = tiled_cfg(strides, half, block);
         let engine = ComputeEngine::new(ComputeBackend::Cpu);
         let stack = synth_stack(nslc, dims.0, dims.1);
-        let whole_cfg = placed_sequential_config(&cfg, (0, 0), dims);
-        let whole = phase_link(&cfg, &whole_cfg, stack.view(), &engine, None).unwrap();
+        let base_cfg = sequential_config(&cfg);
+        let whole_cfg = base_cfg.placed(nodata_border(&cfg, (0, 0), dims));
+        let whole = phase_link(&cfg, whole_cfg, stack.view(), &engine, None).unwrap();
         let tiled = phase_link_tiled(
             &cfg,
             dims,
@@ -9207,9 +9209,9 @@ mod tests {
         let mut valid = Array2::from_elem(dims, false);
         valid.slice_mut(s![10..30, 12..38]).fill(true);
 
-        let whole_cfg = placed_sequential_config(&cfg, (0, 0), dims);
-        let whole =
-            phase_link(&cfg, &whole_cfg, stack.view(), &engine, Some(valid.view())).unwrap();
+        let base_cfg = sequential_config(&cfg);
+        let whole_cfg = base_cfg.placed(nodata_border(&cfg, (0, 0), dims));
+        let whole = phase_link(&cfg, whole_cfg, stack.view(), &engine, Some(valid.view())).unwrap();
         let tiled = phase_link_tiled(
             &cfg,
             dims,
@@ -9269,9 +9271,9 @@ mod tests {
         let stack = synth_stack(nslc, dims.0, dims.1);
         let mut valid = Array2::from_elem(dims, true);
         valid[(0, 0)] = false;
-        let whole_cfg = placed_sequential_config(&cfg, (0, 0), dims);
-        let whole =
-            phase_link(&cfg, &whole_cfg, stack.view(), &engine, Some(valid.view())).unwrap();
+        let base_cfg = sequential_config(&cfg);
+        let whole_cfg = base_cfg.placed(nodata_border(&cfg, (0, 0), dims));
+        let whole = phase_link(&cfg, whole_cfg, stack.view(), &engine, Some(valid.view())).unwrap();
         let tiled = phase_link_tiled(
             &cfg,
             dims,

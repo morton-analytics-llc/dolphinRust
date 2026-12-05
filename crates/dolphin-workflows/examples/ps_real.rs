@@ -117,7 +117,6 @@ fn nrt_vs_full(stack: &Array3<Cf64>) -> anyhow::Result<()> {
         compute_average_coherence: false,
         shp_method: ShpMethod::Rect,
         shp_alpha: 0.001,
-        nodata_border: None,
     };
     let ps = Some(PsSelection {
         amp_dispersion_threshold: 0.25,

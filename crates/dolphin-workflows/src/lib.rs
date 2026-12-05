@@ -80,7 +80,7 @@ pub use sequential::{
     update_sequential_masked_with_covariance_capture_and_source_factors,
     update_sequential_with_covariance_capture,
     update_sequential_with_covariance_capture_and_source_factors, update_sequential_with_ps,
-    NodataBorder, PsSelection, SequentialConfig, SequentialCovarianceCapturePlan,
+    NodataBorder, PlacedConfig, PsSelection, SequentialConfig, SequentialCovarianceCapturePlan,
     SequentialCovarianceRevision, SequentialCovarianceState, SequentialOutput, SequentialState,
     SequentialUpdate,
 };

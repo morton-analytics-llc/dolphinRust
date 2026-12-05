@@ -62,7 +62,6 @@ fn cfg() -> SequentialConfig {
         compute_average_coherence: false,
         shp_method: ShpMethod::Rect,
         shp_alpha: 0.001,
-        nodata_border: None,
     }
 }
 
