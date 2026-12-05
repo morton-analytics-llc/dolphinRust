@@ -100,3 +100,60 @@ jobs:
             modules=$(cd validation/tests && ls test_*.py | grep -v -e '^test_spatial_covariance_validation.py$' -e '^test_temporal_covariance.py$' | sed 's/\.py$//')
             PYTHONPATH=validation/tests python -m unittest $modules
           fi
+
+  # Real-data parity with the Python oracle on a production-length Montana
+  # Sentinel-1 stack (validation/oracle_parity.json): valid-pixel fraction,
+  # temporal coherence and velocity against dolphin, and every Rust-only step
+  # (loop-closure QC, phase-bias correction, the VV+VH polarimetric path)
+  # measured on vs off. The fixture is a release asset (real CSLC crops, no
+  # synthetic data), checked against its sha256 before use.
+  oracle-parity:
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gdal-bin libgdal-dev libhdf5-dev pkg-config snaphu
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: oracle-parity
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build dolphinRust (production features)
+        run: cargo build --release -p dolphin-cli --no-default-features --features no-gpu
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the dolphin oracle
+        run: |
+          version=$(python -c "import json; print(json.load(open('validation/oracle_parity.json'))['oracle']['version'])")
+          python -m pip install "GDAL==$(gdal-config --version)" "dolphin==${version}" snaphu h5py rasterio
+      - name: Fetch the real-data fixture
+        run: |
+          read -r tag asset sha < <(python -c "import json; f=json.load(open('validation/oracle_parity.json'))['fixture']; print(f['release_tag'], f['asset'], f['sha256'])")
+          gh release download "$tag" --pattern "$asset" --dir "$RUNNER_TEMP"
+          echo "$sha  $RUNNER_TEMP/$asset" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/fixture"
+          tar -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/fixture"
+      - name: Oracle parity gate
+        run: |
+          python validation/oracle_parity.py gate \
+            --fixture "$RUNNER_TEMP/fixture" \
+            --rust-bin target/release/dolphin \
+            --work "$RUNNER_TEMP/parity" \
+            --json-out "$RUNNER_TEMP/oracle-parity.json"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-parity
+          path: ${{ runner.temp }}/oracle-parity.json
+          if-no-files-found: ignore
