@@ -124,6 +124,7 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "input_options.subdataset",
     "input_options.cslc_date_fmt",
     "input_options.wavelength",
+    "input_options.screen_incoherent_acquisitions",
     "correction_options.acquisition_utc",
     "correction_options.nisar_geometry_group",
     "correction_options.nisar_ellipsoidal_dem_file",
@@ -219,6 +220,7 @@ fn audit_input(value: InputOptions, paths: &mut Vec<&'static str>) {
             subdataset,
             cslc_date_fmt,
             wavelength,
+            screen_incoherent_acquisitions,
         ]
     );
     let _ = (
@@ -228,6 +230,7 @@ fn audit_input(value: InputOptions, paths: &mut Vec<&'static str>) {
         subdataset,
         cslc_date_fmt,
         wavelength,
+        screen_incoherent_acquisitions,
     );
 }
 

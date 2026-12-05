@@ -68,6 +68,11 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
         evidence: "dolphin-workflows::{displacement_contract, nisar_e2e_contract} and displacement nondefault-date-format mapping contract",
     },
     ConfigBehaviorContract {
+        id: "CFG-ACQUISITION-SCREEN",
+        reader: "dolphin-workflows::{acquisition_screening::screen_inputs, displacement::validate_acquisition_screen}",
+        evidence: "dolphin-workflows::acquisition_screening_contract",
+    },
+    ConfigBehaviorContract {
         id: "CFG-BOUNDS-CROP",
         reader: "dolphin-workflows::{crop::plan_bounds, displacement::{phase_link_tiled, sequential_config, resolve_burst_geo}}",
         evidence: "dolphin-workflows::displacement_contract::bounded_target_trims_after_analysis_at_both_required_strides",
@@ -571,6 +576,11 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
     consumed!("input_options.subdataset", "CFG-INPUT-READ"),
     consumed!("input_options.cslc_date_fmt", "CFG-INPUT-READ"),
     consumed!("input_options.wavelength", "CFG-INPUT-READ"),
+    conditional!(
+        "input_options.screen_incoherent_acquisitions",
+        "CFG-ACQUISITION-SCREEN",
+        "input_options.screen_incoherent_acquisitions is true"
+    ),
     conditional!(
         "correction_options.ionosphere_files",
         "CFG-CORRECTIONS",
@@ -1367,6 +1377,13 @@ pub struct InputOptions {
     /// Radar wavelength (meters); used to convert timeseries radians to meters.
     /// S1 C-band ≈ 0.0555; NISAR L-band ≈ 0.24.
     pub wavelength: Option<f64>,
+    /// Drop, before phase linking, every acquisition whose phase is decorrelated
+    /// from all of its temporal neighbours (issue #274;
+    /// `dolphin_workflows::acquisition_screening`). dolphinRust-only, **off by
+    /// default**: a screened date has no displacement band. Omitted from
+    /// serialized configs while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub screen_incoherent_acquisitions: bool,
 }
 
 impl Default for InputOptions {
@@ -1378,6 +1395,7 @@ impl Default for InputOptions {
             subdataset: None,
             cslc_date_fmt: "%Y%m%d".into(),
             wavelength: None,
+            screen_incoherent_acquisitions: false,
         }
     }
 }

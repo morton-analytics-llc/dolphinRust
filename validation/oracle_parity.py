@@ -155,6 +155,7 @@ def rust_config(files: list[Path], work: Path, arm: dict) -> str:
         "input_options:",
         "  subdataset: /data/VV",
         f"  wavelength: {SPEC['wavelength_m']}",
+        f"  screen_incoherent_acquisitions: {str(arm.get('screen_incoherent_acquisitions', False)).lower()}",
         "cslc_file_list:",
         *[f"  - {f}" for f in files],
         "output_options:",
@@ -281,7 +282,12 @@ def gate(args: argparse.Namespace) -> int:
     for name, arm in arms.items():
         seconds = run_rust(args.rust_bin, files, args.work / name, arm)
         products[name] = rust_products(args.work / name)
-        result["arms"][name] = summarize(products[name]) | {"seconds": seconds}
+        valid = np.isfinite(products[name]["velocity"])
+        result["arms"][name] = summarize(products[name]) | {
+            "seconds": seconds,
+            "dates": int(products[name]["displacement"].shape[0]) + 1,
+            "cycle_step_fraction": float(cycle_steps(products[name]["displacement"], valid).sum() / valid.sum()),
+        }
 
     report_only = set(SPEC.get("report_only_checks", {}).get("checks", []))
 

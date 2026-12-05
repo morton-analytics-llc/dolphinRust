@@ -7,6 +7,7 @@
 //! (`config/`) and the burst-parallel executor.
 #![warn(missing_docs)]
 
+pub mod acquisition_screening;
 pub mod baseline;
 pub mod burst;
 pub mod corrections;
@@ -30,6 +31,7 @@ pub mod tiling;
 pub mod unwrap_backend;
 pub mod window_datum;
 
+pub use acquisition_screening::{AcquisitionScreen, CoherenceScreen};
 pub use baseline::{orbit_pair_baseline, pair_baseline, PairBaseline};
 pub use covariance_artifact::{
     admit_covariance_artifact_disk, admit_covariance_artifact_disk_with_identity_index,

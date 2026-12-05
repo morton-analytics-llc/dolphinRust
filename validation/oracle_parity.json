@@ -17,7 +17,8 @@
     "production": {},
     "loop_closure_qc_off": {"mask_unwrap_loop_errors": false},
     "phase_bias_on": {"correct_phase_bias": true},
-    "polarimetric_vv_vh": {"channels": ["VH"]}
+    "polarimetric_vv_vh": {"channels": ["VH"]},
+    "acquisition_screen_on": {"screen_incoherent_acquisitions": true}
   },
   "thresholds": {
     "comment": "Fixed before the first run. valid_fraction_below_oracle: dolphinRust may keep at most 2 percentage points fewer valid velocity pixels than dolphin. temporal_coherence_below_oracle: mean temporal coherence over each engine's own valid pixels may be at most 0.02 lower. velocity_corr_min / velocity_scale_tolerance: the end-to-end tolerances validation/compare.py already uses (corr >= 0.95, |affine slope - 1| <= 0.02) on pixels both engines keep.",
@@ -41,6 +42,7 @@
     "comment": "Steps dolphin does not have. Each is run on and off on the same stack; turning it on may remove at most 1% of the grid's pixels from the valid velocity set. A step that removes more is masking real signal and fails the gate.",
     "loop_closure_qc": {"on": "production", "off": "loop_closure_qc_off", "max_removed_fraction": 0.01},
     "phase_bias_correction": {"on": "phase_bias_on", "off": "production", "max_removed_fraction": 0.01},
-    "polarimetric_vv_vh": {"on": "polarimetric_vv_vh", "off": "production", "max_removed_fraction": 0.01}
+    "polarimetric_vv_vh": {"on": "polarimetric_vv_vh", "off": "production", "max_removed_fraction": 0.01},
+    "acquisition_screen": {"on": "acquisition_screen_on", "off": "production", "max_removed_fraction": 0.01}
   }
 }
