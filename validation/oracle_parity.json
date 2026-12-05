@@ -1,7 +1,26 @@
 {
-  "description": "Oracle parity gate (validation/oracle_parity.py). Fixture: real Copernicus Sentinel-1 burst T020-041087-IW2 over Missoula, MT (GroundPulse Milltown/Missoula AOI), VV+VH CSLCs produced by dolphin-l1, cropped. Oracle: dolphin (opera-adt) pinned below.",
+  "description": "Oracle parity gate (validation/oracle_parity.py). Fixtures: real Copernicus Sentinel-1 CSLCs on track T020 produced by dolphin-l1 (VV+VH), cropped; each is a release asset checked against its sha256. Oracle: dolphin (opera-adt) pinned below.",
   "oracle": {"package": "dolphin", "version": "0.42.0"},
-  "fixture": {"release_tag": "oracle-parity-fixture-v1", "asset": "oracle-parity-s1-t020-041087-iw2.tar", "sha256": "c1809ae76c53d2772038eadfa67263f64699bff3b9ec10c37ab7bb7e688340d1"},
+  "fixtures": {
+    "missoula": {
+      "comment": "Burst T020-041087-IW2 over Missoula, MT (GroundPulse Milltown/Missoula AOI). Stable ground.",
+      "release_tag": "oracle-parity-fixture-v1",
+      "asset": "oracle-parity-s1-t020-041087-iw2.tar",
+      "sha256": "c1809ae76c53d2772038eadfa67263f64699bff3b9ec10c37ab7bb7e688340d1",
+      "report_only_checks": {
+        "comment": "On this fixture velocity_corr and velocity_scale are reported every run but do not gate. The Missoula T020 crop is stable ground: velocity std over common unstepped pixels is about 3 mm/yr, so correlation and OLS scale there measure noise, not agreement. They gate on a deforming fixture (velocity std >= 10 mm/yr over common pixels). Every other row, including the cycle-step fraction, gates here.",
+        "checks": ["velocity_corr", "velocity_scale"]
+      }
+    },
+    "lolo_creek": {
+      "comment": "Burst T020-041086-IW2 over the Lolo Creek landslides on US-12 west of Lolo, MT (46.7802, -114.4064). Deforming ground: velocity_corr and velocity_scale gate here, with the same cycle-step exclusion, and the oracle's velocity std over all common pixels (before the cycle-step exclusion) must stay >= min_velocity_std_mm_yr so the fixture carries deformation signal.",
+      "release_tag": "oracle-parity-fixture-v2",
+      "asset": "oracle-parity-s1-t020-041086-iw2-lolo.tar",
+      "sha256": "43b10b0ec7c74e3499aa938fe44966064dbba6c5365afe10ff2a03b73bfbaba3",
+      "min_velocity_std_mm_yr": 10.0,
+      "report_only_checks": {"checks": []}
+    }
+  },
   "min_dates": 44,
   "wavelength_m": 0.05546576,
   "production_config": {
@@ -27,10 +46,6 @@
     "velocity_scale_tolerance": 0.02,
     "cycle_step_comment": "velocity_corr and velocity_scale are measured on common pixels where neither engine has a cycle step (see cycle_step), since the offset between unwrap components that no engine can resolve is arbitrary and differs between two independent unwraps. So that the exclusion cannot hide a regression, dolphinRust's cycle-step fraction over its own valid pixels may exceed dolphin's over its own by at most 2 percentage points. The excluded fraction is reported every run.",
     "cycle_step_fraction_above_oracle": 0.02
-  },
-  "report_only_checks": {
-    "comment": "On this fixture velocity_corr and velocity_scale are reported every run but do not gate. The Missoula T020 crop is stable ground: velocity std over common unstepped pixels is about 3 mm/yr, so correlation and OLS scale there measure noise, not agreement. They gate on a deforming fixture (velocity std >= 10 mm/yr over common pixels). Every other row, including the cycle-step fraction, gates here.",
-    "checks": ["velocity_corr", "velocity_scale"]
   },
   "cycle_step": {
     "comment": "A pixel has a cycle step when, at any date with window_dates dates on each side, the median displacement of the next window_dates dates differs from the median of the previous window_dates by more than min_step_cycles of a cycle (wavelength_m / 2 of LOS displacement; 0.5 cycle = 13.9 mm for Sentinel-1). Computed on each engine's own per-date displacement series over its valid velocity pixels.",

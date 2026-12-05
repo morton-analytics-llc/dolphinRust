@@ -14,7 +14,7 @@ their rationale live in ``oracle_parity.json``.
     python validation/oracle_parity.py build --source <cslc dir> --out <fixture> \
         --row0 R --col0 C --rows H --cols W
   gate: run both engines and apply the thresholds
-    python validation/oracle_parity.py gate --fixture <fixture> \
+    python validation/oracle_parity.py gate --fixture <fixture> --fixture-name <name> \
         --rust-bin target/release/dolphin --work <dir> [--json-out result.json]
 
 The fixture is real data (no synthetic content): every file is a crop of a
@@ -268,8 +268,9 @@ def velocity_agreement(oracle: np.ndarray, rust: np.ndarray, keep: np.ndarray | 
 
 def gate(args: argparse.Namespace) -> int:
     files = cslc_files(args.fixture)
+    fixture = SPEC["fixtures"][args.fixture_name]
     thresholds = SPEC["thresholds"]
-    result: dict = {"dates": len(files), "thresholds": thresholds, "arms": {}, "checks": []}
+    result: dict = {"fixture": args.fixture_name, "dates": len(files), "thresholds": thresholds, "arms": {}, "checks": []}
     if len(files) < SPEC["min_dates"]:
         raise SystemExit(f"fixture has {len(files)} dates; needs >= {SPEC['min_dates']}")
     oracle_work = args.work / "oracle"
@@ -283,7 +284,7 @@ def gate(args: argparse.Namespace) -> int:
         products[name] = rust_products(args.work / name)
         result["arms"][name] = summarize(products[name]) | {"seconds": seconds}
 
-    report_only = set(SPEC.get("report_only_checks", {}).get("checks", []))
+    report_only = set(fixture["report_only_checks"]["checks"])
 
     def check(name: str, value: float, limit: float, passed: bool) -> None:
         result["checks"].append(
@@ -339,6 +340,12 @@ def gate(args: argparse.Namespace) -> int:
         thresholds["velocity_scale_tolerance"],
         abs(agreement["scale"] - 1.0) <= thresholds["velocity_scale_tolerance"],
     )
+    # The fixture's deformation signal: the oracle's velocity spread over every
+    # common pixel, before the cycle-step exclusion.
+    result["oracle_velocity_std_mm_yr"] = float(oracle["velocity"][common].std() * 1000)
+    if "min_velocity_std_mm_yr" in fixture:
+        signal = result["oracle_velocity_std_mm_yr"]
+        check("velocity_signal_std_mm_yr", signal, fixture["min_velocity_std_mm_yr"], signal >= fixture["min_velocity_std_mm_yr"])
     for name, step in SPEC["rust_only_steps"].items():
         if not isinstance(step, dict):
             continue
@@ -348,6 +355,7 @@ def gate(args: argparse.Namespace) -> int:
 
     print(json.dumps(result, indent=2))
     if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(result, indent=2))
     failed = [c["check"] for c in result["checks"] if c["gating"] and not c["pass"]]
     for c in result["checks"]:
@@ -370,6 +378,7 @@ def main() -> int:
         b.add_argument(f"--{name}", type=int, required=True)
     g = sub.add_parser("gate")
     g.add_argument("--fixture", type=Path, required=True)
+    g.add_argument("--fixture-name", choices=sorted(SPEC["fixtures"]), required=True)
     g.add_argument("--rust-bin", type=Path, required=True)
     g.add_argument("--work", type=Path, required=True)
     g.add_argument("--oracle-python", default=sys.executable)

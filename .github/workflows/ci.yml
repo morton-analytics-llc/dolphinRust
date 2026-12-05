@@ -101,11 +101,12 @@ jobs:
             PYTHONPATH=validation/tests python -m unittest $modules
           fi
 
-  # Real-data parity with the Python oracle on a production-length Montana
-  # Sentinel-1 stack (validation/oracle_parity.json): valid-pixel fraction,
+  # Real-data parity with the Python oracle on production-length Montana
+  # Sentinel-1 stacks (validation/oracle_parity.json): stable Missoula and the
+  # deforming Lolo Creek landslides; per stack: valid-pixel fraction,
   # temporal coherence and velocity against dolphin, and every Rust-only step
   # (loop-closure QC, phase-bias correction, the VV+VH polarimetric path)
-  # measured on vs off. The fixture is a release asset (real CSLC crops, no
+  # measured on vs off. Each fixture is a release asset (real CSLC crops, no
   # synthetic data), checked against its sha256 before use.
   oracle-parity:
     needs: scope
@@ -145,25 +146,34 @@ jobs:
             h5py
             rasterio
           cache-environment: true
-      - name: Fetch the real-data fixture
+      - name: Fetch the real-data fixtures
         shell: bash -el {0}
         run: |
-          read -r tag asset sha < <(python -c "import json; f=json.load(open('validation/oracle_parity.json'))['fixture']; print(f['release_tag'], f['asset'], f['sha256'])")
-          gh release download "$tag" --pattern "$asset" --dir "$RUNNER_TEMP"
-          echo "$sha  $RUNNER_TEMP/$asset" | sha256sum --check
-          mkdir -p "$RUNNER_TEMP/fixture"
-          tar -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/fixture"
+          python -c "import json; [print(n, f['release_tag'], f['asset'], f['sha256']) for n, f in json.load(open('validation/oracle_parity.json'))['fixtures'].items()]" |
+          while read -r name tag asset sha; do
+            gh release download "$tag" --pattern "$asset" --dir "$RUNNER_TEMP"
+            echo "$sha  $RUNNER_TEMP/$asset" | sha256sum --check
+            mkdir -p "$RUNNER_TEMP/fixtures/$name"
+            tar -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/fixtures/$name"
+          done
+      # Every fixture runs even when an earlier one fails, so each run reports
+      # every table; the job fails if any fixture does.
       - name: Oracle parity gate
         shell: bash -el {0}
         run: |
-          python validation/oracle_parity.py gate \
-            --fixture "$RUNNER_TEMP/fixture" \
-            --rust-bin target/release/dolphin \
-            --work "$RUNNER_TEMP/parity" \
-            --json-out "$RUNNER_TEMP/oracle-parity.json"
+          status=0
+          for name in $(python -c "import json; print(*json.load(open('validation/oracle_parity.json'))['fixtures'])"); do
+            python validation/oracle_parity.py gate \
+              --fixture "$RUNNER_TEMP/fixtures/$name" \
+              --fixture-name "$name" \
+              --rust-bin target/release/dolphin \
+              --work "$RUNNER_TEMP/parity/$name" \
+              --json-out "$RUNNER_TEMP/oracle-parity/$name.json" || status=1
+          done
+          exit $status
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: oracle-parity
-          path: ${{ runner.temp }}/oracle-parity.json
+          path: ${{ runner.temp }}/oracle-parity/
           if-no-files-found: ignore
