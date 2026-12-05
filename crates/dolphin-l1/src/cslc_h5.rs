@@ -122,7 +122,50 @@ pub fn write_cslc(
         .write_scalar(&i32::try_from(geocoded.grid.epsg).map_err(product)?)?;
     write_identification(&file, burst, provenance)?;
     write_orbit(&file, orbit, burst)?;
+    write_calibration(&file, burst)?;
     write_processing(&file, burst, provenance)
+}
+
+/// Add another polarisation of the same date to an existing CSLC file:
+/// `/data/<POL>` on the same grid, and its β calibration constant. The
+/// layer must come from the same burst geocoded onto the same grid.
+pub fn write_cslc_polarization(
+    path: &Path,
+    geocoded: &GeocodedBurst,
+    burst: &S1Burst,
+) -> Result<()> {
+    let file = hdf5::File::open_rw(path)?;
+    let data = file.group("data")?;
+    let (rows, cols) = geocoded.data.dim();
+    let existing = data.dataset("x_coordinates")?.size();
+    if existing != cols {
+        return Err(crate::error::L1Error::Product(format!(
+            "{} layer has {cols} columns, the file grid has {existing}",
+            burst.polarization
+        )));
+    }
+    data.new_dataset::<num_complex::Complex32>()
+        .shape((rows, cols))
+        .chunk((rows.min(128), cols.min(128)))
+        .deflate(4)
+        .create(burst.polarization.as_str())?
+        .write(&geocoded.data)?;
+    write_calibration(&file, burst)
+}
+
+/// `/metadata/calibration_information/<POL>/beta_naught`: β with
+/// β⁰ = |z|² / β² for the geocoded samples of `<POL>`.
+fn write_calibration(file: &hdf5::File, burst: &S1Burst) -> Result<()> {
+    let Some(beta) = burst.beta_nought else {
+        return Ok(());
+    };
+    let metadata = file.group("metadata")?;
+    let calibration = match metadata.group("calibration_information") {
+        Ok(group) => group,
+        Err(_) => metadata.create_group("calibration_information")?,
+    };
+    let group = calibration.create_group(&burst.polarization)?;
+    put_f64(&group, "beta_naught", beta)
 }
 
 fn write_identification(

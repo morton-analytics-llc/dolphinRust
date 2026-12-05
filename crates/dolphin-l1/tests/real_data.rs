@@ -411,6 +411,7 @@ fn houston_iw3_interferogram_matches_opera() {
     let _ = std::fs::remove_dir_all(&out);
     let start: DateTime<Utc> = "2022-01-23T00:00:00Z".parse().unwrap();
     let request = StackRequest {
+        additional_polarizations: Vec::new(),
         burst_id,
         polarization: "VV".into(),
         start,

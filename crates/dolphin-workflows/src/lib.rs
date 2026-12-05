@@ -19,6 +19,7 @@ pub mod fixed_cube;
 pub mod pairs;
 pub mod phase_steps;
 pub mod provenance;
+pub mod scattering;
 pub mod sequential;
 pub mod sequential_covariance;
 pub mod spatial_covariance_artifact;
@@ -67,8 +68,9 @@ pub use sequential::{
     plan_sequential_covariance_capture, plan_sequential_covariance_update,
     plan_sequential_masked_covariance_capture, run_sequential, run_sequential_masked,
     run_sequential_masked_with_covariance_capture,
-    run_sequential_masked_with_covariance_capture_and_source_factors, run_sequential_resumable,
-    run_sequential_resumable_masked, run_sequential_resumable_masked_with_covariance_capture,
+    run_sequential_masked_with_covariance_capture_and_source_factors, run_sequential_polarimetric,
+    run_sequential_resumable, run_sequential_resumable_masked,
+    run_sequential_resumable_masked_with_covariance_capture,
     run_sequential_resumable_masked_with_covariance_capture_and_source_factors,
     run_sequential_resumable_with_covariance_capture,
     run_sequential_resumable_with_covariance_capture_and_source_factors,
