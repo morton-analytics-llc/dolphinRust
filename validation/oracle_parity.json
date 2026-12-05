@@ -1,0 +1,35 @@
+{
+  "description": "Oracle parity gate (validation/oracle_parity.py). Fixture: real Copernicus Sentinel-1 burst T020-041087-IW2 over Missoula, MT (GroundPulse Milltown/Missoula AOI), VV+VH CSLCs produced by dolphin-l1, cropped. Oracle: dolphin (opera-adt) pinned below.",
+  "oracle": {"package": "dolphin", "version": "0.42.0"},
+  "fixture": {"release_tag": "oracle-parity-fixture-v1", "asset": "oracle-parity-s1-t020-041087-iw2.tar", "sha256": "c1809ae76c53d2772038eadfa67263f64699bff3b9ec10c37ab7bb7e688340d1"},
+  "min_dates": 44,
+  "wavelength_m": 0.05546576,
+  "production_config": {
+    "comment": "eo crates/gp-dolphin/src/lib.rs displacement config for Sentinel-1 at the time of writing: strides 3x6, ministack 15, half window 6x12 (OPERA DISP-S1), rect SHP, PS on at amplitude dispersion 0.25, network bandwidth 2, loop-error masking on, coherent-support reference with a 0.85 coherence floor, phase-bias correction off.",
+    "strides": {"y": 3, "x": 6},
+    "ministack_size": 15,
+    "half_window": {"y": 6, "x": 12},
+    "max_bandwidth": 2,
+    "amp_dispersion_threshold": 0.25,
+    "reference_coherence_floor": 0.85
+  },
+  "arms": {
+    "production": {},
+    "loop_closure_qc_off": {"mask_unwrap_loop_errors": false},
+    "phase_bias_on": {"correct_phase_bias": true},
+    "polarimetric_vv_vh": {"channels": ["VH"]}
+  },
+  "thresholds": {
+    "comment": "Fixed before the first run. valid_fraction_below_oracle: dolphinRust may keep at most 2 percentage points fewer valid velocity pixels than dolphin. temporal_coherence_below_oracle: mean temporal coherence over each engine's own valid pixels may be at most 0.02 lower. velocity_corr_min / velocity_scale_tolerance: the end-to-end tolerances validation/compare.py already uses (corr >= 0.95, |affine slope - 1| <= 0.02) on pixels both engines keep.",
+    "valid_fraction_below_oracle": 0.02,
+    "temporal_coherence_below_oracle": 0.02,
+    "velocity_corr_min": 0.95,
+    "velocity_scale_tolerance": 0.02
+  },
+  "rust_only_steps": {
+    "comment": "Steps dolphin does not have. Each is run on and off on the same stack; turning it on may remove at most 1% of the grid's pixels from the valid velocity set. A step that removes more is masking real signal and fails the gate.",
+    "loop_closure_qc": {"on": "production", "off": "loop_closure_qc_off", "max_removed_fraction": 0.01},
+    "phase_bias_correction": {"on": "phase_bias_on", "off": "production", "max_removed_fraction": 0.01},
+    "polarimetric_vv_vh": {"on": "polarimetric_vv_vh", "off": "production", "max_removed_fraction": 0.01}
+  }
+}
