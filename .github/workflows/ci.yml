@@ -136,7 +136,10 @@ jobs:
       - name: Install the dolphin oracle
         run: |
           version=$(python -c "import json; print(json.load(open('validation/oracle_parity.json'))['oracle']['version'])")
-          python -m pip install "GDAL==$(gdal-config --version)" "dolphin==${version}" snaphu h5py rasterio
+          # GDAL's numpy bindings (gdal_array) only build when numpy is already installed.
+          python -m pip install numpy setuptools wheel
+          python -m pip install --no-build-isolation --no-cache-dir "GDAL==$(gdal-config --version)"
+          python -m pip install "dolphin==${version}" snaphu h5py rasterio
       - name: Fetch the real-data fixture
         run: |
           read -r tag asset sha < <(python -c "import json; f=json.load(open('validation/oracle_parity.json'))['fixture']; print(f['release_tag'], f['asset'], f['sha256'])")
