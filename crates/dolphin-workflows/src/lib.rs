@@ -80,8 +80,9 @@ pub use sequential::{
     update_sequential_masked_with_covariance_capture_and_source_factors,
     update_sequential_with_covariance_capture,
     update_sequential_with_covariance_capture_and_source_factors, update_sequential_with_ps,
-    PsSelection, SequentialConfig, SequentialCovarianceCapturePlan, SequentialCovarianceRevision,
-    SequentialCovarianceState, SequentialOutput, SequentialState,
+    NodataBorder, PsSelection, SequentialConfig, SequentialCovarianceCapturePlan,
+    SequentialCovarianceRevision, SequentialCovarianceState, SequentialOutput, SequentialState,
+    SequentialUpdate,
 };
 pub use sequential_covariance::{
     empirical_source_factor_receipt_digest,

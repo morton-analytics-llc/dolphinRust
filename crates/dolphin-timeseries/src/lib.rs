@@ -43,8 +43,9 @@ pub use loop_correction::{
 };
 pub use network::{build_network, network_components, NetworkConfig};
 pub use reference::{
-    reference_to_point, select_coherent_reference_point, select_reference_point, CoherentReference,
-    COHERENT_SUPPORT_METHOD_VERSION,
+    reference_to_point, select_coherent_reference_point, select_dolphin_reference_point,
+    select_reference_point, CoherentReference, COHERENT_SUPPORT_METHOD_VERSION,
+    DOLPHIN_CANDIDATE_THRESHOLD,
 };
 pub use spatial_covariance::{
     convert_covariance_units, date_contrast, fixed_l2_difference_workspace_composition,

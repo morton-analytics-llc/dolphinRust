@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use dolphin_core::config::{CompressedSlcPlan, ShpMethod};
-use dolphin_core::{Cf64, HalfWindow, Strides};
+use dolphin_core::{Cf64, HalfWindow, StridedBlockManager, Strides};
 use dolphin_io::covariance::{
     covariance_operator_block_sha256, CovarianceGenerationBlockIdentity,
     CovarianceGenerationIdentity, CovarianceGenerationRegistry,
@@ -37,7 +37,7 @@ use dolphin_phaselink::{
     compress, compress_with_replay, AverageCoherenceAggregate, CompressionReplayGrid,
     ComputeEngine, FusedParams, PhaseReplayGrid, ResolvedBackend,
 };
-use dolphin_ps::{fill_ps_pixels, AmplitudeStats, PsResult};
+use dolphin_ps::{fill_ps_pixels, ps_fill_sources, AmplitudeStats, PsResult};
 use dolphin_shp::{estimate_neighbors_glrt, estimate_neighbors_ks};
 use dolphin_stack::{MiniStack, MiniStackPlanner};
 use ndarray::{concatenate, s, Array2, Array3, Array4, ArrayView2, ArrayView3, Axis};
@@ -86,16 +86,104 @@ pub struct SequentialConfig {
     pub shp_method: ShpMethod,
     /// Significance level (false-alarm probability) for the SHP test.
     pub shp_alpha: f64,
+    /// Where this stack sits in the image whose edge carries dolphin's
+    /// phase-linking nodata border; `None` fills every output cell.
+    pub nodata_border: Option<NodataBorder>,
+}
+
+/// dolphin's phase-linking nodata border, placed on one stack's grid.
+///
+/// dolphin v0.42 `io/_blocks.py:StridedBlockManager` iterates output blocks
+/// inside a margin of `round(half_window / strides)` output cells on every
+/// image edge (`_get_out_nodata_size`, `get_trimming_block`), so
+/// `workflows/single.py:run_wrapped_phase_single` never writes those cells, and
+/// `phase_link/_compress.py:compress` runs only on the matching full-resolution
+/// interior (`in_trim`), leaving the compressed SLC's edge at zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodataBorder {
+    /// Image output cell of this stack's output cell `(0, 0)`.
+    pub origin: (usize, usize),
+    /// Output grid shape of the whole image.
+    pub out_shape: (usize, usize),
+}
+
+/// A stack's cells and native pixels inside the [`NodataBorder`].
+struct BorderInterior {
+    out: Array2<bool>,
+    native: Array2<bool>,
+}
+
+impl BorderInterior {
+    /// The interior of a `native_shape` stack under `cfg`, or `None` without a
+    /// border.
+    fn of(cfg: &SequentialConfig, native_shape: (usize, usize)) -> Option<Self> {
+        let border = cfg.nodata_border?;
+        let (margin_y, margin_x) =
+            StridedBlockManager::new(native_shape, native_shape, cfg.strides, cfg.half_window)
+                .output_margin();
+        let rows = margin_y..border.out_shape.0.saturating_sub(margin_y);
+        let cols = margin_x..border.out_shape.1.saturating_sub(margin_x);
+        let (sy, sx) = (cfg.strides.y, cfg.strides.x);
+        Some(Self {
+            out: Array2::from_shape_fn(cfg.strides.out_shape(native_shape), |(r, c)| {
+                rows.contains(&(border.origin.0 + r)) && cols.contains(&(border.origin.1 + c))
+            }),
+            native: Array2::from_shape_fn(native_shape, |(r, c)| {
+                rows.contains(&((border.origin.0 * sy + r) / sy))
+                    && cols.contains(&((border.origin.1 * sx + c) / sx))
+            }),
+        })
+    }
+
+    /// Zero the border cells' linked phase before compression, so compression
+    /// takes nothing from them (dolphin compresses only the interior).
+    fn blank_phase(&self, cpx: &mut Array3<Cf64>) {
+        for ((row, col), _) in self.out.indexed_iter().filter(|(_, inside)| !**inside) {
+            cpx.slice_mut(s![.., row, col]).fill(Cf64::new(0.0, 0.0));
+        }
+    }
+
+    /// After compression: border cells become nodata and the compressed SLC's
+    /// native edge zero, as dolphin's unwritten raster blocks read back.
+    fn blank_products(&self, result: &mut MinistackResult) {
+        apply_output_validity(result, self.out.view());
+        self.blank_compressed(&mut result.compressed);
+    }
+
+    fn blank_compressed(&self, compressed: &mut Array2<Cf64>) {
+        ndarray::Zip::from(compressed)
+            .and(&self.native)
+            .for_each(|value, &inside| {
+                if !inside {
+                    *value = Cf64::new(0.0, 0.0);
+                }
+            });
+    }
+}
+
+/// Output validity of a run: layover/shadow validity and the nodata border.
+fn output_validity(
+    valid_mask: Option<ArrayView2<bool>>,
+    native_shape: (usize, usize),
+    cfg: &SequentialConfig,
+) -> Array2<bool> {
+    let mut validity = looked_validity(valid_mask, native_shape, cfg.strides);
+    if let Some(interior) = BorderInterior::of(cfg, native_shape) {
+        validity.zip_mut_with(&interior.out, |valid, &inside| *valid &= inside);
+    }
+    validity
 }
 
 /// Persistent-scatterer options for [`run_sequential_resumable_with_ps`] and
 /// [`update_sequential_with_ps`].
 ///
-/// Each ministack selects PS from the amplitude statistics of every real date
-/// up to and including its own (causal, exact Chan merge), so a sealed
-/// ministack's PS never changes when later dates arrive and an NRT update stays
-/// bit-identical to a full rerun. PS cells take the brightest PS's phase and
-/// temporal coherence 1, as in dolphin's `fill_ps_pixels`.
+/// PS are selected once from the amplitude statistics of every real date of
+/// the series and used in every ministack, as dolphin does. An NRT update stays
+/// bit-identical to a full rerun: when the new dates leave the PS selection
+/// unchanged the sealed ministacks are reused, and when they change it the
+/// update reports [`SequentialUpdate::PsSetChanged`] so the caller reruns the
+/// series. PS cells take the brightest PS's phase and temporal coherence 1, as
+/// in dolphin's `fill_ps_pixels`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PsSelection {
     /// Amplitude dispersion below which a pixel is PS.
@@ -176,6 +264,26 @@ pub struct SequentialState {
     /// PS amplitude statistics over the sealed ministacks' real dates; the open
     /// ministack's dates are folded in again by the update that reruns it.
     ps_stats: Option<AmplitudeStats>,
+    /// The PS selection every sealed ministack was linked with.
+    ps_choice: Option<PsChoice>,
+}
+
+/// What a PS selection changes in phase linking: the mask (input masking) and
+/// the PS each output cell is filled from.
+#[derive(Clone, PartialEq)]
+struct PsChoice {
+    mask: Array2<bool>,
+    sources: Array2<Option<(usize, usize)>>,
+}
+
+/// Result of an NRT update with PS.
+pub enum SequentialUpdate {
+    /// The series products and the state to continue from.
+    Updated(Box<(SequentialOutput, SequentialState)>),
+    /// The new dates changed the whole-series PS selection, which every sealed
+    /// ministack was linked with, so those ministacks must be recomputed: rerun
+    /// the series from its raw acquisitions.
+    PsSetChanged,
 }
 
 /// Running per-pixel amplitude sums over the real acquisitions of a series.
@@ -362,40 +470,88 @@ struct Drive {
     ps_sealed: Option<AmplitudeStats>,
     /// PS statistics through the last ministack processed (or the seed).
     ps_final: Option<AmplitudeStats>,
+    /// The PS selection the processed ministacks were linked with.
+    ps_choice: Option<PsChoice>,
 }
 
-/// One ministack's PS inputs: the causal mask (`true` = PS, native grid) and
-/// mean amplitude used to pick the brightest PS in each output cell.
+/// The run's PS inputs: the mask (`true` = PS, native grid) and mean amplitude
+/// used to pick the brightest PS in each output cell.
 struct MinistackPs {
     mask: Array2<bool>,
     mean: Array2<f64>,
     mask_input: bool,
 }
 
-/// Fold `ms`'s real dates into `stats` and select that ministack's PS.
-fn ministack_ps(
-    stats: &mut Option<AmplitudeStats>,
-    real_stack: ArrayView3<Cf64>,
-    ms: MiniStack,
-    valid_mask: Option<ArrayView2<bool>>,
-    selection: PsSelection,
-) -> Result<MinistackPs, &'static str> {
-    let real = real_stack.slice(s![ms.real_start..ms.real_start + ms.num_real, .., ..]);
+/// PS selected once for a run, with the running statistics it came from.
+struct RunPs {
+    selected: MinistackPs,
+    choice: PsChoice,
+    /// Statistics through the last sealed ministack (or the seed).
+    sealed: Option<AmplitudeStats>,
+    /// Statistics over every date: the seed plus every planned ministack.
+    total: AmplitudeStats,
+}
+
+/// `prior` with `real`'s amplitudes folded in (`real` alone without a prior).
+fn merge_ps_stats(
+    prior: Option<&AmplitudeStats>,
+    real: ArrayView3<Cf64>,
+) -> Result<AmplitudeStats, &'static str> {
     let batch = AmplitudeStats::from_stack(real).map_err(|_| "PS amplitude count overflows")?;
-    let merged = match stats.as_ref() {
+    match prior {
         Some(prior) => prior
             .merge(&batch)
-            .map_err(|_| "PS amplitude statistics differ from the stack grid")?,
-        None => batch,
-    };
-    let ps = native_ps(&merged, selection.amp_dispersion_threshold, valid_mask);
-    let selected = MinistackPs {
-        mask: ps.ps.mapv(|flag| flag == 1),
-        mean: merged.mean.clone(),
-        mask_input: selection.mask_input_ps,
-    };
-    *stats = Some(merged);
-    Ok(selected)
+            .map_err(|_| "PS amplitude statistics differ from the stack grid"),
+        None => Ok(batch),
+    }
+}
+
+/// Select PS once from every real date of the run, merged with the statistics
+/// seeded from earlier runs, for use in every ministack. dolphin v0.42
+/// `workflows/wrapped_phase.py:run` builds its PS file with `ps.create_ps` over
+/// the whole run's stack (merged with existing amplitude files) before
+/// sequential phase linking; selecting per ministack from only the dates seen so
+/// far marks noisy short-baseline "PS" and swaps their linked phase for raw
+/// phase. Statistics fold ministack by ministack, so a full run and an update
+/// over the same dates hold identical sums.
+fn run_ps(
+    seed: Option<&AmplitudeStats>,
+    plans: &[MiniStack],
+    real_stack: ArrayView3<Cf64>,
+    cfg: &SequentialConfig,
+    valid_mask: Option<ArrayView2<bool>>,
+    selection: PsSelection,
+) -> Result<RunPs, &'static str> {
+    let mut total = seed.cloned();
+    let mut sealed = seed.cloned();
+    for &ms in plans {
+        let real = real_stack.slice(s![ms.real_start..ms.real_start + ms.num_real, .., ..]);
+        total = Some(merge_ps_stats(total.as_ref(), real)?);
+        if ms.num_real >= cfg.ministack_size {
+            sealed.clone_from(&total);
+        }
+    }
+    let total = total.ok_or("PS selection needs at least one acquisition")?;
+    let mask = native_ps(&total, selection.amp_dispersion_threshold, valid_mask)
+        .ps
+        .mapv(|flag| flag == 1);
+    let (_, rows, cols) = real_stack.dim();
+    let sources = ps_fill_sources(
+        mask.view(),
+        total.mean.view(),
+        cfg.strides.out_shape((rows, cols)),
+        cfg.strides,
+    );
+    Ok(RunPs {
+        selected: MinistackPs {
+            mask: mask.clone(),
+            mean: total.mean.clone(),
+            mask_input: selection.mask_input_ps,
+        },
+        choice: PsChoice { mask, sources },
+        sealed,
+        total,
+    })
 }
 
 /// PS products from `stats`, with layover/shadow-invalid pixels as nodata.
@@ -432,8 +588,7 @@ fn drive(
     cfg: &SequentialConfig,
     engine: &ComputeEngine,
     shp_statistics: Option<&ShpStatistics>,
-    ps: Option<PsSelection>,
-    ps_seed: Option<&AmplitudeStats>,
+    ps: Option<&RunPs>,
 ) -> Result<Drive, &'static str> {
     let mut carry: Vec<Array2<Cf64>> = seed_compressed.to_vec();
     let mut out = Drive {
@@ -443,16 +598,11 @@ fn drive(
         average_coherence: Vec::new(),
         crlb: Vec::new(),
         closure: Vec::new(),
-        ps_sealed: ps_seed.cloned(),
-        ps_final: ps_seed.cloned(),
+        ps_sealed: ps.and_then(|ps| ps.sealed.clone()),
+        ps_final: ps.map(|ps| ps.total.clone()),
+        ps_choice: ps.map(|ps| ps.choice.clone()),
     };
     for &ms in plans {
-        let ps = ps
-            .map(|selection| ministack_ps(&mut out.ps_final, real_stack, ms, valid_mask, selection))
-            .transpose()?;
-        if ps.is_some() && ms.num_real >= cfg.ministack_size {
-            out.ps_sealed.clone_from(&out.ps_final);
-        }
         let combined = assemble(&carry, real_stack, ms);
         let r = link_and_compress(
             combined.view(),
@@ -461,7 +611,7 @@ fn drive(
             cfg,
             engine,
             shp_statistics,
-            ps.as_ref(),
+            ps.map(|ps| &ps.selected),
         )?;
         out.phases
             .push(r.cpx.slice(s![ms.num_compressed.., .., ..]).to_owned());
@@ -511,6 +661,7 @@ where
         closure: Vec::new(),
         ps_sealed: None,
         ps_final: None,
+        ps_choice: None,
     };
     let mut source_resolver = source_resolver;
     for &ministack in plans {
@@ -843,7 +994,7 @@ where
         &d.average_coherence,
         d.crlb,
         d.closure,
-        looked_validity(valid_mask, (rows, cols), cfg.strides),
+        output_validity(valid_mask, (rows, cols), cfg),
         None,
     )
     .map_err(SequentialReplayError::Execution)
@@ -1271,7 +1422,7 @@ where
         &drive.average_coherence,
         drive.crlb.clone(),
         drive.closure.clone(),
-        looked_validity(valid_mask, (rows, cols), cfg.strides),
+        output_validity(valid_mask, (rows, cols), cfg),
         None,
     )
     .map_err(SequentialReplayError::Execution)?;
@@ -1658,7 +1809,7 @@ fn update_sequential_with_covariance_capture_impl(
         &average_coherence,
         crlb,
         closure,
-        looked_validity(valid_mask, (rows, cols), cfg.strides),
+        output_validity(valid_mask, (rows, cols), cfg),
         None,
     )
     .map_err(SequentialReplayError::Execution)?;
@@ -1894,6 +2045,9 @@ fn run_sequential_resumable_impl(
     let plans = planner.plan(cfg.ministack_size)?;
     let amplitude_sums = full_stack_amplitude_sums(cfg, None, slc_stack);
     let shp_statistics = amplitude_sums.as_ref().map(AmplitudeSums::statistics);
+    let run_ps = ps
+        .map(|selection| run_ps(None, &plans, slc_stack, cfg, valid_mask, selection))
+        .transpose()?;
     let d = drive(
         &plans,
         slc_stack,
@@ -1902,8 +2056,7 @@ fn run_sequential_resumable_impl(
         cfg,
         engine,
         shp_statistics.as_ref(),
-        ps,
-        None,
+        run_ps.as_ref(),
     )?;
     let output = build_output(
         &d.phases,
@@ -1912,11 +2065,7 @@ fn run_sequential_resumable_impl(
         &d.average_coherence,
         d.crlb.clone(),
         d.closure.clone(),
-        looked_validity(
-            valid_mask,
-            (slc_stack.dim().1, slc_stack.dim().2),
-            cfg.strides,
-        ),
+        output_validity(valid_mask, (slc_stack.dim().1, slc_stack.dim().2), cfg),
         series_ps(ps, &d, valid_mask),
     )?;
     let state = seal_state(
@@ -1974,11 +2123,14 @@ pub fn run_sequential_polarimetric(
         closure: Vec::new(),
         ps_sealed: None,
         ps_final: None,
+        ps_choice: None,
     };
+    let run_ps = ps
+        .map(|selection| run_ps(None, &plans, primary, cfg, valid_mask, selection))
+        .transpose()?;
+    out.ps_final = run_ps.as_ref().map(|ps| ps.total.clone());
+    let ms_ps = run_ps.map(|ps| ps.selected);
     for &ms in &plans {
-        let ms_ps = ps
-            .map(|selection| ministack_ps(&mut out.ps_final, primary, ms, valid_mask, selection))
-            .transpose()?;
         let combined: Vec<Array3<Cf64>> = channels
             .iter()
             .zip(&carry)
@@ -2010,7 +2162,7 @@ pub fn run_sequential_polarimetric(
         &out.average_coherence,
         out.crlb.clone(),
         out.closure.clone(),
-        looked_validity(valid_mask, (rows, cols), cfg.strides),
+        output_validity(valid_mask, (rows, cols), cfg),
         series_ps(ps, &out, valid_mask),
     )
 }
@@ -2062,6 +2214,10 @@ fn link_and_compress_polarimetric(
             Some(ps.mean.view()),
         );
     }
+    let interior = BorderInterior::of(cfg, (inputs[0].dim().1, inputs[0].dim().2));
+    if let Some(interior) = interior.as_ref() {
+        interior.blank_phase(&mut fused.cpx_phase);
+    }
     let mut compressed: Vec<Array2<Cf64>> = inputs
         .iter()
         .map(|stack| {
@@ -2090,6 +2246,12 @@ fn link_and_compress_polarimetric(
             mask_native_complex(value, mask);
         }
     }
+    if let Some(interior) = interior {
+        interior.blank_products(&mut result);
+        for value in &mut compressed {
+            interior.blank_compressed(value);
+        }
+    }
     Ok((result, compressed))
 }
 
@@ -2109,7 +2271,9 @@ pub fn update_sequential(
     cfg: &SequentialConfig,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
-    update_sequential_impl(state, new_slcs, None, cfg, None, engine)
+    without_ps(update_sequential_impl(
+        state, new_slcs, None, cfg, None, engine,
+    )?)
 }
 
 /// Fold new acquisitions into masked resumable state using the same native
@@ -2125,11 +2289,30 @@ pub fn update_sequential_masked(
     cfg: &SequentialConfig,
     engine: &ComputeEngine,
 ) -> Result<(SequentialOutput, SequentialState), &'static str> {
-    update_sequential_impl(state, new_slcs, Some(valid_mask), cfg, None, engine)
+    without_ps(update_sequential_impl(
+        state,
+        new_slcs,
+        Some(valid_mask),
+        cfg,
+        None,
+        engine,
+    )?)
+}
+
+/// An update without PS cannot change a PS selection.
+fn without_ps(
+    update: SequentialUpdate,
+) -> Result<(SequentialOutput, SequentialState), &'static str> {
+    match update {
+        SequentialUpdate::Updated(result) => Ok(*result),
+        SequentialUpdate::PsSetChanged => Err("update_sequential: the series holds PS state"),
+    }
 }
 
 /// Fold new acquisitions into state from [`run_sequential_resumable_with_ps`].
-/// `valid_mask` and `ps` must match the state-producing run.
+/// `valid_mask` and `ps` must match the state-producing run. Returns
+/// [`SequentialUpdate::PsSetChanged`], without linking anything, when the new
+/// dates change the whole-series PS selection.
 ///
 /// # Errors
 /// As [`update_sequential_masked`], and when `ps` differs from the series.
@@ -2140,7 +2323,7 @@ pub fn update_sequential_with_ps(
     cfg: &SequentialConfig,
     ps: Option<PsSelection>,
     engine: &ComputeEngine,
-) -> Result<(SequentialOutput, SequentialState), &'static str> {
+) -> Result<SequentialUpdate, &'static str> {
     update_sequential_impl(state, new_slcs, valid_mask, cfg, ps, engine)
 }
 
@@ -2151,7 +2334,7 @@ fn update_sequential_impl(
     cfg: &SequentialConfig,
     ps: Option<PsSelection>,
     engine: &ComputeEngine,
-) -> Result<(SequentialOutput, SequentialState), &'static str> {
+) -> Result<SequentialUpdate, &'static str> {
     let (n_open, rows, cols) = state.open_real_slcs.dim();
     let (n_new, nrows, ncols) = new_slcs.dim();
     if n_new == 0 {
@@ -2189,6 +2372,21 @@ fn update_sequential_impl(
     }
     let amplitude_sums = full_stack_amplitude_sums(cfg, state.amplitude_sums.as_ref(), new_slcs);
     let shp_statistics = amplitude_sums.as_ref().map(AmplitudeSums::statistics);
+    let run_ps = ps
+        .map(|selection| {
+            run_ps(
+                state.ps_stats.as_ref(),
+                &tail_plans,
+                tail.view(),
+                cfg,
+                valid_mask,
+                selection,
+            )
+        })
+        .transpose()?;
+    if num_sealed > 0 && run_ps.as_ref().map(|ps| &ps.choice) != state.ps_choice.as_ref() {
+        return Ok(SequentialUpdate::PsSetChanged);
+    }
     let d = drive(
         &tail_plans,
         tail.view(),
@@ -2197,8 +2395,7 @@ fn update_sequential_impl(
         cfg,
         engine,
         shp_statistics.as_ref(),
-        ps,
-        state.ps_stats.as_ref(),
+        run_ps.as_ref(),
     )?;
 
     let phases = chain(&state.sealed_phases, &d.phases);
@@ -2214,7 +2411,7 @@ fn update_sequential_impl(
         &average_coherence,
         crlb,
         closure,
-        looked_validity(valid_mask, (rows, cols), cfg.strides),
+        output_validity(valid_mask, (rows, cols), cfg),
         series_ps(ps, &d, valid_mask),
     )?;
     let next = seal_state(
@@ -2227,7 +2424,7 @@ fn update_sequential_impl(
         ps,
     )
     .with_sealed_prefix(state);
-    Ok((output, next))
+    Ok(SequentialUpdate::Updated(Box::new((output, next))))
 }
 
 /// The published PS products: selection over every date the drive has seen.
@@ -2324,6 +2521,7 @@ fn seal_state(
         amplitude_sums,
         ps_selection,
         ps_stats: d.ps_sealed,
+        ps_choice: d.ps_choice,
     }
 }
 
@@ -2472,6 +2670,7 @@ fn link_and_compress_with_covariance_capture(
         cfg,
         shp_statistics,
     );
+    let interior = BorderInterior::of(cfg, (combined.dim().1, combined.dim().2));
     let compute = |input: ArrayView3<Cf64>| {
         let mut replay = engine
             .link_with_source_replay(
@@ -2484,7 +2683,10 @@ fn link_and_compress_with_covariance_capture(
                 branch_tolerance,
             )
             .map_err(SequentialReplayError::Execution)?;
-        let compression = compress_with_replay(
+        if let Some(interior) = interior.as_ref() {
+            interior.blank_phase(&mut replay.estimate.cpx_phase);
+        }
+        let mut compression = compress_with_replay(
             input,
             replay.estimate.cpx_phase.view(),
             ms.num_compressed,
@@ -2516,6 +2718,14 @@ fn link_and_compress_with_covariance_capture(
             let output_validity = looked_validity(Some(mask), mask.dim(), cfg.strides);
             apply_output_validity(&mut result, output_validity.view());
             mask_native_complex(&mut result.compressed, mask);
+        }
+        if let Some(interior) = interior.as_ref() {
+            replay
+                .phase
+                .apply_output_validity(interior.out.view())
+                .map_err(SequentialReplayError::Execution)?;
+            interior.blank_products(&mut result);
+            interior.blank_compressed(&mut compression.compressed);
         }
         Ok(CapturedMinistackResult {
             result,
@@ -2550,6 +2760,7 @@ fn link_and_compress(
         cfg,
         shp_statistics,
     );
+    let interior = BorderInterior::of(cfg, (combined.dim().1, combined.dim().2));
     let compute = |input: ArrayView3<Cf64>| {
         // dolphin's `mask_input_ps`: PS pixels are left out of covariance so
         // their bright, stable amplitude cannot dominate neighbouring estimates.
@@ -2577,6 +2788,9 @@ fn link_and_compress(
                 output_reference_idx,
                 Some(ps.mean.view()),
             );
+        }
+        if let Some(interior) = interior.as_ref() {
+            interior.blank_phase(&mut fused.cpx_phase);
         }
         let compressed = compress(
             input,
@@ -2606,6 +2820,9 @@ fn link_and_compress(
         let validity = looked_validity(Some(mask), mask.dim(), cfg.strides);
         apply_output_validity(&mut result, validity.view());
         mask_native_complex(&mut result.compressed, mask);
+    }
+    if let Some(interior) = interior {
+        interior.blank_products(&mut result);
     }
     Ok(result)
 }
@@ -2769,6 +2986,7 @@ mod tests {
             compute_average_coherence: false,
             shp_method,
             shp_alpha: 0.001,
+            nodata_border: None,
         }
     }
 
@@ -2848,7 +3066,6 @@ mod tests {
                 &cfg,
                 &cpu(),
                 statistics,
-                None,
                 None,
             )
             .unwrap();

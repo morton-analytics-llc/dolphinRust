@@ -143,6 +143,8 @@ fn report_single_vs_tiled_deviation() {
         tile_overlap: (0, 0),
         nproc: 1,
         snaphu_path: "snaphu".to_string(),
+        ncorrlooks: None,
+        min_conncomp_frac: None,
     };
     let tiled = UnwrapConfig {
         ntiles: (2, 2),

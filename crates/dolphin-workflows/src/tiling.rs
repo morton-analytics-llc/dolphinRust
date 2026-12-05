@@ -5,16 +5,14 @@
 //! per-pixel `N×N` coherence cube.
 //!
 //! ## Why not `StridedBlockManager`
-//! dolphin-core's [`dolphin_core::StridedBlockManager`] deliberately leaves the
-//! `output_margin` border (`round(half_window / strides)` output pixels on every
-//! edge) as nodata — the dolphin convention. The current whole-burst path does
-//! the opposite: covariance clamps each border pixel's window *inward* so it
-//! stays full-size (`covariance::window_origin`), so every output pixel is
-//! filled. Dropping the border to nodata would change those pixels and break the
-//! whole-burst bit-identity contract. So instead of the manager's nodata-margin
-//! tiling, [`plan_tiles`] covers the **full** output grid and chooses each tile's
-//! read window so the existing covariance, run per tile, reproduces the global
-//! (clamped) window for every output pixel bit-for-bit.
+//! [`plan_tiles`] covers the **full** output grid and chooses each tile's read
+//! window so the covariance, run per tile, reproduces the global (inward-clamped,
+//! `covariance::window_origin`) window for every output pixel bit-for-bit, which
+//! keeps tiled and whole-burst runs identical. dolphin's nodata border
+//! (`round(half_window / strides)` output cells on every image edge, the
+//! [`dolphin_core::StridedBlockManager`] `output_margin`) is applied afterwards
+//! in image coordinates by the sequential estimator
+//! (`SequentialConfig::nodata_border`), so it is the same in every tile.
 
 use dolphin_core::{BlockIndices, HalfWindow, Strides};
 

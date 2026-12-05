@@ -177,3 +177,57 @@ jobs:
           name: oracle-parity
           path: ${{ runner.temp }}/oracle-parity/
           if-no-files-found: ignore
+
+  # dolphinRust's native unwrapper against dolphinRust with SNAPHU on the oracle
+  # fixtures, with the oracle gate's rows and limits.
+  native-unwrap-parity:
+    needs: scope
+    if: github.event_name != 'pull_request' || needs.scope.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gdal-bin libgdal-dev libhdf5-dev pkg-config snaphu
+          python3 -m pip install --user numpy h5py rasterio
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: oracle-parity
+          save-if: false
+      - name: Build dolphinRust (production features)
+        run: cargo build --release -p dolphin-cli --no-default-features --features no-gpu
+      - name: Fetch the real-data fixtures
+        run: |
+          python3 -c "import json; [print(n, f['release_tag'], f['asset'], f['sha256']) for n, f in json.load(open('validation/oracle_parity.json'))['fixtures'].items()]" |
+          while read -r name tag asset sha; do
+            gh release download "$tag" --pattern "$asset" --dir "$RUNNER_TEMP"
+            echo "$sha  $RUNNER_TEMP/$asset" | sha256sum --check
+            mkdir -p "$RUNNER_TEMP/fixtures/$name"
+            tar -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/fixtures/$name"
+          done
+      - name: Native unwrap parity
+        run: |
+          status=0
+          for name in $(python3 -c "import json; print(*json.load(open('validation/oracle_parity.json'))['fixtures'])"); do
+            python3 validation/oracle_parity.py native \
+              --fixture "$RUNNER_TEMP/fixtures/$name" \
+              --fixture-name "$name" \
+              --rust-bin target/release/dolphin \
+              --work "$RUNNER_TEMP/native/$name" \
+              --json-out "$RUNNER_TEMP/native-unwrap-parity/$name.json" || status=1
+          done
+          exit $status
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-unwrap-parity
+          path: ${{ runner.temp }}/native-unwrap-parity/
+          if-no-files-found: ignore

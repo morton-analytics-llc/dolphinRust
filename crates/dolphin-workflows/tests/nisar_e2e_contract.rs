@@ -94,10 +94,13 @@ fn nisar_stack_runs_end_to_end() {
     assert!((out.geotransform[0] - ORIGIN_X).abs() < 1e-6, "origin x");
     assert!((out.geotransform[1] - DX).abs() < 1e-6, "dx");
     assert!((out.geotransform[5] + DX).abs() < 1e-6, "dy");
-    assert!(
-        out.velocity_mm_yr.iter().all(|v| v.is_finite()),
-        "vel finite"
-    );
+    // Finite inside dolphin's nodata border (`round(half_window / strides)` = 2
+    // cells on each edge), nodata on it.
+    let edge = 2;
+    for ((row, col), v) in out.velocity_mm_yr.indexed_iter() {
+        let inside = (edge..ROWS - edge).contains(&row) && (edge..COLS - edge).contains(&col);
+        assert_eq!(v.is_finite(), inside, "velocity at ({row}, {col}): {v}");
+    }
 
     // COGs written to disk.
     assert!(dir.join("velocity.tif").exists(), "velocity COG");

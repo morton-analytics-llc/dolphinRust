@@ -47,6 +47,12 @@ pub struct UnwrapConfig {
     pub nproc: usize,
     /// Path to (or name of) the SNAPHU executable.
     pub snaphu_path: String,
+    /// Effective looks behind the correlation (`NCORRLOOKS`); `None` keeps
+    /// SNAPHU's default.
+    pub ncorrlooks: Option<f64>,
+    /// Smallest connected component as a fraction of the grid
+    /// (`MINCONNCOMPFRAC`); `None` keeps SNAPHU's default.
+    pub min_conncomp_frac: Option<f64>,
 }
 
 impl Default for UnwrapConfig {
@@ -58,6 +64,8 @@ impl Default for UnwrapConfig {
             tile_overlap: (0, 0),
             nproc: 1,
             snaphu_path: "snaphu".to_string(),
+            ncorrlooks: None,
+            min_conncomp_frac: None,
         }
     }
 }
@@ -159,6 +167,12 @@ fn run_snaphu(
     cmd.args(["-C", "CONNCOMPOUTTYPE UINT"]);
     cmd.args(["-C", "OUTFILEFORMAT FLOAT_DATA"]);
     cmd.args(["-C", "CORRFILEFORMAT FLOAT_DATA"]);
+    if let Some(looks) = cfg.ncorrlooks {
+        cmd.args(["-C", &format!("NCORRLOOKS {looks}")]);
+    }
+    if let Some(fraction) = cfg.min_conncomp_frac {
+        cmd.args(["-C", &format!("MINCONNCOMPFRAC {fraction}")]);
+    }
     cmd.arg("-c").arg(corr).arg("-o").arg(unw).arg("-g").arg(cc);
     add_tiling(&mut cmd, cfg);
     cmd.arg(ifg).arg(cols.to_string());

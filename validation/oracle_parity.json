@@ -21,20 +21,21 @@
       "report_only_checks": {"checks": []}
     }
   },
+  "oracle_unwrap_method": "snaphu",
+  "oracle_unwrap_comment": "The gate runs dolphinRust with unwrap_method snaphu, the oracle's unwrapper, so it measures the port. dolphinRust's native unwrapper is measured against dolphinRust-with-SNAPHU by `oracle_parity.py native` (CI job native-unwrap-parity) with the same rows and limits.",
   "min_dates": 44,
   "wavelength_m": 0.05546576,
   "production_config": {
-    "comment": "eo crates/gp-dolphin/src/lib.rs displacement config for Sentinel-1 at the time of writing: strides 3x6, ministack 15, half window 6x12 (OPERA DISP-S1), rect SHP, PS on at amplitude dispersion 0.25, network bandwidth 2, loop-error masking on, coherent-support reference with a 0.85 coherence floor, phase-bias correction off.",
+    "comment": "eo crates/gp-dolphin/src/lib.rs displacement config for Sentinel-1: strides 3x6, ministack 15, half window 6x12 (OPERA DISP-S1), rect SHP, PS on at amplitude dispersion 0.25, network bandwidth 2, phase-bias correction off. Reference selection and loop-error masking run at dolphinRust's defaults, which follow dolphin (dolphin v0.42 timeseries.py:select_reference_point; no loop-error masking). Loop-error masking is a dolphinRust-only step measured by the loop_closure_qc_on arm: on the Lolo Creek fixture it raised the cycle-step fraction from 0.451 to 0.546, so it is off by default.",
     "strides": {"y": 3, "x": 6},
     "ministack_size": 15,
     "half_window": {"y": 6, "x": 12},
     "max_bandwidth": 2,
-    "amp_dispersion_threshold": 0.25,
-    "reference_coherence_floor": 0.85
+    "amp_dispersion_threshold": 0.25
   },
   "arms": {
     "production": {},
-    "loop_closure_qc_off": {"mask_unwrap_loop_errors": false},
+    "loop_closure_qc_on": {"mask_unwrap_loop_errors": true},
     "phase_bias_on": {"correct_phase_bias": true},
     "polarimetric_vv_vh": {"channels": ["VH"]}
   },
@@ -54,7 +55,7 @@
   },
   "rust_only_steps": {
     "comment": "Steps dolphin does not have. Each is run on and off on the same stack; turning it on may remove at most 1% of the grid's pixels from the valid velocity set. A step that removes more is masking real signal and fails the gate.",
-    "loop_closure_qc": {"on": "production", "off": "loop_closure_qc_off", "max_removed_fraction": 0.01},
+    "loop_closure_qc": {"on": "loop_closure_qc_on", "off": "production", "max_removed_fraction": 0.01},
     "phase_bias_correction": {"on": "phase_bias_on", "off": "production", "max_removed_fraction": 0.01},
     "polarimetric_vv_vh": {"on": "polarimetric_vv_vh", "off": "production", "max_removed_fraction": 0.01}
   }

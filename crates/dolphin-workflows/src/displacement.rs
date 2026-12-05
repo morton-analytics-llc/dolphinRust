@@ -16,7 +16,7 @@ use dolphin_core::config::{
     CompressedSlcPlan, ComputeBackend, DisplacementWorkflow, InputType, ReferenceSelectionMethod,
     TimeseriesMethod, TimeseriesOptions, UnwrapMethod,
 };
-use dolphin_core::{BlockIndices, Cf32, Cf64, Strides};
+use dolphin_core::{BlockIndices, Cf32, Cf64, HalfWindow, Strides};
 use dolphin_io::{
     covariance_identity_index_peak_bytes, covariance_source_model_identity_digest,
     read_aligned_raster_window, read_cslc_shape, read_cslc_window, read_geotransform,
@@ -37,10 +37,10 @@ use dolphin_timeseries::{
     estimate_velocity_with_diagnostics, estimate_velocity_with_model,
     estimate_velocity_with_uncertainty, get_incidence_matrix, invert_stack, invert_stack_l1,
     invert_stack_with_uncertainty, loop_closure_qc, mask_failed_loops, network_triplets,
-    reference_to_point, select_coherent_reference_point, select_reference_point, L1Config,
-    LoopClosureQc, NetworkConfig, PixelCorrection, RelaxationTerm, VelocityCadenceStatus,
-    VelocityModel, VelocityUncertaintyStatus, COHERENT_SUPPORT_METHOD_VERSION,
-    DEFAULT_CLOSURE_TOLERANCE_CYCLES,
+    reference_to_point, select_coherent_reference_point, select_dolphin_reference_point,
+    select_reference_point, L1Config, LoopClosureQc, NetworkConfig, PixelCorrection,
+    RelaxationTerm, VelocityCadenceStatus, VelocityModel, VelocityUncertaintyStatus,
+    COHERENT_SUPPORT_METHOD_VERSION, DEFAULT_CLOSURE_TOLERANCE_CYCLES, DOLPHIN_CANDIDATE_THRESHOLD,
 };
 use dolphin_timeseries::{
     detect_cycle_steps_with_junctions, CycleStepDetection, DEFAULT_CYCLE_STEP_HALF_WINDOW,
@@ -80,8 +80,8 @@ use crate::sequential::{
     run_sequential_masked_with_covariance_capture_and_source_factors, run_sequential_polarimetric,
     run_sequential_resumable_with_ps, run_sequential_with_covariance_capture,
     run_sequential_with_covariance_capture_and_source_factors, update_sequential_with_ps,
-    PsSelection, SequentialConfig, SequentialCovarianceCaptureRequest, SequentialOutput,
-    SequentialState,
+    NodataBorder, PsSelection, SequentialConfig, SequentialCovarianceCaptureRequest,
+    SequentialOutput, SequentialState, SequentialUpdate,
 };
 use crate::sequential_covariance::{
     sequential_replay_config_digest, sequential_replay_kernel_digest,
@@ -651,13 +651,23 @@ fn finish_displacement(
             epsg,
         )
     })?;
-    let (mut inversion, loop_closure) = solve_time_series(
+    let (mut inversion, loop_closure, inversion_reference) = solve_time_series(
         cfg,
         unwrap.unwrapped,
         unwrap.connected_components.view(),
         &pairs,
         stitched.crlb_sigma.as_ref(),
         cfg.phase_linking.write_covariance_operator,
+        |unwrapped| {
+            final_spatial_reference(
+                cfg,
+                configured_reference,
+                temporal_coherence.view(),
+                validity_mask.view(),
+                unwrapped,
+                unwrap.connected_components.view(),
+            )
+        },
     )?;
     // Per-date step diagnostics belong here, on the raw inverted series: the
     // corrections would smear an integer step and the spatial reference would
@@ -694,6 +704,13 @@ fn finish_displacement(
                 )
             },
             |displacement| {
+                // The series is already relative to the inversion's reference;
+                // keep that pixel while the corrected series is valid there.
+                if let Some(selected) = inversion_reference.filter(|(point, _)| {
+                    reference_pixel_is_valid(validity_mask.view(), displacement, *point)
+                }) {
+                    return Ok(Some(selected));
+                }
                 final_spatial_reference(
                     cfg,
                     configured_reference,
@@ -954,6 +971,14 @@ impl ReferenceSelection {
         candidate_pool_pixels: None,
         candidate_region_pixels: None,
     };
+    const DOLPHIN: Self = Self {
+        method: "dolphin",
+        method_version: "dolphin-v0.42-select-reference-point/1",
+        fell_back: false,
+        coherence_floor: Some(DOLPHIN_CANDIDATE_THRESHOLD),
+        candidate_pool_pixels: None,
+        candidate_region_pixels: None,
+    };
     const LARGEST_COMPONENT_CENTROID: Self = Self {
         method: "largest_component_centroid",
         method_version: "largest-component-centroid/1",
@@ -978,6 +1003,7 @@ impl ReferenceSelection {
                 "largest_component_centroid"
             }
             (None, ReferenceSelectionMethod::CoherentSupport) => "coherent_support",
+            (None, ReferenceSelectionMethod::Dolphin) => "dolphin",
         };
         ReferenceSelectionProvenance {
             method: self.method.into(),
@@ -1081,6 +1107,23 @@ fn select_valid_reference_point(
     };
     if options.reference_selection == ReferenceSelectionMethod::LargestComponentCentroid {
         return legacy(ReferenceSelection::LARGEST_COMPONENT_CENTROID);
+    }
+    if options.reference_selection == ReferenceSelectionMethod::Dolphin {
+        // Candidates must be finite on every band: dolphin masks a pixel's
+        // output when any input is missing, and a reference there would leave
+        // the series unreferenced. Its conncomp intersection drops nodata
+        // (`.filled(0)`).
+        let in_conncomps = Array2::from_shape_fn(grid, |(row, col)| {
+            connected_components
+                .axis_iter(Axis(0))
+                .all(|labels| labels[(row, col)] > 0)
+        });
+        return select_dolphin_reference_point(
+            eligible_quality.view(),
+            DOLPHIN_CANDIDATE_THRESHOLD,
+            Some(in_conncomps.view()),
+        )
+        .map(|point| (point, ReferenceSelection::DOLPHIN));
     }
     let floor = options.reference_coherence_floor;
     let labels = crate::crop::label_unwrap_components(connected_components, validity_mask);
@@ -1607,6 +1650,13 @@ fn junction_cycle_step_half_window(cfg: &DisplacementWorkflow) -> usize {
     (JUNCTION_SUPPORT_LOOK_RADII * radius).max(DEFAULT_CYCLE_STEP_HALF_WINDOW)
 }
 
+/// Loop-closure QC, then the inversion. For the L1 norm the unwrapped
+/// interferograms are first referenced to the pixel `select_reference` picks on
+/// them, as dolphin v0.42 `timeseries.py:run` selects its reference before
+/// `invert_unw_network`, which subtracts the reference pixel's phase from every
+/// interferogram (`stack - ref_data`) before `invert_stack_l1`. L1 is not linear,
+/// so referencing after the inversion gives a different solution; for L2 the
+/// two orders agree and nothing is referenced here.
 fn solve_time_series(
     cfg: &DisplacementWorkflow,
     mut dphi_rad: Array3<f64>,
@@ -1614,10 +1664,22 @@ fn solve_time_series(
     pairs: &[(usize, usize)],
     crlb_sigma: Option<&Array3<f64>>,
     retain_fixed_l2_inputs: bool,
-) -> Result<(InversionProducts, Option<LoopClosureQc>)> {
+    select_reference: impl FnOnce(ArrayView3<f64>) -> Result<Option<SelectedReference>>,
+) -> Result<(
+    InversionProducts,
+    Option<LoopClosureQc>,
+    Option<SelectedReference>,
+)> {
     let loop_closure = timed("loop_closure", || {
         apply_loop_closure_qc(cfg, &mut dphi_rad, connected_components, pairs)
     })?;
+    let inversion_reference = match cfg.timeseries_options.method {
+        TimeseriesMethod::L1 => select_reference(dphi_rad.view())?,
+        TimeseriesMethod::L2 => None,
+    };
+    if let Some((point, _)) = inversion_reference {
+        reference_to_point(&mut dphi_rad, point);
+    }
     let incidence = get_incidence_matrix(pairs);
     let inversion = timed("timeseries", || {
         invert_time_series(
@@ -1629,7 +1691,7 @@ fn solve_time_series(
             retain_fixed_l2_inputs,
         )
     })?;
-    Ok((inversion, loop_closure))
+    Ok((inversion, loop_closure, inversion_reference))
 }
 
 /// Run the opt-in post-unwrap loop-closure QC and blank the failing pixels,
@@ -3524,6 +3586,14 @@ fn phase_link_tiled_impl(
         }
         let t_pl = Instant::now();
         let valid_mask = tile_mask.as_ref().map(Array2::view);
+        let seq_cfg = placed_sequential_config(
+            cfg,
+            (
+                plan.out.row_start - plan.local_row0,
+                plan.out.col_start - plan.local_col0,
+            ),
+            full_shape,
+        );
         let out = match covariance.as_mut() {
             Some(capture) => {
                 let request = capture.request(&plan, cfg.output_options.strides, valid_mask)?;
@@ -3532,7 +3602,7 @@ fn phase_link_tiled_impl(
                         run_sequential_masked_with_covariance_capture_and_source_factors(
                             stack.view(),
                             mask,
-                            &sequential_config(cfg),
+                            &seq_cfg,
                             engine,
                             &request,
                             resolver,
@@ -3542,7 +3612,7 @@ fn phase_link_tiled_impl(
                     (None, Some(resolver)) => {
                         run_sequential_with_covariance_capture_and_source_factors(
                             stack.view(),
-                            &sequential_config(cfg),
+                            &seq_cfg,
                             engine,
                             &request,
                             resolver,
@@ -3552,14 +3622,14 @@ fn phase_link_tiled_impl(
                     (Some(mask), None) => run_sequential_masked_with_covariance_capture(
                         stack.view(),
                         mask,
-                        &sequential_config(cfg),
+                        &seq_cfg,
                         engine,
                         &request,
                         |block| capture.sink.write_block(block),
                     ),
                     (None, None) => run_sequential_with_covariance_capture(
                         stack.view(),
-                        &sequential_config(cfg),
+                        &seq_cfg,
                         engine,
                         &request,
                         |block| capture.sink.write_block(block),
@@ -3567,7 +3637,7 @@ fn phase_link_tiled_impl(
                 }
                 .map_err(|error| anyhow::anyhow!(error))?
             }
-            None => phase_link(cfg, stack.view(), engine, valid_mask)?,
+            None => phase_link(cfg, &seq_cfg, stack.view(), engine, valid_mask)?,
         };
         stats.compute_s += t_pl.elapsed().as_secs_f64();
         let (rss_kib, peak_rss_kib) = memory_kib();
@@ -4580,7 +4650,7 @@ fn link_one_burst_resumable(
     let (out, state) = run_sequential_resumable_with_ps(
         stack.view(),
         native_validity.as_ref().map(Array2::view),
-        &sequential_config(cfg),
+        &placed_sequential_config(cfg, (0, 0), (source.height(), source.width())),
         ps_selection(cfg),
         engine,
     )
@@ -4949,15 +5019,40 @@ fn update_one_burst(
         .as_ref()
         .map(|mask| mask.reader.read(mask.reader.full_block()))
         .transpose()?;
-    let (out, seq) = update_sequential_with_ps(
+    let native_validity = native_validity.as_ref().map(Array2::view);
+    let seq_cfg = placed_sequential_config(
+        cfg,
+        (0, 0),
+        (prev.source_window.height(), prev.source_window.width()),
+    );
+    let update = update_sequential_with_ps(
         &prev.seq,
         new_stack.view(),
-        native_validity.as_ref().map(Array2::view),
-        &sequential_config(cfg),
+        native_validity,
+        &seq_cfg,
         ps_selection(cfg),
         engine,
     )
     .map_err(anyhow::Error::msg)?;
+    let (out, seq) = match update {
+        SequentialUpdate::Updated(result) => *result,
+        SequentialUpdate::PsSetChanged => {
+            let stack = read_burst_tile(
+                cfg.input_options.input_type,
+                &files,
+                subdataset,
+                prev.source_window,
+            )?;
+            run_sequential_resumable_with_ps(
+                stack.view(),
+                native_validity,
+                &seq_cfg,
+                ps_selection(cfg),
+                engine,
+            )
+            .map_err(anyhow::Error::msg)?
+        }
+    };
     let days = acquisition_days(cfg, &files)?;
     let mut link = burst_link(
         cfg,
@@ -5420,6 +5515,7 @@ fn resolve_burst_geo(
 /// the averaged temporal coherence, and the optional CRLB / closure layers.
 fn phase_link(
     cfg: &DisplacementWorkflow,
+    seq_cfg: &SequentialConfig,
     stack: ArrayView3<Cf64>,
     engine: &ComputeEngine,
     valid_mask: Option<ArrayView2<bool>>,
@@ -5432,21 +5528,15 @@ fn phase_link(
         return run_sequential_polarimetric(
             &channels,
             valid_mask,
-            &sequential_config(cfg),
+            seq_cfg,
             polarimetric_params(cfg),
             ps_selection(cfg),
         )
         .map_err(anyhow::Error::msg);
     }
-    run_sequential_resumable_with_ps(
-        stack,
-        valid_mask,
-        &sequential_config(cfg),
-        ps_selection(cfg),
-        engine,
-    )
-    .map(|(output, _)| output)
-    .map_err(anyhow::Error::msg)
+    run_sequential_resumable_with_ps(stack, valid_mask, seq_cfg, ps_selection(cfg), engine)
+        .map(|(output, _)| output)
+        .map_err(anyhow::Error::msg)
 }
 
 /// Subtract the phase-bias (non-closure) cumulative bias from the stitched linked
@@ -5495,6 +5585,24 @@ fn sequential_config(cfg: &DisplacementWorkflow) -> SequentialConfig {
         compute_average_coherence: cfg.phase_linking.calc_average_coh,
         shp_method: cfg.phase_linking.shp_method,
         shp_alpha: cfg.phase_linking.shp_alpha,
+        nodata_border: None,
+    }
+}
+
+/// [`sequential_config`] for a stack whose output cell `(0, 0)` is output cell
+/// `origin` of an image of native shape `image_shape`, so phase linking leaves
+/// dolphin's nodata border around that image.
+fn placed_sequential_config(
+    cfg: &DisplacementWorkflow,
+    origin: (usize, usize),
+    image_shape: (usize, usize),
+) -> SequentialConfig {
+    SequentialConfig {
+        nodata_border: Some(NodataBorder {
+            origin,
+            out_shape: cfg.output_options.strides.out_shape(image_shape),
+        }),
+        ..sequential_config(cfg)
     }
 }
 
@@ -5759,7 +5867,17 @@ fn unwrap_config(cfg: &DisplacementWorkflow, grid: (usize, usize)) -> UnwrapConf
         tile_overlap: snaphu.tile_overlap,
         nproc,
         snaphu_path: "snaphu".to_string(),
+        // dolphin v0.42 `workflows/displacement.py:run` passes the phase-linking
+        // window's looks, and `unwrap/_snaphu_py.py:unwrap_snaphu_py` a 0.001
+        // minimum component fraction.
+        ncorrlooks: Some(phase_linking_looks(cfg.phase_linking.half_window)),
+        min_conncomp_frac: Some(0.001),
     }
+}
+
+/// Looks in one phase-linking window, dolphin `HalfWindow.to_looks()` product.
+fn phase_linking_looks(half: HalfWindow) -> f64 {
+    ((2 * half.y + 1) * (2 * half.x + 1)) as f64
 }
 
 /// Conservative auto-tiling: split a large grid so each tile stays `>= MIN_TILE`
@@ -6832,8 +6950,11 @@ mod tests {
         });
         dphi[(2, 0, 1)] += std::f64::consts::TAU;
         let components = Array3::from_elem(dphi.dim(), 1);
-        let (inversion, qc) =
-            solve_time_series(&cfg, dphi, components.view(), &pairs, None, true).unwrap();
+        let (inversion, qc, _) =
+            solve_time_series(&cfg, dphi, components.view(), &pairs, None, true, |_| {
+                Ok(None)
+            })
+            .unwrap();
         assert!(qc.is_some());
         let retained = inversion.fixed_l2_inputs.unwrap();
         assert_eq!(
@@ -8212,6 +8333,9 @@ mod tests {
     #[test]
     fn final_reference_is_unavailable_only_when_nothing_is_displacement_valid() {
         let mut cfg = DisplacementWorkflow::default();
+        // A threshold rule: dolphin's falls back to the coherence maximum, so it
+        // always finds a reference while any pixel is referenceable.
+        cfg.timeseries_options.reference_selection = ReferenceSelectionMethod::CoherentSupport;
         cfg.timeseries_options.write_velocity_uncertainty = true;
         cfg.timeseries_options.correlation_threshold = 0.5;
         let coherence = Array2::from_elem((2, 2), 0.3);
@@ -8750,7 +8874,8 @@ mod tests {
         let cfg = tiled_cfg(strides, half, block);
         let engine = ComputeEngine::new(ComputeBackend::Cpu);
         let stack = synth_stack(nslc, dims.0, dims.1);
-        let whole = phase_link(&cfg, stack.view(), &engine, None).unwrap();
+        let whole_cfg = placed_sequential_config(&cfg, (0, 0), dims);
+        let whole = phase_link(&cfg, &whole_cfg, stack.view(), &engine, None).unwrap();
         let tiled = phase_link_tiled(
             &cfg,
             dims,
@@ -8762,7 +8887,7 @@ mod tests {
         .unwrap();
         assert_eq!(tiled.nodata_tiles, 0);
         assert_eq!(tiled.linked_tiles, tiled.total_tiles);
-        assert!(tiled.validity_mask.iter().all(|valid| *valid));
+        assert_eq!(tiled.validity_mask, whole.validity_mask);
         let tiled = tiled.output;
         assert_c64_eq(tiled.cpx_phase.view(), whole.cpx_phase.view(), "cpx_phase");
         assert_eq!(tiled.ministack_lengths, whole.ministack_lengths);
@@ -9082,7 +9207,9 @@ mod tests {
         let mut valid = Array2::from_elem(dims, false);
         valid.slice_mut(s![10..30, 12..38]).fill(true);
 
-        let whole = phase_link(&cfg, stack.view(), &engine, Some(valid.view())).unwrap();
+        let whole_cfg = placed_sequential_config(&cfg, (0, 0), dims);
+        let whole =
+            phase_link(&cfg, &whole_cfg, stack.view(), &engine, Some(valid.view())).unwrap();
         let tiled = phase_link_tiled(
             &cfg,
             dims,
@@ -9142,7 +9269,9 @@ mod tests {
         let stack = synth_stack(nslc, dims.0, dims.1);
         let mut valid = Array2::from_elem(dims, true);
         valid[(0, 0)] = false;
-        let whole = phase_link(&cfg, stack.view(), &engine, Some(valid.view())).unwrap();
+        let whole_cfg = placed_sequential_config(&cfg, (0, 0), dims);
+        let whole =
+            phase_link(&cfg, &whole_cfg, stack.view(), &engine, Some(valid.view())).unwrap();
         let tiled = phase_link_tiled(
             &cfg,
             dims,

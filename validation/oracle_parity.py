@@ -13,8 +13,13 @@ their rationale live in ``oracle_parity.json``.
   build: crop a dolphin-l1 CSLC stack into the fixture directory
     python validation/oracle_parity.py build --source <cslc dir> --out <fixture> \
         --row0 R --col0 C --rows H --cols W
-  gate: run both engines and apply the thresholds
+  gate: run both engines and apply the thresholds. dolphinRust unwraps with
+    SNAPHU, the oracle's unwrapper, so the gate measures the port.
     python validation/oracle_parity.py gate --fixture <fixture> --fixture-name <name> \
+        --rust-bin target/release/dolphin --work <dir> [--json-out result.json]
+  native: the same rows and limits, dolphinRust's native unwrapper against
+    dolphinRust with SNAPHU (no oracle run)
+    python validation/oracle_parity.py native --fixture <fixture> --fixture-name <name> \
         --rust-bin target/release/dolphin --work <dir> [--json-out result.json]
 
 The fixture is real data (no synthetic content): every file is a crop of a
@@ -41,8 +46,9 @@ HERE = Path(__file__).resolve().parent
 SPEC = json.loads((HERE / "oracle_parity.json").read_text())
 
 # GroundPulse's production configuration for Sentinel-1 (eo gp-dolphin
-# `displacement_config`): strides, ministack, window, network, PS threshold,
-# loop-error masking and the coherent-support reference.
+# `displacement_config`): strides, ministack, window, network and PS threshold.
+# Reference selection and loop-error masking stay at dolphinRust's defaults,
+# which follow dolphin.
 PRODUCTION = SPEC["production_config"]
 
 
@@ -117,8 +123,7 @@ def logged(command: list[str], log_path: Path, env: dict[str, str] | None = None
 
 
 def run_oracle(files: list[Path], work: Path, python: str) -> float:
-    """dolphin with the production settings it has (it has no loop-error mask
-    or coherent-support reference)."""
+    """dolphin with the production settings it has."""
     work.mkdir(parents=True, exist_ok=True)
     script = f"""
 from dolphin.workflows.config import DisplacementWorkflow
@@ -149,7 +154,7 @@ cfg.to_yaml({str(work / "config.yaml")!r})
     return time.time() - started
 
 
-def rust_config(files: list[Path], work: Path, arm: dict) -> str:
+def rust_config(files: list[Path], work: Path, arm: dict, unwrap_method: str) -> str:
     p = PRODUCTION
     lines = [
         "input_options:",
@@ -171,10 +176,10 @@ def rust_config(files: list[Path], work: Path, arm: dict) -> str:
         f"  amp_dispersion_threshold: {p['amp_dispersion_threshold']}",
         "interferogram_network:",
         f"  max_bandwidth: {p['max_bandwidth']}",
+        "unwrap_options:",
+        f"  unwrap_method: {unwrap_method}",
         "timeseries_options:",
-        f"  mask_unwrap_loop_errors: {str(arm.get('mask_unwrap_loop_errors', True)).lower()}",
-        "  reference_selection: coherent_support",
-        f"  reference_coherence_floor: {p['reference_coherence_floor']}",
+        f"  mask_unwrap_loop_errors: {str(arm.get('mask_unwrap_loop_errors', False)).lower()}",
         f"work_directory: {work}",
     ]
     if arm.get("channels"):
@@ -182,10 +187,10 @@ def rust_config(files: list[Path], work: Path, arm: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_rust(binary: Path, files: list[Path], work: Path, arm: dict) -> float:
+def run_rust(binary: Path, files: list[Path], work: Path, arm: dict, unwrap_method: str) -> float:
     work.mkdir(parents=True, exist_ok=True)
     config = work / "config.yaml"
-    config.write_text(rust_config(files, work, arm))
+    config.write_text(rust_config(files, work, arm, unwrap_method))
     started = time.time()
     logged([str(binary), "run", "--config", str(config)], work / "rust.log")
     return time.time() - started
@@ -266,11 +271,102 @@ def velocity_agreement(oracle: np.ndarray, rust: np.ndarray, keep: np.ndarray | 
     return {"pixels_both": int(both.sum()), "corr": corr, "scale": float(slope), "offset": float(offset)}
 
 
+def agreement_rows(
+    label: str,
+    reference: dict[str, np.ndarray],
+    rust: dict[str, np.ndarray],
+    result: dict,
+    check,
+) -> np.ndarray:
+    """The parity rows of `rust` against `reference` (the oracle, or dolphinRust
+    with SNAPHU); returns the pixels both keep."""
+    thresholds = SPEC["thresholds"]
+    ref, mine = summarize(reference), summarize(rust)
+    check(
+        f"valid_fraction_vs_{label}",
+        mine["valid_fraction"] - ref["valid_fraction"],
+        -thresholds["valid_fraction_below_oracle"],
+        mine["valid_fraction"] >= ref["valid_fraction"] - thresholds["valid_fraction_below_oracle"],
+    )
+    check(
+        f"temporal_coherence_vs_{label}",
+        mine["temporal_coherence_mean"] - ref["temporal_coherence_mean"],
+        -thresholds["temporal_coherence_below_oracle"],
+        mine["temporal_coherence_mean"]
+        >= ref["temporal_coherence_mean"] - thresholds["temporal_coherence_below_oracle"],
+    )
+    ref_valid, rust_valid = np.isfinite(reference["velocity"]), np.isfinite(rust["velocity"])
+    ref_steps = cycle_steps(reference["displacement"], ref_valid)
+    rust_steps = cycle_steps(rust["displacement"], rust_valid)
+    common = ref_valid & rust_valid
+    unstepped = ~ref_steps & ~rust_steps
+    result["cycle_steps"] = {
+        f"{label}_fraction": float(ref_steps.sum() / ref_valid.sum()),
+        "rust_fraction": float(rust_steps.sum() / rust_valid.sum()),
+        "common_pixels": int(common.sum()),
+        "excluded_pixels": int((common & ~unstepped).sum()),
+        "excluded_fraction": float((common & ~unstepped).sum() / common.sum()),
+    }
+    steps = result["cycle_steps"]
+    print(
+        f"velocity agreement excludes {steps['excluded_pixels']} of {steps['common_pixels']} "
+        f"common pixels ({steps['excluded_fraction']:.1%}) with a cycle step in either run"
+    )
+    check(
+        f"rust_cycle_step_fraction_vs_{label}",
+        steps["rust_fraction"] - steps[f"{label}_fraction"],
+        thresholds["cycle_step_fraction_above_oracle"],
+        steps["rust_fraction"] <= steps[f"{label}_fraction"] + thresholds["cycle_step_fraction_above_oracle"],
+    )
+    agreement = velocity_agreement(reference["velocity"], rust["velocity"], unstepped)
+    result["velocity_agreement"] = agreement
+    check("velocity_corr", agreement["corr"], thresholds["velocity_corr_min"], agreement["corr"] >= thresholds["velocity_corr_min"])
+    check(
+        "velocity_scale",
+        agreement["scale"],
+        thresholds["velocity_scale_tolerance"],
+        abs(agreement["scale"] - 1.0) <= thresholds["velocity_scale_tolerance"],
+    )
+    return common
+
+
+def finish(result: dict, args: argparse.Namespace, title: str) -> int:
+    print(json.dumps(result, indent=2))
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(result, indent=2))
+    failed = [c["check"] for c in result["checks"] if c["gating"] and not c["pass"]]
+    for c in result["checks"]:
+        if not c["gating"] and not c["pass"]:
+            print(f"reported, not gating on this fixture: {c['check']} = {c['value']:.4f}")
+    if failed:
+        print(f"{title} FAILED: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    print(f"{title} passed")
+    return 0
+
+
+def checker(result: dict, report_only: set[str]):
+    def check(name: str, value: float, limit: float, passed: bool) -> None:
+        result["checks"].append(
+            {"check": name, "value": value, "limit": limit, "pass": bool(passed), "gating": name not in report_only}
+        )
+
+    return check
+
+
 def gate(args: argparse.Namespace) -> int:
     files = cslc_files(args.fixture)
     fixture = SPEC["fixtures"][args.fixture_name]
-    thresholds = SPEC["thresholds"]
-    result: dict = {"fixture": args.fixture_name, "dates": len(files), "thresholds": thresholds, "arms": {}, "checks": []}
+    unwrap_method = SPEC["oracle_unwrap_method"]
+    result: dict = {
+        "fixture": args.fixture_name,
+        "dates": len(files),
+        "rust_unwrap_method": unwrap_method,
+        "thresholds": SPEC["thresholds"],
+        "arms": {},
+        "checks": [],
+    }
     if len(files) < SPEC["min_dates"]:
         raise SystemExit(f"fixture has {len(files)} dates; needs >= {SPEC['min_dates']}")
     oracle_work = args.work / "oracle"
@@ -280,66 +376,12 @@ def gate(args: argparse.Namespace) -> int:
     arms = {name: arm for name, arm in SPEC["arms"].items() if isinstance(arm, dict)}
     products = {}
     for name, arm in arms.items():
-        seconds = run_rust(args.rust_bin, files, args.work / name, arm)
+        seconds = run_rust(args.rust_bin, files, args.work / name, arm, unwrap_method)
         products[name] = rust_products(args.work / name)
         result["arms"][name] = summarize(products[name]) | {"seconds": seconds}
 
-    report_only = set(fixture["report_only_checks"]["checks"])
-
-    def check(name: str, value: float, limit: float, passed: bool) -> None:
-        result["checks"].append(
-            {"check": name, "value": value, "limit": limit, "pass": bool(passed), "gating": name not in report_only}
-        )
-
-    production = result["arms"]["production"]
-    check(
-        "valid_fraction_vs_oracle",
-        production["valid_fraction"] - result["oracle"]["valid_fraction"],
-        -thresholds["valid_fraction_below_oracle"],
-        production["valid_fraction"]
-        >= result["oracle"]["valid_fraction"] - thresholds["valid_fraction_below_oracle"],
-    )
-    check(
-        "temporal_coherence_vs_oracle",
-        production["temporal_coherence_mean"] - result["oracle"]["temporal_coherence_mean"],
-        -thresholds["temporal_coherence_below_oracle"],
-        production["temporal_coherence_mean"]
-        >= result["oracle"]["temporal_coherence_mean"] - thresholds["temporal_coherence_below_oracle"],
-    )
-    rust = products["production"]
-    oracle_valid, rust_valid = np.isfinite(oracle["velocity"]), np.isfinite(rust["velocity"])
-    oracle_steps = cycle_steps(oracle["displacement"], oracle_valid)
-    rust_steps = cycle_steps(rust["displacement"], rust_valid)
-    common = oracle_valid & rust_valid
-    unstepped = ~oracle_steps & ~rust_steps
-    result["cycle_steps"] = {
-        "oracle_fraction": float(oracle_steps.sum() / oracle_valid.sum()),
-        "rust_fraction": float(rust_steps.sum() / rust_valid.sum()),
-        "common_pixels": int(common.sum()),
-        "excluded_pixels": int((common & ~unstepped).sum()),
-        "excluded_fraction": float((common & ~unstepped).sum() / common.sum()),
-    }
-    print(
-        f"velocity agreement excludes {result['cycle_steps']['excluded_pixels']} of "
-        f"{result['cycle_steps']['common_pixels']} common pixels "
-        f"({result['cycle_steps']['excluded_fraction']:.1%}) with a cycle step in either engine"
-    )
-    check(
-        "rust_cycle_step_fraction_vs_oracle",
-        result["cycle_steps"]["rust_fraction"] - result["cycle_steps"]["oracle_fraction"],
-        thresholds["cycle_step_fraction_above_oracle"],
-        result["cycle_steps"]["rust_fraction"]
-        <= result["cycle_steps"]["oracle_fraction"] + thresholds["cycle_step_fraction_above_oracle"],
-    )
-    agreement = velocity_agreement(oracle["velocity"], rust["velocity"], unstepped)
-    result["velocity_agreement"] = agreement
-    check("velocity_corr", agreement["corr"], thresholds["velocity_corr_min"], agreement["corr"] >= thresholds["velocity_corr_min"])
-    check(
-        "velocity_scale",
-        agreement["scale"],
-        thresholds["velocity_scale_tolerance"],
-        abs(agreement["scale"] - 1.0) <= thresholds["velocity_scale_tolerance"],
-    )
+    check = checker(result, set(fixture["report_only_checks"]["checks"]))
+    common = agreement_rows("oracle", oracle, products["production"], result, check)
     # The fixture's deformation signal: the oracle's velocity spread over every
     # common pixel, before the cycle-step exclusion.
     result["oracle_velocity_std_mm_yr"] = float(oracle["velocity"][common].std() * 1000)
@@ -352,20 +394,24 @@ def gate(args: argparse.Namespace) -> int:
         on, off = result["arms"][step["on"]], result["arms"][step["off"]]
         removed = (off["valid_pixels"] - on["valid_pixels"]) / off["pixels"]
         check(f"{name}_removed_valid_fraction", removed, step["max_removed_fraction"], removed <= step["max_removed_fraction"])
+    return finish(result, args, "oracle parity gate")
 
-    print(json.dumps(result, indent=2))
-    if args.json_out:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(result, indent=2))
-    failed = [c["check"] for c in result["checks"] if c["gating"] and not c["pass"]]
-    for c in result["checks"]:
-        if not c["gating"] and not c["pass"]:
-            print(f"reported, not gating on this fixture: {c['check']} = {c['value']:.4f}")
-    if failed:
-        print(f"oracle parity gate FAILED: {', '.join(failed)}", file=sys.stderr)
-        return 1
-    print("oracle parity gate passed")
-    return 0
+
+def native(args: argparse.Namespace) -> int:
+    """dolphinRust's native unwrapper against dolphinRust with SNAPHU, same
+    production arm, same rows and limits as the oracle gate."""
+    files = cslc_files(args.fixture)
+    fixture = SPEC["fixtures"][args.fixture_name]
+    result: dict = {"fixture": args.fixture_name, "dates": len(files), "thresholds": SPEC["thresholds"], "arms": {}, "checks": []}
+    arm = SPEC["arms"]["production"]
+    products = {}
+    for method in [SPEC["oracle_unwrap_method"], "native"]:
+        seconds = run_rust(args.rust_bin, files, args.work / method, arm, method)
+        products[method] = rust_products(args.work / method)
+        result["arms"][method] = summarize(products[method]) | {"seconds": seconds}
+    check = checker(result, set(fixture["report_only_checks"]["checks"]))
+    agreement_rows(SPEC["oracle_unwrap_method"], products[SPEC["oracle_unwrap_method"]], products["native"], result, check)
+    return finish(result, args, "native unwrap parity")
 
 
 def main() -> int:
@@ -376,18 +422,19 @@ def main() -> int:
     b.add_argument("--out", type=Path, required=True)
     for name in ["row0", "col0", "rows", "cols"]:
         b.add_argument(f"--{name}", type=int, required=True)
-    g = sub.add_parser("gate")
-    g.add_argument("--fixture", type=Path, required=True)
-    g.add_argument("--fixture-name", choices=sorted(SPEC["fixtures"]), required=True)
-    g.add_argument("--rust-bin", type=Path, required=True)
-    g.add_argument("--work", type=Path, required=True)
-    g.add_argument("--oracle-python", default=sys.executable)
-    g.add_argument("--json-out", type=Path)
+    for command in ["gate", "native"]:
+        g = sub.add_parser(command)
+        g.add_argument("--fixture", type=Path, required=True)
+        g.add_argument("--fixture-name", choices=sorted(SPEC["fixtures"]), required=True)
+        g.add_argument("--rust-bin", type=Path, required=True)
+        g.add_argument("--work", type=Path, required=True)
+        g.add_argument("--json-out", type=Path)
+    sub.choices["gate"].add_argument("--oracle-python", default=sys.executable)
     args = parser.parse_args()
     if args.command == "build":
         build(args)
         return 0
-    return gate(args)
+    return gate(args) if args.command == "gate" else native(args)
 
 
 if __name__ == "__main__":

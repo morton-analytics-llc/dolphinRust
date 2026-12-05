@@ -193,6 +193,8 @@ fn single_tile_cfg(cfg: &TophuConfig) -> UnwrapConfig {
         tile_overlap: (0, 0),
         nproc: 1,
         snaphu_path: cfg.snaphu_path.clone(),
+        ncorrlooks: None,
+        min_conncomp_frac: None,
     }
 }
 

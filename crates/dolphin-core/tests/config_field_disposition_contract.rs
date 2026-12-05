@@ -1059,7 +1059,7 @@ fn reference_selection_floor_is_a_coherence_and_round_trips() {
     let mut config = DisplacementWorkflow::default();
     assert_eq!(
         config.timeseries_options.reference_selection,
-        ReferenceSelectionMethod::CoherentSupport
+        ReferenceSelectionMethod::Dolphin
     );
     config.timeseries_options.reference_selection =
         ReferenceSelectionMethod::LargestComponentCentroid;
