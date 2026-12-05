@@ -170,7 +170,7 @@ jobs:
               --work "$RUNNER_TEMP/parity/$name" \
               --json-out "$RUNNER_TEMP/oracle-parity/$name.json" || status=1
           done
-          exit $status
+          [ "$status" -eq 0 ]  # not `exit`: in this login shell .bash_logout would set the exit code
       - if: always()
         uses: actions/upload-artifact@v4
         with:
