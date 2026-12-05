@@ -130,17 +130,23 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build dolphinRust (production features)
         run: cargo build --release -p dolphin-cli --no-default-features --features no-gpu
-      - uses: actions/setup-python@v5
+      # conda-forge GDAL carries the netCDF/HDF5 driver dolphin reads CSLCs
+      # through; Ubuntu's pip-built bindings cannot open them.
+      - name: Oracle version
+        id: oracle
+        run: echo "version=$(python3 -c "import json; print(json.load(open('validation/oracle_parity.json'))['oracle']['version'])")" >> "$GITHUB_OUTPUT"
+      - uses: mamba-org/setup-micromamba@v2
         with:
-          python-version: '3.12'
-      - name: Install the dolphin oracle
-        run: |
-          version=$(python -c "import json; print(json.load(open('validation/oracle_parity.json'))['oracle']['version'])")
-          # GDAL's numpy bindings (gdal_array) only build when numpy is already installed.
-          python -m pip install numpy setuptools wheel
-          python -m pip install --no-build-isolation --no-cache-dir "GDAL==$(gdal-config --version)"
-          python -m pip install "dolphin==${version}" snaphu h5py rasterio
+          environment-name: oracle
+          create-args: >-
+            python=3.12
+            dolphin=${{ steps.oracle.outputs.version }}
+            snaphu
+            h5py
+            rasterio
+          cache-environment: true
       - name: Fetch the real-data fixture
+        shell: bash -el {0}
         run: |
           read -r tag asset sha < <(python -c "import json; f=json.load(open('validation/oracle_parity.json'))['fixture']; print(f['release_tag'], f['asset'], f['sha256'])")
           gh release download "$tag" --pattern "$asset" --dir "$RUNNER_TEMP"
@@ -148,6 +154,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/fixture"
           tar -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/fixture"
       - name: Oracle parity gate
+        shell: bash -el {0}
         run: |
           python validation/oracle_parity.py gate \
             --fixture "$RUNNER_TEMP/fixture" \
