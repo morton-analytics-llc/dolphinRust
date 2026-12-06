@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use dolphin_core::config::CorrectionOptions;
 use dolphin_corrections::geometry::{
-    resolve_los_geometry_with_options, LosCoverageOptions, LosGeometry,
+    resolve_los_geometry_on_support, LosCoverageOptions, LosGeometry,
     DEFAULT_MAX_OUTSIDE_STATIC_FRACTION,
 };
 use dolphin_corrections::ionosphere::{read_ionex, vtec_to_range_delay, SPEED_OF_LIGHT};
@@ -76,7 +76,7 @@ pub fn apply_corrections(
     );
     // LOS geometry is resolved independently of the atmospheric opt-in: a
     // geometry-only config (for the GPS harness) needs it even with no iono/tropo.
-    let los_geometry = resolve_geometry(opts, epsg, gt, (rows, cols))?;
+    let los_geometry = resolve_geometry(opts, epsg, gt, (rows, cols), support)?;
     if !opts.is_enabled() {
         return Ok(CorrectionLayers {
             ionosphere: None,
@@ -145,7 +145,7 @@ pub(crate) fn apply_corrections_with_ownership(
         .context("missing correction spatial groups")?
         .1;
     let wavelength = wavelength.context("corrections require wavelength")?;
-    let los_geometry = resolve_geometry(opts, geo.epsg, geo.geotransform, (rows, cols))?;
+    let los_geometry = resolve_geometry(opts, geo.epsg, geo.geotransform, (rows, cols), support)?;
     let mut combined = CorrectionLayers {
         ionosphere: None,
         troposphere: None,
@@ -234,7 +234,8 @@ pub(crate) fn apply_corrections_with_ownership(
     Ok(combined)
 }
 
-/// Resolve the configured LOS geometry and discard it, purely to fail early.
+/// Resolve the configured LOS geometry and discard it, purely to fail early. `support`
+/// is the stack's validity mask: the STATIC gate is judged where there is data.
 ///
 /// Geometry is otherwise resolved in the corrections stage, which runs *after*
 /// unwrapping and inversion. A frame the supplied CSLC-S1-STATIC granules do not
@@ -249,19 +250,22 @@ pub fn verify_geometry_coverage(
     epsg: u32,
     gt: [f64; 6],
     shape: (usize, usize),
+    support: Option<ArrayView2<'_, bool>>,
 ) -> Result<()> {
-    resolve_geometry(opts, epsg, gt, shape)
+    resolve_geometry(opts, epsg, gt, shape, support)
         .context("line-of-sight geometry precheck (before unwrapping)")?;
     Ok(())
 }
 
 /// Load + resolve per-pixel LOS geometry from the configured CSLC-S1-STATIC
-/// granules (one per burst), or `None` when none are configured.
+/// granules (one per burst), or `None` when none are configured. The coverage gate
+/// is judged on `support` (the pixels with data) when given.
 fn resolve_geometry(
     opts: &CorrectionOptions,
     epsg: u32,
     gt: [f64; 6],
     shape: (usize, usize),
+    support: Option<ArrayView2<'_, bool>>,
 ) -> Result<Option<LosGeometry>> {
     if opts.geometry_files.is_empty() {
         return Ok(None);
@@ -297,8 +301,8 @@ fn resolve_geometry(
             .max_outside_static_fraction
             .unwrap_or(DEFAULT_MAX_OUTSIDE_STATIC_FRACTION),
     };
-    Ok(Some(resolve_los_geometry_with_options(
-        &layers, gt, epsg, shape, coverage,
+    Ok(Some(resolve_los_geometry_on_support(
+        &layers, gt, epsg, shape, coverage, support,
     )?))
 }
 
@@ -1545,7 +1549,7 @@ mod tests {
             geometry_files: vec![path.clone()],
             ..Default::default()
         };
-        let los = resolve_geometry(&default_gate, 32610, gt, (1000, 100))
+        let los = resolve_geometry(&default_gate, 32610, gt, (1000, 100), None)
             .expect("0.3% outside resolves under the default gate")
             .expect("geometry configured");
         assert_eq!(los.outside_static().pixel_count, 300);
@@ -1554,7 +1558,7 @@ mod tests {
             max_outside_static_fraction: Some(0.001),
             ..default_gate
         };
-        let err = resolve_geometry(&tight_gate, 32610, gt, (1000, 100))
+        let err = resolve_geometry(&tight_gate, 32610, gt, (1000, 100), None)
             .expect_err("0.3% outside is refused under a 0.1% gate");
         assert!(
             format!("{err:#}").contains("max_outside_static_fraction"),
@@ -1599,7 +1603,7 @@ mod tests {
                 geometry_files: vec![neighbour, own],
                 ..Default::default()
             };
-            let los = resolve_geometry(&opts, 32610, gt, (4, 8))
+            let los = resolve_geometry(&opts, 32610, gt, (4, 8), None)
                 .expect("every frame pixel has geometry in some granule")
                 .expect("geometry configured");
             assert_eq!(los.outside_static().pixel_count, 0, "fill {fill}");
