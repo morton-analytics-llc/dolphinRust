@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use dolphin_core::config::DisplacementWorkflow;
 use dolphin_core::Strides;
 use dolphin_io::write_raster;
+use dolphin_unwrap::snaphu_available;
 use dolphin_workflows::{
     run_displacement, run_displacement_with_output_policy, DisplacementOutputPolicy,
     VelocityEstimator,
@@ -18,13 +19,6 @@ use ndarray::{Array2, Array3};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/fixtures")
-}
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
 }
 
 /// Copy the historical numeric oracle into a georeferenced fixture stack. The

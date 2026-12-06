@@ -8,19 +8,12 @@
 //! say is what gets recorded. Skips when `snaphu` is absent.
 
 use dolphin_core::Cf32;
-use dolphin_unwrap::{unwrap, unwrap_multiscale, TophuConfig, UnwrapConfig};
+use dolphin_unwrap::{snaphu_available, unwrap, unwrap_multiscale, TophuConfig, UnwrapConfig};
 use ndarray::{Array2, ArrayView2};
 
 const ROWS: usize = 512;
 const COLS: usize = 512;
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// Deterministic splitmix64 → U(0,1), so the scene is identical every run.
 fn u01(state: &mut u64) -> f64 {

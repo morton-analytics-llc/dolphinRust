@@ -12,19 +12,12 @@ use std::path::{Path, PathBuf};
 
 use dolphin_core::config::DisplacementWorkflow;
 use dolphin_core::Cf64;
-use dolphin_unwrap::{CostMode, InitMethod, UnwrapConfig};
+use dolphin_unwrap::{snaphu_available, CostMode, InitMethod, UnwrapConfig};
 use dolphin_workflows::{run_displacement, SnaphuBackend, UnwrapBackend};
 use ndarray::{Array2, Array3};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/fixtures")
-}
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
 }
 
 #[test]

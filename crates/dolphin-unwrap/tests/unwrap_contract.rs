@@ -7,18 +7,11 @@
 use std::path::{Path, PathBuf};
 
 use dolphin_core::Cf32;
-use dolphin_unwrap::{unwrap, UnwrapConfig};
+use dolphin_unwrap::{snaphu_available, unwrap, UnwrapConfig};
 use ndarray::{Array2, ArrayView2};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/fixtures")
-}
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
 }
 
 fn max_abs_err(a: ArrayView2<f32>, b: ArrayView2<f32>) -> f64 {

@@ -26,17 +26,11 @@ use std::path::{Path, PathBuf};
 
 use dolphin_core::config::DisplacementWorkflow;
 use dolphin_io::read_raster;
+use dolphin_unwrap::snaphu_available;
 use dolphin_workflows::run_displacement;
 use ndarray::Array2;
 
 const COH_GATE: f64 = 0.7;
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// The longest-baseline production displacement raster `YYYYMMDD_YYYYMMDD.tif`
 /// under `work_oracle/timeseries/` (the strongest-signal date, lexicographically

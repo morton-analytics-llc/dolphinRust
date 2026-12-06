@@ -364,6 +364,14 @@ All notable changes to dolphinRust are documented here. The format follows
   not worse than the old on any frozen metric, and no reduction in junction steps was measured.
 
 ### Fixed
+- **The tests' SNAPHU probe no longer holds another test's HDF5 lock.** Each test binary
+  checked for SNAPHU with a plain `Command::new("snaphu").arg("--help").output()`, which hands
+  the child every HDF5 file the process has open (the #191 mechanism). A probe in one test,
+  forked while a parallel test was writing its CSLCs, kept that file's exclusive `flock` until
+  `snaphu` exited, and the writer's reopen failed with `EAGAIN`
+  (`acquisition_screening_contract::screen_off_keeps_every_acquisition`, CI on main after
+  #277). The 14 copies are replaced by one `dolphin_unwrap::snaphu_available`, which spawns
+  through `dolphin_core::process::spawn_isolated`.
 - **Publication no longer drops a pixel for lacking an unwrap component in one interferogram**
   (PR #273 oracle parity gate). `restrict_component_mask` kept a pixel only if it had a nonzero
   component in every interferogram, and the reference's component when there was one, so one

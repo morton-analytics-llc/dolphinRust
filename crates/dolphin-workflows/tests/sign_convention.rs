@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use dolphin_core::config::DisplacementWorkflow;
 use dolphin_core::types::{HalfWindow, Strides};
 use dolphin_core::Cf32;
+use dolphin_unwrap::snaphu_available;
 use dolphin_workflows::run_displacement;
 use ndarray::Array2;
 
@@ -30,13 +31,6 @@ const SENTINEL1_WAVELENGTH_M: f64 = 0.055_465_76;
 const REF_ROW: usize = ROWS / 2;
 /// dolphin's nodata border: `round(half_window / strides)` = 2 output cells.
 const EDGE: usize = 2;
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// Positive, monotonic, cycle-free SLC phase ramp (range shrinking under the ISCE3
 /// `exp(-j·4πR/λ)` convention) growing with acquisition index and with column,
