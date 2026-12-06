@@ -23,7 +23,7 @@
 //! without geometry is a wrong or missing granule.
 
 use dolphin_io::{GeoInfo, LosLayers};
-use ndarray::{Array2, Zip};
+use ndarray::{Array2, ArrayView2, Zip};
 
 use crate::error::{CorrectionError, Result};
 use crate::troposphere::{warp_to_frame, DelayGrid};
@@ -184,6 +184,33 @@ pub fn resolve_los_geometry_with_options(
     shape: (usize, usize),
     options: LosCoverageOptions,
 ) -> Result<LosGeometry> {
+    resolve_los_geometry_on_support(layers, dst_gt, dst_epsg, shape, options, None)
+}
+
+/// [`resolve_los_geometry_with_options`] with the gate judged on `support`: the frame
+/// pixels that carry SLC data. A frame pixel no input burst images has no phase to
+/// project, so missing geometry there is not a missing granule (eo#1001: one T122 burst
+/// imaged a quarter of the Milltown frame, and the other three quarters, with no data
+/// and no STATIC, refused the run). `None` judges the whole frame. Every pixel without
+/// geometry is still masked and counted in [`LosGeometry::outside_static`].
+///
+/// # Errors
+/// As [`resolve_los_geometry_with_options`]; a `support` of another shape is
+/// [`CorrectionError::Shape`].
+pub fn resolve_los_geometry_on_support(
+    layers: &[LosLayers],
+    dst_gt: [f64; 6],
+    dst_epsg: u32,
+    shape: (usize, usize),
+    options: LosCoverageOptions,
+    support: Option<ArrayView2<'_, bool>>,
+) -> Result<LosGeometry> {
+    if support.is_some_and(|mask| mask.dim() != shape) {
+        return Err(CorrectionError::Shape(format!(
+            "LOS gate support {:?} differs from the frame {shape:?}",
+            support.map(|mask| mask.dim())
+        )));
+    }
     if layers.is_empty() {
         return Err(CorrectionError::GeometryCoverage(
             "no geometry (CSLC-S1-STATIC) granules supplied".into(),
@@ -199,7 +226,7 @@ pub fn resolve_los_geometry_with_options(
         disagreement_deg.extend(overlap_disagreement_deg(&east, &north, &covered, &e, &n));
         fill_uncovered(&mut east, &mut north, &mut covered, &e, &n);
     }
-    ensure_coverage_within_gate(&covered, options)?;
+    ensure_coverage_within_gate(&covered, support, options)?;
     ensure_overlap_agreement(&mut disagreement_deg)?;
     let mut up = derive_up(&east, &north);
     for component in [&mut east, &mut north, &mut up] {
@@ -305,14 +332,28 @@ fn ensure_overlap_agreement(diffs: &mut [f64]) -> Result<()> {
     )))
 }
 
-/// Error if the fraction of frame pixels uncovered by every supplied granule
-/// exceeds the gate (strictly above); at or below it the pixels are masked instead.
-fn ensure_coverage_within_gate(covered: &Array2<bool>, options: LosCoverageOptions) -> Result<()> {
-    let uncovered = covered.iter().filter(|&&c| !c).count();
+/// Error if the fraction of judged frame pixels (all, or those in `support`) uncovered
+/// by every supplied granule exceeds the gate (strictly above); at or below it the
+/// pixels are masked instead.
+fn ensure_coverage_within_gate(
+    covered: &Array2<bool>,
+    support: Option<ArrayView2<'_, bool>>,
+    options: LosCoverageOptions,
+) -> Result<()> {
+    let (judged, uncovered) = match support {
+        None => (covered.len(), covered.iter().filter(|&&c| !c).count()),
+        Some(mask) => mask
+            .iter()
+            .zip(covered)
+            .filter(|(&data, _)| data)
+            .fold((0, 0), |(judged, uncovered), (_, &c)| {
+                (judged + 1, uncovered + usize::from(!c))
+            }),
+    };
     if uncovered == 0 {
         return Ok(());
     }
-    let fraction = uncovered as f64 / covered.len() as f64;
+    let fraction = uncovered as f64 / judged as f64;
     if fraction <= options.max_outside_static_fraction {
         return Ok(());
     }
@@ -588,6 +629,40 @@ mod tests {
         let los = resolve_los_geometry_with_options(&layers, gt, 32614, (1000, 100), options)
             .expect("raised gate admits the frame");
         assert_masked(&los, 314, 0.314);
+    }
+
+    /// eo#1001 (Milltown T122): the burst images a quarter of the frame and its STATIC
+    /// covers exactly that quarter. Judged on the pixels with data, nothing is missing,
+    /// so the run resolves with the three no-data quarters masked and counted; data
+    /// past the granule is still refused.
+    #[test]
+    fn gate_is_judged_where_the_stack_has_data() {
+        let (layers, gt) = frame_past_granule(1000, 100, 750);
+        let mut support = Array2::from_elem((1000, 100), false);
+        support.slice_mut(ndarray::s![..250, ..]).fill(true);
+        let los = resolve_los_geometry_on_support(
+            &layers,
+            gt,
+            32614,
+            (1000, 100),
+            LosCoverageOptions::default(),
+            Some(support.view()),
+        )
+        .expect("no pixel with data lacks geometry");
+        assert_masked(&los, 750, 0.75);
+
+        support.slice_mut(ndarray::s![..400, ..]).fill(true);
+        let err = resolve_los_geometry_on_support(
+            &layers,
+            gt,
+            32614,
+            (1000, 100),
+            LosCoverageOptions::default(),
+            Some(support.view()),
+        )
+        .expect_err("150 of 400 data rows without geometry is refused");
+        assert!(matches!(err, CorrectionError::GeometryCoverage(_)), "{err}");
+        assert!(err.to_string().contains("37.5%"), "{err}");
     }
 
     /// The gate refuses strictly *above* the configured fraction: a frame exactly

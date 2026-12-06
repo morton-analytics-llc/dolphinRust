@@ -641,6 +641,7 @@ fn finish_displacement(
             epsg.unwrap_or(0),
             geotransform,
             temporal_coherence.dim(),
+            Some(validity_mask.view()),
         )
     })?;
     let pairs = timed("network", || network(cfg, &days));
