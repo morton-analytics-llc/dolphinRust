@@ -319,6 +319,7 @@ fn process_date(
         sensing_start: rslc.sensing_start(),
         path,
         written: true,
+        gim_product: None,
     })
 }
 
@@ -353,6 +354,7 @@ pub fn process_nisar_stack(
                 sensing_start: record.start,
                 path,
                 written: false,
+                gim_product: None,
             });
             continue;
         }

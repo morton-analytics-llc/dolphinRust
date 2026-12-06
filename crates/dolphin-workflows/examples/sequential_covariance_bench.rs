@@ -320,17 +320,15 @@ fn run_case_child(executable: &std::path::Path, case: CaseConfig) -> Result<Case
     let output_size = case.output_size.to_string();
     let half_window_y = case.half_window.y.to_string();
     let half_window_x = case.half_window.x.to_string();
-    let output = Command::new(executable)
-        .args([
-            "--child",
-            &dates,
-            &output_size,
-            &half_window_y,
-            &half_window_x,
-            case.mode,
-        ])
-        .output()
-        .context("launching fresh covariance benchmark child")?;
+    let output = dolphin_core::process::output_isolated(Command::new(executable).args([
+        "--child",
+        &dates,
+        &output_size,
+        &half_window_y,
+        &half_window_x,
+        case.mode,
+    ]))
+    .context("launching fresh covariance benchmark child")?;
     ensure!(
         output.status.success(),
         "covariance benchmark child failed: {}",

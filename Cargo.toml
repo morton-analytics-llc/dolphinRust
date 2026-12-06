@@ -70,6 +70,7 @@ all = { level = "warn", priority = -1 }
 cognitive_complexity = "warn" # minimal branching / nesting
 too_many_lines = "warn"       # small, single-purpose functions
 needless_range_loop = "warn"  # iterator chains over manual index loops
+disallowed_methods = "deny"   # child processes only through dolphin_core::process (clippy.toml)
 
 [profile.release]
 opt-level = 3
