@@ -8,16 +8,9 @@
 
 use dolphin_core::Cf64;
 use dolphin_unwrap::native::NativeConfig;
-use dolphin_unwrap::{TophuConfig, UnwrapConfig};
+use dolphin_unwrap::{snaphu_available, TophuConfig, UnwrapConfig};
 use dolphin_workflows::{NativeUnwrapBackend, SnaphuBackend, TophuBackend, UnwrapBackend};
 use ndarray::{Array2, Array3};
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// A 2-date linked phase with a smooth ramp on date 1 → one unwrappable ifg.
 fn ramp_pl(rows: usize, cols: usize) -> Array3<Cf64> {

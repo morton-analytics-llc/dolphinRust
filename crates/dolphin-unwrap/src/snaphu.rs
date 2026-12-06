@@ -153,6 +153,23 @@ pub fn unwrap_with_corr(
     })
 }
 
+/// Whether a `snaphu` binary on `PATH` can be run.
+///
+/// The probe is spawned through [`dolphin_core::process::spawn_isolated`]: a
+/// plain spawn hands the child every HDF5 file this process has open, and the
+/// child holds their locks until it exits (#191).
+pub fn snaphu_available() -> bool {
+    let mut probe = Command::new("snaphu");
+    probe
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    dolphin_core::process::spawn_isolated(&mut probe)
+        .and_then(|mut child| child.wait())
+        .is_ok()
+}
+
 /// Build and run the SNAPHU command, erroring on a non-zero exit.
 fn run_snaphu(
     cfg: &UnwrapConfig,

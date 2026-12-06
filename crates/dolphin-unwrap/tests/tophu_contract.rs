@@ -6,15 +6,8 @@
 //! Skips cleanly when the `snaphu` binary is absent.
 
 use dolphin_core::Cf32;
-use dolphin_unwrap::{unwrap, unwrap_multiscale, TophuConfig, UnwrapConfig};
+use dolphin_unwrap::{snaphu_available, unwrap, unwrap_multiscale, TophuConfig, UnwrapConfig};
 use ndarray::{Array2, ArrayView2};
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// Max-abs error after referencing both fields to pixel (0,0) — unwrapping is
 /// only determined up to a global additive constant.

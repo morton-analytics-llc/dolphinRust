@@ -788,8 +788,7 @@ fn run_writes_geometry_provenance_artifact() {
         eprintln!("skipping artifact e2e: no disp fixtures");
         return;
     }
-    let snaphu = std::process::Command::new("snaphu").arg("--help").output();
-    if snaphu.is_err() {
+    if !dolphin_unwrap::snaphu_available() {
         eprintln!("skipping artifact e2e: snaphu not on PATH");
         return;
     }

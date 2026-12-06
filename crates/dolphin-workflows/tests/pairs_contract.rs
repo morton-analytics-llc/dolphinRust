@@ -25,6 +25,7 @@ use dolphin_io::nisar_fixture::{
 };
 use dolphin_io::{read_cslc, read_raster, read_raster_header, write_raster};
 use dolphin_phaselink::covariance::estimate_stack_covariance;
+use dolphin_unwrap::snaphu_available;
 use dolphin_workflows::pairs::{PairsError, LOS_ENU_FILENAME};
 use dolphin_workflows::{
     plan_pairs, run_pairs, PairAcquisition, PairPlan, PairsConfig, PairsIndex, PairsMode,
@@ -295,13 +296,6 @@ const REFERENCE_ID: &str =
     "NISAR_L2_PR_GSLC_001_001_A_001_2000_SHSH_A_20251201T120000_20251201T120030_X05010_N_F_J_001";
 const SECONDARY_ID: &str =
     "NISAR_L2_PR_GSLC_002_001_A_001_2000_SHSH_A_20251213T120000_20251213T120030_X05011_N_F_J_001";
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// Planted ionosphere in the main-band interferogram (radians), periodic on the
 /// `side_n`-pixel frequencyB grid so the FFT low-pass passes it essentially intact.

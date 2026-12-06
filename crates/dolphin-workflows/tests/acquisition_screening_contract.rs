@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use dolphin_core::config::DisplacementWorkflow;
 use dolphin_core::types::{HalfWindow, Strides};
 use dolphin_core::{Cf32, Cf64};
+use dolphin_unwrap::snaphu_available;
 use dolphin_workflows::{run_displacement, CoherenceScreen};
 use ndarray::{Array2, Array3};
 
@@ -127,13 +128,6 @@ fn samples_pool_across_blocks_and_skip_invalid_pixels() {
     let result = screen.finish();
     assert_eq!(result.screened, vec![4]);
     assert!(result.coherence_excess.iter().all(|e| e.is_finite()));
-}
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
 }
 
 /// OPERA-layout CSLCs on a 12-day cadence carrying `stack`.

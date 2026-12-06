@@ -15,16 +15,9 @@
 use std::path::Path;
 
 use dolphin_core::{Cf32, Cf64};
-use dolphin_unwrap::{unwrap, UnwrapConfig};
+use dolphin_unwrap::{snaphu_available, unwrap, UnwrapConfig};
 use dolphin_workflows::{SnaphuBackend, UnwrapBackend};
 use ndarray::{Array2, Array3};
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// An `n_dates` linked-phase stack: date 0 is flat (single-reference base), date
 /// `t` carries a smooth ramp scaled by `t`. Per-pixel gradient stays < π for the

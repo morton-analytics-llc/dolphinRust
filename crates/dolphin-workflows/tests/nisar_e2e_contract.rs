@@ -17,6 +17,7 @@ use dolphin_core::config::{DisplacementWorkflow, InputType};
 use dolphin_core::types::{HalfWindow, Strides};
 use dolphin_core::Cf32;
 use dolphin_io::nisar_fixture::{write_nisar_fixture, FREQUENCY_A_GROUP};
+use dolphin_unwrap::snaphu_available;
 use dolphin_workflows::run_displacement;
 use ndarray::Array2;
 
@@ -28,13 +29,6 @@ const ORIGIN_X: f64 = 300_000.0;
 const ORIGIN_Y: f64 = 4_100_000.0;
 const EPSG: u32 = 32610;
 const NISAR_WAVELENGTH_M: f64 = 0.238_403_545;
-
-fn snaphu_available() -> bool {
-    std::process::Command::new("snaphu")
-        .arg("--help")
-        .output()
-        .is_ok()
-}
 
 /// Smooth column-wise ramp, growing with acquisition index — cycle-free so
 /// unwrapping is exact.
