@@ -218,16 +218,17 @@ fn run_scalar_trial(
         }
         TemporalScalarCandidateMethod::SlopeProfileLikelihoodMl => unreachable!(),
     };
-    let output = Command::new(executable)
-        .args(["--scalar-probe", &dates.to_string()])
-        .arg(fixture)
-        .arg(method_name)
-        .env("RAYON_NUM_THREADS", worker_count.to_string())
-        .env("OMP_NUM_THREADS", "1")
-        .env("OPENBLAS_NUM_THREADS", "1")
-        .env("MKL_NUM_THREADS", "1")
-        .env("VECLIB_MAXIMUM_THREADS", "1")
-        .output()?;
+    let output = dolphin_core::process::output_isolated(
+        Command::new(executable)
+            .args(["--scalar-probe", &dates.to_string()])
+            .arg(fixture)
+            .arg(method_name)
+            .env("RAYON_NUM_THREADS", worker_count.to_string())
+            .env("OMP_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
+            .env("VECLIB_MAXIMUM_THREADS", "1"),
+    )?;
     ensure!(
         output.status.success(),
         "scalar trial failed: {}",
@@ -288,9 +289,9 @@ fn aggregate_trials(
 
 fn prepare_fixture(batch_binary: &Path, directory: &Path, dates: u64) -> Result<u64> {
     let acquisition_count = usize::try_from(dates + 1)?;
-    let output = Command::new(batch_binary)
-        .args(["--resource-factor", &acquisition_count.to_string()])
-        .output()?;
+    let output = dolphin_core::process::output_isolated(
+        Command::new(batch_binary).args(["--resource-factor", &acquisition_count.to_string()]),
+    )?;
     ensure!(
         output.status.success(),
         "direct factor producer failed: {}",

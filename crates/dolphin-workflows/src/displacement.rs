@@ -6564,32 +6564,15 @@ mod tests {
         assert!(temporal_product_displacement_rasters(directory, 0).is_err());
     }
 
-    /// Mark every descriptor this process holds close-on-exec. libhdf5 and GDAL
-    /// open files without `O_CLOEXEC`, so a child inherits them and, with them,
-    /// the HDF5 file locks (`flock` belongs to the open file description) until
-    /// it exits; the parent then cannot reopen a file it has closed (#191).
-    /// Marked, the child drops them when its exec completes.
-    fn close_descriptors_on_exec() {
-        std::fs::read_dir("/dev/fd")
-            .unwrap()
-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
-            .filter(|&descriptor| descriptor > 2)
-            .for_each(|descriptor| {
-                // SAFETY: F_SETFD only sets a descriptor flag; a number that has
-                // been closed since the listing fails with EBADF.
-                unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
-            });
-    }
-
-    /// Spawn `command` with captured output and none of this process's files.
+    /// Spawn `command` with captured output through
+    /// [`dolphin_core::process::spawn_isolated`], so it holds none of this
+    /// process's HDF5 file locks (#191).
     fn spawn_isolated(command: &mut std::process::Command) -> std::process::Child {
-        close_descriptors_on_exec();
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(std::process::Stdio::piped());
+        dolphin_core::process::spawn_isolated(command).unwrap()
     }
 
     /// #191: a child spawned while an HDF5 file is open must not keep that
@@ -6622,8 +6605,6 @@ mod tests {
     fn run_isolated_hdf5_test(name: &str) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--ignored", "--exact", name, "--test-threads=1"]);
-        // No `corrections` test holds a file it will reopen while this spawns:
-        // one opened after the descriptors were listed would still be inherited.
         let child = {
             let _hdf5 = crate::corrections::hdf5_guard();
             spawn_isolated(&mut command)

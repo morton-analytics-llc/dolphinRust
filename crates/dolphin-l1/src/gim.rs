@@ -14,6 +14,14 @@
 //! `JPL0OPSFIN_YYYYDDD0000_01D_02H_GIM.INX.gz` once JPL adopted it (between
 //! day 200 and 300 of 2023 on CDDIS), the short name `jplgDDD0.YYi.Z` (Unix
 //! `compress`) before; both are tried, long first.
+//!
+//! The final map lags about three days; the rapid map (`JPL0OPSRAP`, short
+//! name `jprg`) is out within a day. The final map is tried first and the
+//! rapid one when CDDIS has no final map yet, as OPERA's staging does
+//! (CDDIS, 2026-12-06: final through day 337, rapid through day 339). Every
+//! fetch reports which of the two it used ([`GimFile::product`]). This one
+//! fetcher serves both the stage-time range delay and the run-time
+//! ionospheric phase maps.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -31,6 +39,50 @@ const CDDIS_URL: &str = "https://cddis.nasa.gov/archive/gnss/products/ionex";
 const K_IONO: f64 = 40.31;
 const ATTEMPTS: u32 = 4;
 
+/// Which JPL GIM a date's map came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GimProduct {
+    /// The final map (`JPL0OPSFIN`, short name `jplg`).
+    Final,
+    /// The rapid map (`JPL0OPSRAP`, short name `jprg`), used while CDDIS has
+    /// no final map for the date.
+    Rapid,
+}
+
+impl GimProduct {
+    /// The IGS product name, `JPL0OPSFIN` or `JPL0OPSRAP`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Final => "JPL0OPSFIN",
+            Self::Rapid => "JPL0OPSRAP",
+        }
+    }
+
+    /// The product a GIM file name (long or short, compressed or not) is of.
+    pub fn from_file_name(name: &str) -> Option<Self> {
+        [Self::Final, Self::Rapid]
+            .into_iter()
+            .find(|product| name.starts_with(product.as_str()) || name.starts_with(product.short()))
+    }
+
+    /// The short-name prefix of the years before the long names.
+    fn short(self) -> &'static str {
+        match self {
+            Self::Final => "jplg",
+            Self::Rapid => "jprg",
+        }
+    }
+}
+
+/// A fetched, decompressed GIM and the product it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GimFile {
+    /// The decompressed IONEX file.
+    pub path: PathBuf,
+    /// Final or rapid.
+    pub product: GimProduct,
+}
+
 /// CDDIS GIM downloader.
 pub struct GimClient {
     http: Client,
@@ -43,25 +95,46 @@ impl GimClient {
         let token = std::env::var("EARTHDATA_TOKEN")
             .or_else(|_| std::env::var("GP_EARTHDATA_TOKEN"))
             .map_err(|_| L1Error::MissingCredential("EARTHDATA_TOKEN"))?;
+        Self::with_token(token)
+    }
+
+    /// A client with the given Earthdata bearer token.
+    pub fn with_token(token: impl Into<String>) -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(300))
             .connect_timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { http, token })
+        Ok(Self {
+            http,
+            token: token.into(),
+        })
     }
 
-    /// The decompressed IONEX file for `day`, cached under `cache_dir`.
-    pub fn fetch(&self, day: NaiveDate, cache_dir: &Path) -> Result<PathBuf> {
+    /// The decompressed IONEX file for `day`, cached under `cache_dir`: the
+    /// final map when CDDIS has it, else the rapid map. A cached rapid map is
+    /// replaced by the final one once that is published.
+    pub fn fetch(&self, day: NaiveDate, cache_dir: &Path) -> Result<GimFile> {
         let candidates = file_names(day);
         if let Some(found) = candidates
             .iter()
-            .map(|(name, _)| cache_dir.join(name))
-            .find(|p| p.is_file())
+            .filter(|(_, _, product)| *product == GimProduct::Final)
+            .map(|(name, _, product)| (cache_dir.join(name), *product))
+            .find(|(path, _)| path.is_file())
         {
-            return Ok(found);
+            return Ok(GimFile {
+                path: found.0,
+                product: found.1,
+            });
         }
         let mut last = None;
-        for (name, compressed) in &candidates {
+        for (name, compressed, product) in &candidates {
+            let cached = cache_dir.join(name);
+            if cached.is_file() {
+                return Ok(GimFile {
+                    path: cached,
+                    product: *product,
+                });
+            }
             let url = format!(
                 "{CDDIS_URL}/{}/{:03}/{compressed}",
                 day.year(),
@@ -88,8 +161,11 @@ impl GimClient {
             let part = dest.with_extension("part");
             std::fs::write(&part, text)?;
             std::fs::rename(&part, &dest)?;
-            tracing::info!(url, "fetched JPL GIM");
-            return Ok(dest);
+            tracing::info!(url, product = product.as_str(), "fetched JPL GIM");
+            return Ok(GimFile {
+                path: dest,
+                product: *product,
+            });
         }
         Err(last.unwrap_or_else(|| L1Error::NotFound(format!("JPL GIM for {day}"))))
     }
@@ -128,19 +204,27 @@ impl GimClient {
     }
 }
 
-/// `(decompressed name, archive name)` candidates for the JPL final GIM of
-/// `day`, in the order tried: the long IGS name (gzip) that JPL moved to
-/// during 2023, then the short name (Unix compress) of earlier years.
-pub fn file_names(day: NaiveDate) -> [(String, String); 2] {
-    let long = format!(
-        "JPL0OPSFIN_{}{:03}0000_01D_02H_GIM.INX",
-        day.year(),
-        day.ordinal()
-    );
-    let short = format!("jplg{:03}0.{:02}i", day.ordinal(), day.year() % 100);
+/// `(decompressed name, archive name, product)` candidates for the JPL GIM
+/// of `day`, in the order tried: the final map, then the rapid map; for
+/// each, the long IGS name (gzip) that JPL moved to during 2023, then the
+/// short name (Unix compress) of earlier years.
+pub fn file_names(day: NaiveDate) -> [(String, String, GimProduct); 4] {
+    let (year, doy) = (day.year(), day.ordinal());
+    let long = |product: GimProduct| {
+        let name = format!("{}_{year}{doy:03}0000_01D_02H_GIM.INX", product.as_str());
+        let archive = format!("{name}.gz");
+        (name, archive, product)
+    };
+    let short = |product: GimProduct| {
+        let name = format!("{}{doy:03}0.{:02}i", product.short(), year % 100);
+        let archive = format!("{name}.Z");
+        (name, archive, product)
+    };
     [
-        (long.clone(), format!("{long}.gz")),
-        (short.clone(), format!("{short}.Z")),
+        long(GimProduct::Final),
+        short(GimProduct::Final),
+        long(GimProduct::Rapid),
+        short(GimProduct::Rapid),
     ]
 }
 
@@ -275,11 +359,55 @@ mod tests {
         assert!(uncompress_z(b"not compressed").is_err());
     }
 
+    /// Final before rapid, long name before short (names as served by
+    /// CDDIS, probed 2026-12-06).
     #[test]
-    fn gim_names_try_long_then_short() {
+    fn gim_names_try_final_then_rapid() {
         let day = NaiveDate::from_ymd_opt(2023, 1, 10).unwrap();
-        let [long, short] = file_names(day);
-        assert_eq!(long.1, "JPL0OPSFIN_20230100000_01D_02H_GIM.INX.gz");
-        assert_eq!(short.1, "jplg0100.23i.Z");
+        let archives: Vec<(String, GimProduct)> = file_names(day)
+            .into_iter()
+            .map(|(_, a, p)| (a, p))
+            .collect();
+        assert_eq!(
+            archives,
+            [
+                (
+                    "JPL0OPSFIN_20230100000_01D_02H_GIM.INX.gz".into(),
+                    GimProduct::Final
+                ),
+                ("jplg0100.23i.Z".into(), GimProduct::Final),
+                (
+                    "JPL0OPSRAP_20230100000_01D_02H_GIM.INX.gz".into(),
+                    GimProduct::Rapid
+                ),
+                ("jprg0100.23i.Z".into(), GimProduct::Rapid),
+            ]
+        );
+    }
+
+    /// A cached final map wins over a cached rapid one with no download; a
+    /// cached rapid map alone is only used after CDDIS has been asked for
+    /// the final map (so it is replaced once that is out).
+    #[test]
+    fn cached_final_wins_over_cached_rapid() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let cache = std::env::temp_dir().join(format!("dolphin_gim_cache_{}", std::process::id()));
+        std::fs::create_dir_all(&cache).unwrap();
+        for (name, _, _) in file_names(day).iter().step_by(2) {
+            std::fs::write(cache.join(name), "").unwrap();
+        }
+        // A placeholder token: the final map is served from the cache, unasked.
+        let client = GimClient::with_token("unused").unwrap();
+        let found = client.fetch(day, &cache).unwrap();
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(found.product, GimProduct::Final);
+        assert_eq!(
+            GimProduct::from_file_name(&found.path.file_name().unwrap().to_string_lossy()),
+            Some(GimProduct::Final)
+        );
+        assert_eq!(
+            GimProduct::from_file_name("jprg3380.26i"),
+            Some(GimProduct::Rapid)
+        );
     }
 }

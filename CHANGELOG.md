@@ -7,6 +7,17 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **JPL rapid GIM fallback for the S1 ionospheric range delay** (eo GPF-02).
+  `dolphin_l1::gim::GimClient::fetch` tries the JPL final map (`JPL0OPSFIN`, then legacy `jplg`)
+  and, when CDDIS has none yet, the rapid map (`JPL0OPSRAP`, then legacy `jprg`), as OPERA's
+  staging does. The final map lags about three days; the rapid map is out within a day, so a new
+  pass no longer waits for it. `fetch` returns a `GimFile` naming the product; `StackOutput`
+  carries `gim_product` per date (read back from `tec_file` for dates already current); and a
+  cached rapid map is replaced once the final one is published. `GimClient::with_token` lets a
+  host pass its own Earthdata token, so the run-time maps can come from this one fetcher.
+  Rapid against final on the 16 S1 passes over the GroundPulse AOIs with both (T20, T173, T122,
+  2026-09-27..11-29, 36 pass-AOI pairs): ΔVTEC mean +0.23, max 0.47 TECU; slant range delay
+  difference max 0.77 cm = 0.0033 of a 2.33 m range pixel (the plan estimated under 0.05).
 - **Opt-in incoherent-acquisition screen** (issue #274). With
   `input_options.screen_incoherent_acquisitions` (off by default; omitted from serialized configs
   while off), batch displacement runs drop, before phase linking, every acquisition whose phase is
@@ -364,6 +375,13 @@ All notable changes to dolphinRust are documented here. The format follows
   not worse than the old on any frozen metric, and no reduction in junction steps was measured.
 
 ### Fixed
+- **Every child process goes through `dolphin_core::process`** (eo GPF-10). `clippy.toml` denies
+  `std::process::Command::{spawn, output, status}` (`disallowed_methods = "deny"` in the
+  workspace lints) everywhere but `dolphin_core::process`, the one allowed site, so a plain spawn
+  that hands a child this process's HDF5 file locks (#191, #214, #258, #279) fails clippy.
+  `process::output_isolated` replaces `Command::output`. The lint found five plain spawns on
+  main: a second copy of `spawn_isolated` in a `dolphin-workflows` test, and four `output()`
+  calls in the benchmark examples; all now go through the shared module.
 - **The tests' SNAPHU probe no longer holds another test's HDF5 lock.** Each test binary
   checked for SNAPHU with a plain `Command::new("snaphu").arg("--help").output()`, which hands
   the child every HDF5 file the process has open (the #191 mechanism). A probe in one test,

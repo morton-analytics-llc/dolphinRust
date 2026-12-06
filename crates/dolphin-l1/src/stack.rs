@@ -29,7 +29,7 @@ use crate::cslc_h5::{write_cslc, write_cslc_polarization, CslcProvenance};
 use crate::dem::{Dem, LonLatBounds};
 use crate::error::{L1Error, Result};
 use crate::geocode::{geocode_burst, GeocodedBurst};
-use crate::gim::{read_gim, GimClient};
+use crate::gim::{read_gim, GimClient, GimProduct};
 use crate::grid::GeoGrid;
 use crate::orbit::Orbit;
 use crate::safe::S1Burst;
@@ -80,6 +80,9 @@ pub struct StackOutput {
     pub path: PathBuf,
     /// `false` when the file was already current and left as it was.
     pub written: bool,
+    /// The JPL GIM (final or rapid) of the date's ionospheric delay; `None`
+    /// when no delay was applied.
+    pub gim_product: Option<GimProduct>,
 }
 
 /// One date's burst, orbit and provenance.
@@ -91,6 +94,7 @@ struct Acquisition {
     orbit_file: String,
     ionosphere: Option<IonexMaps>,
     gim_file: Option<String>,
+    gim_product: Option<GimProduct>,
 }
 
 impl Acquisition {
@@ -120,13 +124,14 @@ impl Acquisition {
             burst.sensing_stop(),
             margin,
         )?;
-        let gim_path = gim
+        let gim_file = gim
             .map(|g| g.fetch(burst.sensing_mid().date_naive(), &cache.join("ionex")))
             .transpose()?;
         Ok(Self {
-            ionosphere: gim_path.as_deref().map(read_gim).transpose()?,
-            gim_file: gim_path
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+            ionosphere: gim_file.as_ref().map(|g| read_gim(&g.path)).transpose()?,
+            gim_product: gim_file.as_ref().map(|g| g.product),
+            gim_file: gim_file
+                .and_then(|g| g.path.file_name().map(|n| n.to_string_lossy().into_owned())),
             record,
             safe,
             burst,
@@ -179,6 +184,7 @@ pub fn process_stack(client: &mut CdseClient, request: &StackRequest) -> Result<
         if let Some(path) = current_output(client, request, &record)? {
             outputs.push(StackOutput {
                 sensing_start: record.azimuth_time,
+                gim_product: recorded_gim_product(&path)?,
                 path,
                 written: false,
             });
@@ -206,6 +212,7 @@ pub fn process_stack(client: &mut CdseClient, request: &StackRequest) -> Result<
             sensing_start: acquisition.burst.sensing_start,
             path,
             written: true,
+            gim_product: acquisition.gim_product,
         });
         if !request.keep_raw {
             acquisition.remove_raw()?;
@@ -254,6 +261,17 @@ fn current_output(
         record.azimuth_time + margin + Duration::seconds(4),
     )?;
     Ok((!best.is_precise()).then_some(path))
+}
+
+/// The GIM product named by an existing output's `tec_file`; `None` when the
+/// file was written without the ionospheric delay.
+fn recorded_gim_product(path: &Path) -> Result<Option<GimProduct>> {
+    let file = hdf5::File::open(path)?;
+    let Ok(tec_file) = file.dataset("metadata/processing_information/inputs/tec_file") else {
+        return Ok(None);
+    };
+    let name = tec_file.read_scalar::<hdf5::types::FixedAscii<64>>()?;
+    Ok(GimProduct::from_file_name(name.as_str()))
 }
 
 /// Geocode `polarization` of `acquisition`'s burst (same date, orbit, DEM

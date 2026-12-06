@@ -1,0 +1,8 @@
+# Every child process goes through `dolphin_core::process`. libhdf5 opens files
+# without O_CLOEXEC and holds a flock on each, and a plain spawn hands the child
+# those locks until it exits (#191, #214, #258, #279).
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "use dolphin_core::process::spawn_isolated: a plain spawn hands the child this process's HDF5 file locks" },
+    { path = "std::process::Command::output", reason = "use dolphin_core::process::output_isolated: a plain spawn hands the child this process's HDF5 file locks" },
+    { path = "std::process::Command::status", reason = "use dolphin_core::process::spawn_isolated: a plain spawn hands the child this process's HDF5 file locks" },
+]

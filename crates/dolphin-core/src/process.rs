@@ -8,8 +8,12 @@
 //! (#191, #214). Marking descriptors close-on-exec in the child still leaves the
 //! window between `fork` and `exec`, so the spawn also holds the HDF5 library
 //! lock: no HDF5 file is opened or closed while a child holds copies (#258).
+//!
+//! This module is the one place allowed to call `Command::spawn`, `output` or
+//! `status`; `clippy.toml` denies them everywhere else.
+#![allow(clippy::disallowed_methods)]
 
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output, Stdio};
 
 /// Highest descriptor count considered when the soft limit is unbounded or
 /// larger: Linux's default `nr_open` ceiling, and above macOS's default
@@ -78,6 +82,19 @@ pub fn spawn_isolated(command: &mut Command) -> std::io::Result<Child> {
     hdf5::sync::sync(|| command.spawn())
 }
 
+/// [`Command::output`] through [`spawn_isolated`]: stdin is null, stdout and
+/// stderr are captured, and the call waits for the child to exit.
+///
+/// # Errors
+/// Whatever the spawn or the wait returns.
+pub fn output_isolated(command: &mut Command) -> std::io::Result<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_isolated(command)?.wait_with_output()
+}
+
 /// One past the highest descriptor number this process can hold, read in the
 /// parent because `getrlimit` is not async-signal-safe.
 fn open_descriptor_limit() -> libc::c_int {
@@ -98,7 +115,6 @@ mod tests {
     use super::*;
     use std::ffi::CString;
     use std::io::Read;
-    use std::process::Stdio;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
