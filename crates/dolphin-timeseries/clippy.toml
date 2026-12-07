@@ -1,0 +1,8 @@
+# Overrides the workspace clippy.toml for this crate. `Command::output` is allowed
+# here only because examples/temporal_covariance_batch.rs is byte-frozen by the
+# temporal-covariance preregistration (file_hashes.batch_source_sha256) and calls
+# it once to read its own RSS via `ps`. Every other entry matches the workspace file.
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "use dolphin_core::process::spawn_isolated: a plain spawn hands the child this process's HDF5 file locks" },
+    { path = "std::process::Command::status", reason = "use dolphin_core::process::spawn_isolated: a plain spawn hands the child this process's HDF5 file locks" },
+]

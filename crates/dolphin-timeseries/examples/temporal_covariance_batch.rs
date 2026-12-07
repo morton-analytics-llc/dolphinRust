@@ -2006,17 +2006,14 @@ fn resident_set_bytes() -> u64 {
             return bytes;
         }
     }
-    dolphin_core::process::output_isolated(Command::new("ps").args([
-        "-o",
-        "rss=",
-        "-p",
-        &std::process::id().to_string(),
-    ]))
-    .ok()
-    .filter(|output| output.status.success())
-    .and_then(|output| String::from_utf8(output.stdout).ok())
-    .and_then(|value| value.trim().parse::<u64>().ok())
-    .map_or(0, |kibibytes| kibibytes.saturating_mul(1024))
+    Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(0, |kibibytes| kibibytes.saturating_mul(1024))
 }
 
 fn deterministic_stack(date_count: usize) -> Array3<Cf64> {
