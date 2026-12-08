@@ -376,6 +376,7 @@ fn write_static_once(
         &reference.orbit,
         dem,
         &request.grid,
+        reference.burst.radiometry.as_ref(),
     )?;
     let burst_id = id.opera();
     write_static(
