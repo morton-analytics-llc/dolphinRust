@@ -113,6 +113,9 @@ pub struct S1Burst {
     /// `betaNought` LUT, constant across the burst for IPF ≥ 2.9); `None`
     /// when the SAFE carries no calibration annotation.
     pub beta_nought: Option<f64>,
+    /// Calibration and thermal-noise LUTs of this polarisation (`None` when the SAFE
+    /// carries no calibration annotation).
+    pub radiometry: Option<crate::radiometry::Radiometry>,
 }
 
 impl S1Burst {
@@ -144,8 +147,14 @@ impl S1Burst {
         burst.measurement = measurement;
         burst.annotation = annotation;
         burst.ipf_version = manifest_ipf_version(safe)?;
-        burst.beta_nought =
-            beta_nought(&safe.join("annotation").join("calibration"), polarization)?;
+        let calibration = safe.join("annotation").join("calibration");
+        burst.beta_nought = beta_nought(&calibration, polarization)?;
+        burst.radiometry = crate::radiometry::Radiometry::open(
+            &calibration,
+            polarization,
+            burst.sensing_start,
+            burst.azimuth_time_interval,
+        )?;
         Ok(burst)
     }
 
@@ -207,6 +216,7 @@ impl S1Burst {
             measurement: PathBuf::new(),
             annotation: PathBuf::new(),
             beta_nought: None,
+            radiometry: None,
         })
     }
 

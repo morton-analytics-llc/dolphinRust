@@ -222,7 +222,7 @@ fn write_static_once(
     }
     let (frequency, geocoded) = first;
     let geometry = window_geometry(rslc, geocoded, frequency)?;
-    let layers = static_layers(&geometry, &rslc.orbit, dem, &geocoded.grid)?;
+    let layers = static_layers(&geometry, &rslc.orbit, dem, &geocoded.grid, None)?;
     write_grid_dem(
         &request.output_dir.join(format!("DEM-NISAR_{label}.tif")),
         dem,

@@ -22,10 +22,12 @@ pub mod nisar_h5;
 pub mod nisar_stack;
 pub mod nisar_tec;
 pub mod orbit;
+pub mod radiometry;
 pub mod rslc;
 pub mod safe;
 pub mod stack;
 pub mod static_layers;
+pub mod terrain;
 pub mod tops;
 
 pub use cdse::{BurstId, BurstQuery, BurstRecord, CdseClient, OrbitRecord, Swath};

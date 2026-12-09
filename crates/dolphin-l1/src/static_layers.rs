@@ -15,6 +15,13 @@
 //!   a range cell). Each output pixel takes the flags of the nearest profile
 //!   at its own cross-track position. Values follow OPERA: 0 clear,
 //!   1 shadow, 2 layover, 3 both, 127 outside the burst's valid window.
+//! - **Terrain** ([`crate::terrain`]): ellipsoidal height, slope, aspect, local
+//!   incidence and the downslope LOS coefficient `C = ê·d̂` from the same DEM and LOS,
+//!   and the area-projection layover/shadow mask (`layover_shadow_mask_area`, same
+//!   values) with the area normalization factor `A_γ / A_β`. The profile mask stays
+//!   the one the workflow reads.
+//! - **Thermal noise** (Sentinel-1, when the burst carries its noise annotation): the
+//!   noise floor as β⁰ (dB) at each pixel's radar position.
 
 use ndarray::Array2;
 use rayon::prelude::*;
@@ -27,7 +34,9 @@ use crate::geometry::{
 };
 use crate::grid::{GeoGrid, Projection};
 use crate::orbit::{Orbit, Vec3};
+use crate::radiometry::Radiometry;
 use crate::safe::S1Burst;
+use crate::terrain::{area_projection, height_gradients, RadarFootprint, RadarSpacing};
 
 /// Burst lines between layover/shadow profiles.
 pub const PROFILE_STEP_LINES: usize = 5;
@@ -38,9 +47,13 @@ const PROFILE_MARGIN_M: f64 = 3_000.0;
 /// Grid rows converted to lon/lat per chunk.
 const ROW_CHUNK: usize = 128;
 /// Mask value outside the valid burst window.
-pub const MASK_NODATA: u8 = 127;
-const SHADOW: u8 = 1;
-const LAYOVER: u8 = 2;
+pub const MASK_NODATA: u8 = crate::terrain::mask::NODATA;
+const SHADOW: u8 = crate::terrain::mask::SHADOW;
+const LAYOVER: u8 = crate::terrain::mask::LAYOVER;
+/// Ground size of the radar bins the area projection accumulates in (m).
+const AREA_BIN_GROUND_M: f64 = 30.0;
+/// Mean Earth radius for the azimuth ground spacing (m).
+const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
 /// The radar grid the static layers are traced over: a Sentinel-1 burst or
 /// the part of a NISAR RSLC under the output grid.
@@ -100,6 +113,22 @@ pub struct StaticLayers {
     pub los_north: Array2<f32>,
     /// 0 clear, 1 shadow, 2 layover, 3 both, 127 outside the burst.
     pub layover_shadow_mask: Array2<u8>,
+    /// DEM height above the WGS84 ellipsoid (m; NaN outside the burst).
+    pub height: Array2<f32>,
+    /// Slope (deg).
+    pub slope: Array2<f32>,
+    /// Direction the slope faces (deg clockwise from north).
+    pub aspect: Array2<f32>,
+    /// Angle between the surface normal and the LOS (deg).
+    pub local_incidence: Array2<f32>,
+    /// `ê·d̂`: LOS sensitivity to downslope motion.
+    pub downslope_coefficient: Array2<f32>,
+    /// Area normalization factor `A_γ / A_β` (γ⁰ = β⁰ / factor; flat ground `cot θ`).
+    pub area_normalization_factor: Array2<f32>,
+    /// Area-projection layover/shadow mask, same values as `layover_shadow_mask`.
+    pub layover_shadow_mask_area: Array2<u8>,
+    /// Thermal noise floor as β⁰ (dB), when the burst carries its noise annotation.
+    pub thermal_noise_beta0_db: Option<Array2<f32>>,
 }
 
 /// One cross-track ground profile at a fixed azimuth time.
@@ -122,13 +151,22 @@ impl Profile {
     }
 }
 
+/// One grid pixel inside the burst.
+struct PixelGeometry {
+    los: Vec3,
+    mask: u8,
+    height: f64,
+    footprint: RadarFootprint,
+}
+
 /// Compute the static layers of the radar grid `burst` (on `orbit`, over
-/// `dem`) on `grid`.
+/// `dem`) on `grid`. `radiometry` (Sentinel-1) adds the thermal-noise layer.
 pub fn static_layers(
     burst: &RadarGeometry,
     orbit: &Orbit,
     dem: &Dem,
     grid: &GeoGrid,
+    radiometry: Option<&Radiometry>,
 ) -> Result<StaticLayers> {
     let profiles = trace_profiles(burst, orbit, dem)?;
     let projection = Projection::new(grid.epsg)?;
@@ -136,9 +174,10 @@ pub fn static_layers(
     let t0 = orbit.seconds(burst.sensing_start);
     let (r0, dr) = (burst.starting_range, burst.range_pixel_spacing);
     let shape = (grid.rows, grid.cols);
-    let mut los_east = Array2::from_elem(shape, f32::NAN);
-    let mut los_north = Array2::from_elem(shape, f32::NAN);
+    let nan = || Array2::from_elem(shape, f64::NAN);
+    let (mut los_east, mut los_north, mut los_up, mut height) = (nan(), nan(), nan(), nan());
     let mut layover_shadow_mask = Array2::from_elem(shape, MASK_NODATA);
+    let mut footprint: Array2<Option<RadarFootprint>> = Array2::from_elem(shape, None);
     for chunk0 in (0..grid.rows).step_by(ROW_CHUNK) {
         let chunk_rows = ROW_CHUNK.min(grid.rows - chunk0);
         let mut lon: Vec<f64> = Vec::with_capacity(chunk_rows * grid.cols);
@@ -148,7 +187,7 @@ pub fn static_layers(
             lat.extend(std::iter::repeat_n(grid.y0 + r as f64 * grid.dy, grid.cols));
         }
         projection.to_lonlat(&mut lon, &mut lat)?;
-        let chunk: Vec<(f32, f32, u8)> = (0..chunk_rows * grid.cols)
+        let chunk: Vec<Option<PixelGeometry>> = (0..chunk_rows * grid.cols)
             .into_par_iter()
             .map(|k| {
                 pixel(
@@ -159,28 +198,62 @@ pub fn static_layers(
                     (lon[k], lat[k]),
                     (t_mid, t0, r0, dr),
                 )
-                .unwrap_or((f32::NAN, f32::NAN, MASK_NODATA))
             })
             .collect();
-        let rows = ndarray::s![chunk0..chunk0 + chunk_rows, ..];
-        for ((p, e), (n, m)) in chunk.iter().zip(los_east.slice_mut(rows)).zip(
-            los_north
-                .slice_mut(rows)
-                .into_iter()
-                .zip(layover_shadow_mask.slice_mut(rows)),
-        ) {
-            (*e, *n, *m) = *p;
+        for (k, p) in chunk.into_iter().enumerate() {
+            let Some(p) = p else { continue };
+            let at = (chunk0 + k / grid.cols, k % grid.cols);
+            los_east[at] = p.los[0];
+            los_north[at] = p.los[1];
+            los_up[at] = p.los[2];
+            height[at] = p.height;
+            layover_shadow_mask[at] = p.mask;
+            footprint[at] = Some(p.footprint);
         }
     }
+    let terrain =
+        crate::terrain::terrain_layers(&height, grid.dx, grid.dy, [&los_east, &los_north, &los_up]);
+    let gradients = height_gradients(&height, grid.dx, grid.dy);
+    let state = orbit.state(t_mid)?;
+    let azimuth_ground_m =
+        norm(state.velocity) * burst.azimuth_time_interval * EARTH_RADIUS_M / norm(state.position);
+    let area = area_projection(
+        &footprint,
+        (&gradients.0, &gradients.1),
+        [&los_east, &los_north, &los_up],
+        grid.dx,
+        grid.dy,
+        RadarSpacing {
+            range_m: dr,
+            azimuth_ground_m,
+            bin_ground_m: AREA_BIN_GROUND_M,
+        },
+    );
+    let thermal_noise_beta0_db = radiometry.map(|radiometry| {
+        footprint.mapv(|f| {
+            f.map_or(f32::NAN, |f| {
+                (10.0 * radiometry.noise_beta_nought(f.line, f.sample).log10()) as f32
+            })
+        })
+    });
+    let f32_of = |a: &Array2<f64>| a.mapv(|v| v as f32);
     Ok(StaticLayers {
         grid: *grid,
-        los_east,
-        los_north,
+        los_east: f32_of(&los_east),
+        los_north: f32_of(&los_north),
         layover_shadow_mask,
+        height: f32_of(&height),
+        slope: terrain.slope,
+        aspect: terrain.aspect,
+        local_incidence: terrain.local_incidence,
+        downslope_coefficient: terrain.downslope_coefficient,
+        area_normalization_factor: area.area_factor,
+        layover_shadow_mask_area: area.mask,
+        thermal_noise_beta0_db,
     })
 }
 
-/// `(los_east, los_north, mask)` of one pixel, `None` outside the valid burst.
+/// The geometry of one pixel, `None` outside the valid burst.
 fn pixel(
     burst: &RadarGeometry,
     orbit: &Orbit,
@@ -188,7 +261,7 @@ fn pixel(
     profiles: &[Profile],
     (lon, lat): (f64, f64),
     (t_mid, t0, r0, dr): (f64, f64, f64, f64),
-) -> Option<(f32, f32, u8)> {
+) -> Option<PixelGeometry> {
     let height = dem.height(lon, lat).ok().filter(|h| h.is_finite())?;
     let (la, lo) = (lat.to_radians(), lon.to_radians());
     let target = llh_to_ecef(la, lo, height);
@@ -202,11 +275,26 @@ fn pixel(
     if !inside {
         return None;
     }
-    let los = line_of_sight_enu(target, la, lo, radar.platform.position);
+    let platform = radar.platform.position;
+    let los = line_of_sight_enu(target, la, lo, platform);
     let nearest = profiles
         .iter()
         .min_by(|a, b| (a.line - line).abs().total_cmp(&(b.line - line).abs()))?;
-    Some((los[0] as f32, los[1] as f32, nearest.flag_at(target)))
+    let look = sub(target, platform);
+    let down = {
+        let n = norm(platform);
+        [-platform[0] / n, -platform[1] / n, -platform[2] / n]
+    };
+    Some(PixelGeometry {
+        los,
+        mask: nearest.flag_at(target),
+        height,
+        footprint: RadarFootprint {
+            line,
+            sample,
+            look_angle: norm(cross(look, down)).atan2(dot(look, down)),
+        },
+    })
 }
 
 fn trace_profiles(burst: &RadarGeometry, orbit: &Orbit, dem: &Dem) -> Result<Vec<Profile>> {
@@ -353,12 +441,42 @@ pub fn write_static(
             .create(name)?
             .write(layer)?;
     }
-    data.new_dataset::<u8>()
-        .shape((rows, cols))
-        .chunk((rows.min(128), cols.min(128)))
-        .deflate(4)
-        .create("layover_shadow_mask")?
-        .write(&layers.layover_shadow_mask)?;
+    let terrain = [
+        ("height", Some(&layers.height)),
+        ("slope", Some(&layers.slope)),
+        ("aspect", Some(&layers.aspect)),
+        ("local_incidence", Some(&layers.local_incidence)),
+        ("downslope_coefficient", Some(&layers.downslope_coefficient)),
+        (
+            "area_normalization_factor",
+            Some(&layers.area_normalization_factor),
+        ),
+        (
+            "thermal_noise_beta0_db",
+            layers.thermal_noise_beta0_db.as_ref(),
+        ),
+    ];
+    for (name, layer) in terrain {
+        if let Some(layer) = layer {
+            data.new_dataset::<f32>()
+                .shape((rows, cols))
+                .chunk((rows.min(128), cols.min(128)))
+                .deflate(4)
+                .create(name)?
+                .write(layer)?;
+        }
+    }
+    for (name, mask) in [
+        ("layover_shadow_mask", &layers.layover_shadow_mask),
+        ("layover_shadow_mask_area", &layers.layover_shadow_mask_area),
+    ] {
+        data.new_dataset::<u8>()
+            .shape((rows, cols))
+            .chunk((rows.min(128), cols.min(128)))
+            .deflate(4)
+            .create(name)?
+            .write(mask)?;
+    }
     data.new_dataset_builder()
         .with_data(&ndarray::Array1::from(layers.grid.x_coordinates()))
         .create("x_coordinates")?;
@@ -418,6 +536,14 @@ mod tests {
             los_east: Array2::from_elem((2, 3), 0.6),
             los_north: Array2::from_elem((2, 3), -0.1),
             layover_shadow_mask: Array2::zeros((2, 3)),
+            height: Array2::from_elem((2, 3), 900.0),
+            slope: Array2::from_elem((2, 3), 14.0),
+            aspect: Array2::from_elem((2, 3), 85.0),
+            local_incidence: Array2::from_elem((2, 3), 22.0),
+            downslope_coefficient: Array2::from_elem((2, 3), -0.76),
+            area_normalization_factor: Array2::from_elem((2, 3), 1.4),
+            layover_shadow_mask_area: Array2::zeros((2, 3)),
+            thermal_noise_beta0_db: None,
         };
         let dir = std::env::temp_dir().join(format!("static-id-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
