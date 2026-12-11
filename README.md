@@ -70,10 +70,19 @@ See [STATUS.md](STATUS.md) and [PLAYBOOK.md](PLAYBOOK.md) for the full roadmap.
 |---|---|---|
 | Rust | ≥ 1.94 | build |
 | GDAL | ≥ 3.4 (tested 3.12) | GeoTIFF/COG I/O (`gdal` 0.19) |
-| HDF5 | 1.10+ (tested 2.x) | CSLC reading (`hdf5-metno` 0.12) |
+| HDF5 | 1.10+ (tested 2.x) | CSLC reading (`hdf5-metno` 0.12.6+) |
 | SNAPHU | binary on `PATH` (tested 2.0.7) | phase unwrapping |
 | RAiDER (optional) | `python -c "import RAiDER"` or `raider.py` on `PATH` | tropospheric-delay *fallback* (gated; OPERA L4 netCDF is the primary path) |
 | GPU (optional) | any `wgpu` adapter — Metal / Vulkan / DX12 | GPU phase-linking backend (opt-in; CPU is the default) |
+
+**macOS / Homebrew (GDAL 3.13, HDF5 2.2).** `gdal-sys` 0.12 ships prebuilt bindings only
+up to GDAL 3.12 and has no 3.13 set, so builds against Homebrew GDAL 3.13 need
+`export GDAL_VERSION=3.12.0`: it selects the 3.12 bindings, and the build still links the
+installed 3.13 library through `pkg-config`. Leave it unset where the system GDAL is 3.12 or
+older (CI's apt GDAL). HDF5 2.2 needs nothing: the lockfile pins `hdf5-metno` 0.12.6, whose
+`hdf5-metno-sys` 0.12 accepts any HDF5 2.x. The oracle venv's GDAL wheel is built against a
+specific `libgdal`, so after a Homebrew GDAL upgrade rebuild it:
+`oracle/.venv/bin/pip install --force-reinstall --no-binary GDAL "GDAL==$(gdal-config --version)"`.
 
 The numerical crates (`dolphin-core/-phaselink/-shp/-ps/-stack/-timeseries/-filtering`) build
 with a pure-Rust dependency set; only the I/O, unwrap, and workflow layers need the system

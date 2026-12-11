@@ -79,6 +79,40 @@ fn ps_fill_takes_referenced_slc_phase() {
     }
 }
 
+/// #266 / dolphin PR #751: a cell whose phase-linked estimate is NaN (zero-power
+/// covariance window) must take unit magnitude when PS-filled, not a NaN phase
+/// beside `temp_coh = 1`.
+#[test]
+fn ps_fill_uses_unit_magnitude_where_linked_estimate_is_nan() {
+    let nslc = 3;
+    let phases = [0.4_f64, 1.1, -0.7];
+    let slc = Array3::from_shape_fn((nslc, 1, 1), |(t, _, _)| Cf64::from_polar(2.0, phases[t]));
+    let ps_mask = Array2::from_elem((1, 1), true);
+    let mut cpx = Array3::from_elem((nslc, 1, 1), Cf64::new(f64::NAN, f64::NAN));
+    let mut temp_coh = Array2::from_elem((1, 1), f64::NAN);
+    fill_ps_pixels(
+        &mut cpx,
+        &mut temp_coh,
+        slc.view(),
+        ps_mask.view(),
+        Strides { y: 1, x: 1 },
+        0,
+        None,
+    );
+
+    assert_eq!(temp_coh[(0, 0)], 1.0);
+    for (t, &ph) in phases.iter().enumerate() {
+        let z = cpx[(t, 0, 0)];
+        assert!(z.is_finite(), "t {t}: PS fill left a NaN phase");
+        assert!(
+            (z.norm() - 1.0).abs() < 1e-12,
+            "t {t}: magnitude {}",
+            z.norm()
+        );
+        assert!(wrap(z.arg() - (ph - phases[0])).abs() < 1e-9);
+    }
+}
+
 fn wrap(d: f64) -> f64 {
     let w = d.rem_euclid(std::f64::consts::TAU);
     if w > std::f64::consts::PI {
