@@ -360,6 +360,10 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "interferogram_network.indexes is set"
     ),
     compatibility_only!(
+        "interferogram_network.compressed_reference_anchor",
+        "compressed SLC files are never interferogram-network inputs; list the anchor pair in interferogram_network.indexes"
+    ),
+    compatibility_only!(
         "timeseries_options.run_inversion",
         "the Rust workflow always runs timeseries inversion"
     ),
@@ -960,6 +964,12 @@ pub struct InterferogramNetwork {
     pub max_temporal_baseline: Option<f64>,
     /// Manual-index network: list of (ref_idx, sec_idx) interferograms to form.
     pub indexes: Option<Vec<(usize, usize)>>,
+    /// Dolphin YAML compatibility only (dolphin v0.43.0, PR #744); must remain
+    /// `false`. dolphin uses it to add one interferogram from a compressed SLC
+    /// input's reference epoch when manual `indexes` address only real dates.
+    /// The Rust network is built over every acquisition date and never takes
+    /// compressed SLC files as inputs, so that edge is one `indexes` entry.
+    pub compressed_reference_anchor: bool,
 }
 
 /// Timeseries inversion + velocity. dolphin `TimeseriesOptions`.
@@ -2020,6 +2030,11 @@ impl DisplacementWorkflow {
         require_compatibility_default!(self, defaults, amplitude_dispersion_files);
         require_compatibility_default!(self, defaults, amplitude_mean_files);
         require_compatibility_default!(self, defaults, phase_linking.baseline_lag);
+        require_compatibility_default!(
+            self,
+            defaults,
+            interferogram_network.compressed_reference_anchor
+        );
         require_compatibility_default!(self, defaults, unwrap_options.run_unwrap);
         require_compatibility_default!(self, defaults, unwrap_options.run_goldstein);
         require_compatibility_default!(self, defaults, unwrap_options.preprocess_options.alpha);
