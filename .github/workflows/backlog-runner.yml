@@ -4,7 +4,10 @@ name: Backlog runner
 # Takes one unheld issue per run, opens one automation-pr and arms auto-merge on
 # it. Every open issue without a hold label is eligible; bug-candidate and
 # backlog-ready go first, oldest first. deferred, needs-human-auth and
-# blocked-on-infra are hard holds.
+# blocked-on-infra are hard holds that only Ryan applies. A run that stops without
+# a PR adds runner-parked instead: not a hold, just "skip for now". It is released
+# on new non-bot activity (comment, edit, linked commit) since it was added, or
+# after 7 days.
 #
 # This repository is public, so only issues opened by the owner, org members or
 # collaborators are eligible, and the agent reads only comments from those
@@ -98,11 +101,43 @@ jobs:
               return skip(`main is red: ${[...new Set(red.map(c => c.name))].join(', ')}`);
             }
 
+            // runner-parked is not a hold. Release it once the issue has new non-bot
+            // activity (a comment, a body or title edit, a linked commit) since the
+            // label was added, or 7 days have passed; otherwise skip the issue.
+            const PARKED = 'runner-parked';
+            const PARK_MS = 7 * 24 * 3600 * 1000;
+            const human = login => Boolean(login) && !login.endsWith('[bot]');
+            const released = new Set();
+            for (const item of open.filter(i => !i.pull_request && names(i).has(PARKED))) {
+              if (HOLDS.some(h => names(item).has(h))) continue;
+              const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner, repo, issue_number: item.number, per_page: 100,
+              });
+              const parkedAt = Math.max(0, ...timeline
+                .filter(e => e.event === 'labeled' && e.label?.name === PARKED)
+                .map(e => Date.parse(e.created_at)));
+              const activity = timeline.some(e => Date.parse(e.created_at) > parkedAt && (
+                (e.event === 'commented' && human(e.user?.login)) ||
+                (e.event === 'renamed' && human(e.actor?.login)) ||
+                (e.event === 'referenced' && e.commit_id && human(e.actor?.login))
+              ));
+              const { repository: { issue: edit } } = await github.graphql(
+                'query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){issue(number:$n){lastEditedAt editor{login}}}}',
+                { owner, repo, n: item.number });
+              const edited = edit.lastEditedAt && Date.parse(edit.lastEditedAt) > parkedAt && human(edit.editor?.login);
+              if (activity || edited || Date.now() - parkedAt >= PARK_MS) {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: item.number, name: PARKED });
+                core.notice(`released #${item.number} from ${PARKED}`);
+                released.add(item.number);
+              }
+            }
+
             const first = item => (names(item).has('bug-candidate') || names(item).has('backlog-ready') ? 0 : 1);
             const eligible = open
               .filter(item => !item.pull_request)
               .filter(trusted)
               .filter(item => !HOLDS.some(h => names(item).has(h)))
+              .filter(item => !names(item).has(PARKED) || released.has(item.number))
               .sort((a, b) => first(a) - first(b) || a.number - b.number);
 
             const requested = (process.env.REQUESTED || '').trim();
@@ -203,12 +238,12 @@ jobs:
             3. Branch `automation/issue-${{ needs.select.outputs.issue }}`. Commit messages follow Conventional Commits. No authorship trailers or footers of any kind.
             4. Open exactly one PR with `gh pr create --label automation-pr` and a Conventional Commits title. The body carries: provenance (this workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}), `Closes #${{ needs.select.outputs.issue }}`, red-to-green evidence, the exact commands you ran and their results, numeric results against tolerances, every decision you made and why, risks, and every gate you could not run. Then run `gh pr merge --auto --squash --delete-branch` on it and remove `backlog-ready` from the issue.
             5. Never merge anything except by arming auto-merge on your own PR. Never bypass or disable a required check, push to main, tag, release, publish a crate, bump the GroundPulse submodule, change repository settings, touch labels on other issues, or touch secrets.
-            6. Make the scientific, validation and API calls yourself. Pick the option best supported by the dolphin reference, the crate `CLAUDE.md` files, `VALIDATION.md` and the literature they cite, state the decision and the evidence in the PR body, and implement it. Stop only when the fix needs a credential, AWS, a hardware GPU to verify the claim, or a destructive action on data or history: then open no PR, comment on the issue with what you found and exactly what is needed, add `blocked-on-infra` (AWS or hardware) or `needs-human-auth` (credential or destructive), and remove `backlog-ready`.
+            6. Make the scientific, validation and API calls yourself. Pick the option best supported by the dolphin reference, the crate `CLAUDE.md` files, `VALIDATION.md` and the literature they cite, state the decision and the evidence in the PR body, and implement it. Stop only when the fix needs a credential, AWS, a hardware GPU to verify the claim, or a destructive action on data or history: then open no PR, comment on the issue with what you found and exactly what is needed, add `runner-parked` as your last action, and remove `backlog-ready`. Never add `deferred`, `needs-human-auth` or `blocked-on-infra`; only Ryan applies those.
             7. Never lower a tolerance, loosen an assertion, or regenerate or edit existing oracle data to get green. A defective validation method is fixed in the same PR and the code is then held to it.
             8. If the defect is already fixed on `main`, cannot be reproduced on `main`, or names commits or branches that are not on origin, open no PR. Close the issue with `gh issue close --reason completed` (fixed) or `--reason "not planned"` (not reproducible), with a comment carrying the evidence: the commit or PR that fixed it, the exact commands you ran on `main` and their results, and anything you could not check.
 
       # A run that fails, or ends without a PR or a hold, would otherwise leave
-      # the issue eligible and retry it every run. Park it for a human instead.
+      # the issue eligible and retry it every run. Park it with runner-parked.
       - name: Park the issue if no PR was opened
         if: always()
         env:
@@ -222,7 +257,7 @@ jobs:
           prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "automation/issue-$ISSUE" --json number --jq length)
           if [ "$prs" -gt 0 ]; then exit 0; fi
           held=$(gh issue view "$ISSUE" --repo "$GITHUB_REPOSITORY" --json labels \
-            --jq '[.labels[].name | select(. == "needs-human-auth" or . == "blocked-on-infra" or . == "deferred")] | length')
+            --jq '[.labels[].name | select(. == "runner-parked" or . == "needs-human-auth" or . == "blocked-on-infra" or . == "deferred")] | length')
           if [ "$held" -eq 0 ]; then
             # The action does not print the agent's final message to the log, so
             # without this the park comment cannot say why the run stopped.
@@ -230,8 +265,10 @@ jobs:
             if [ -n "${EXECUTION_FILE:-}" ] && [ -s "$EXECUTION_FILE" ]; then
               final=$(jq -r '[.[] | select(.type == "result")] | last | "The agent'"'"'s final message (\(.subtype // "unknown"), \(.num_turns // "?") turns):\n\n\(.result // "(empty)")"' "$EXECUTION_FILE" | head -c 6000)
             fi
-            gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --add-label needs-human-auth
-            printf 'The backlog runner ended without a PR or a stated blocker (%s, job status: %s). Parked with `needs-human-auth`; remove the label to put it back in the queue.\n\n%s\n' \
+            # Comment first, label last: the release check ignores bot activity, and
+            # ordering keeps this comment from counting as activity after the label.
+            printf 'The backlog runner ended without a PR or a stated blocker (%s, job status: %s). Parked with `runner-parked`: the runner skips this issue until it gets a comment, an edit or a linked commit, or for 7 days.\n\n%s\n' \
               "$RUN_URL" "${{ job.status }}" "$final" | gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body-file -
+            gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --add-label runner-parked
           fi
           gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --remove-label backlog-ready || true
