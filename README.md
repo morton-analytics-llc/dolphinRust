@@ -82,7 +82,7 @@ installed 3.13 library through `pkg-config`. Leave it unset where the system GDA
 older (CI's apt GDAL). HDF5 2.2 needs nothing: the lockfile pins `hdf5-metno` 0.12.6, whose
 `hdf5-metno-sys` 0.12 accepts any HDF5 2.x. The oracle venv's GDAL wheel is built against a
 specific `libgdal`, so after a Homebrew GDAL upgrade rebuild it:
-`oracle/.venv/bin/pip install --force-reinstall --no-binary GDAL "GDAL==$(gdal-config --version)"`.
+`uv pip install --python oracle/.venv/bin/python --reinstall-package gdal --no-binary gdal "gdal==$(gdal-config --version)"`.
 
 The numerical crates (`dolphin-core/-phaselink/-shp/-ps/-stack/-timeseries/-filtering`) build
 with a pure-Rust dependency set; only the I/O, unwrap, and workflow layers need the system
