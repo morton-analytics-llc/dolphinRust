@@ -182,11 +182,22 @@ fn fill_cell(
     let nslc = cpx_phase.dim().0;
     let ref_shift = Cf64::from_polar(1.0, -slc_stack[(reference_idx, src.0, src.1)].arg());
     (0..nslc).for_each(|t| {
-        let amp = cpx_phase[(t, cell.0, cell.1)].norm();
+        let amp = amp_or_one(cpx_phase[(t, cell.0, cell.1)]);
         let phase = slc_stack[(t, src.0, src.1)].arg();
         cpx_phase[(t, cell.0, cell.1)] = Cf64::from_polar(amp, phase) * ref_shift;
     });
     temp_coh[cell] = 1.0;
+}
+
+/// Magnitude of a phase-linked estimate, or 1 where it is NaN (a zero-power
+/// covariance window), so a PS fill never writes a NaN phase beside
+/// `temp_coh = 1` (dolphin `_amp_or_one`, PR #751).
+fn amp_or_one(z: Cf64) -> f64 {
+    let amp = z.norm();
+    match amp.is_nan() {
+        true => 1.0,
+        false => amp,
+    }
 }
 
 /// Error from combining or summarizing [`AmplitudeStats`].
