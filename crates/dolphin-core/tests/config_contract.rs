@@ -123,6 +123,33 @@ fn compatibility_only_values_still_round_trip_before_runtime_validation() {
     assert!(error.contains("unwrap_options.preprocess_options.alpha"));
 }
 
+/// dolphin v0.43.0 (PR #744) `InterferogramNetwork.compressed_reference_anchor`:
+/// default `false`, a dolphin YAML that sets it deserializes and round-trips,
+/// and a non-default value is refused by name before any run (issue #286).
+#[test]
+fn compressed_reference_anchor_matches_dolphin_v043_and_round_trips() {
+    let defaults = DisplacementWorkflow::default();
+    assert!(!defaults.interferogram_network.compressed_reference_anchor);
+    let yaml = defaults.to_yaml().unwrap();
+    assert!(yaml.contains("compressed_reference_anchor: false"));
+
+    let dolphin_v043 = r#"
+cslc_file_list: [/data/a.h5, /data/b.h5, /data/c.h5]
+interferogram_network:
+  indexes: [[0, 1], [1, 2]]
+  compressed_reference_anchor: true
+"#;
+    let parsed = DisplacementWorkflow::from_yaml(dolphin_v043).unwrap();
+    assert!(parsed.interferogram_network.compressed_reference_anchor);
+    let reparsed = DisplacementWorkflow::from_yaml(&parsed.to_yaml().unwrap()).unwrap();
+    assert_eq!(reparsed, parsed);
+    let error = reparsed
+        .validate_supported_options()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interferogram_network.compressed_reference_anchor"));
+}
+
 /// Forward divergence: `input_options.input_type` is dolphinRust-only. A legacy
 /// dolphin YAML (no `input_type`) defaults to the in-house CSLC built from raw
 /// Sentinel-1 (`l1_cslc`); OPERA CSLC needs an explicit `opera_cslc`; a NISAR

@@ -71,6 +71,7 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "interferogram_network.max_bandwidth",
     "interferogram_network.max_temporal_baseline",
     "interferogram_network.indexes",
+    "interferogram_network.compressed_reference_anchor",
     "timeseries_options.run_inversion",
     "timeseries_options.method",
     "timeseries_options.reference_point",
@@ -338,9 +339,21 @@ fn audit_network(value: InterferogramNetwork, paths: &mut Vec<&'static str>) {
         InterferogramNetwork,
         paths,
         "interferogram_network.",
-        [reference_idx, max_bandwidth, max_temporal_baseline, indexes,]
+        [
+            reference_idx,
+            max_bandwidth,
+            max_temporal_baseline,
+            indexes,
+            compressed_reference_anchor,
+        ]
     );
-    let _ = (reference_idx, max_bandwidth, max_temporal_baseline, indexes);
+    let _ = (
+        reference_idx,
+        max_bandwidth,
+        max_temporal_baseline,
+        indexes,
+        compressed_reference_anchor,
+    );
 }
 
 fn audit_timeseries(value: TimeseriesOptions, paths: &mut Vec<&'static str>) {
@@ -598,6 +611,9 @@ fn compatibility_only_cases() -> Vec<(&'static str, MutateConfig)> {
         }),
         ("phase_linking.baseline_lag", |c| {
             c.phase_linking.baseline_lag = Some(2)
+        }),
+        ("interferogram_network.compressed_reference_anchor", |c| {
+            c.interferogram_network.compressed_reference_anchor = true
         }),
         ("unwrap_options.run_unwrap", |c| {
             c.unwrap_options.run_unwrap = false
