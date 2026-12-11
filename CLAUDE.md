@@ -11,7 +11,7 @@ for releases since.
 
 **Inputs.** Production reads raw Sentinel-1 IW SLC bursts (CDSE) and NISAR L1 RSLC through
 `dolphin-l1`, which geocodes them to CSLC and builds the static layers in-house. OPERA
-CSLC/DISP and NISAR GSLC are backtest references only, never inputs (Ryan, 2026-11-22).
+CSLC/DISP and NISAR GSLC are backtest references only, never inputs.
 
 Domain knowledge is **dispersed**: each crate carries its own `CLAUDE.md` with the InSAR
 math and conventions specific to it. Read the crate's `CLAUDE.md` before working in it. The
