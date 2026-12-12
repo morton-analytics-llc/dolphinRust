@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 use crate::burst::{burst_offset, frame_grid, BurstGeo, FrameGrid};
+use dolphin_io::GeoInfo;
 
 /// Versioned finite-halo policy. Changing any dependency-cone rule requires a
 /// new value because bounded products are AOI-local processing versions.
@@ -234,9 +235,7 @@ pub(crate) fn plan_bounds(
             "output reprojection is not supported; output EPSG must match the source frame".into(),
         ));
     }
-    let transformed = transform_bounds(requested, requested_epsg, frame.geo.epsg)
-        .map_err(|error| BoundsError::Invalid(error.to_string()))?;
-    let target = snapped_block(transformed, &frame)?;
+    let target = target_block(&frame, requested, requested_epsg)?;
     if target.height() < MIN_TARGET_AXIS_PIXELS || target.width() < MIN_TARGET_AXIS_PIXELS {
         return Err(BoundsError::TooSmall {
             rows: target.height(),
@@ -293,6 +292,62 @@ pub(crate) fn plan_bounds(
             unwrap_components: None,
         },
     }))
+}
+
+/// The block of `frame` a bounded run publishes for `bounds` (in `bounds_epsg`).
+fn target_block(
+    frame: &FrameGrid,
+    bounds: (f64, f64, f64, f64),
+    bounds_epsg: u32,
+) -> Result<BlockIndices, BoundsError> {
+    let transformed = transform_bounds(bounds, bounds_epsg, frame.geo.epsg)
+        .map_err(|error| BoundsError::Invalid(error.to_string()))?;
+    snapped_block(transformed, frame)
+}
+
+/// The output grid a bounded run publishes for one source grid: `native` with
+/// `native_shape` (rows, cols) at input posting, multilooked by `strides` and
+/// cropped to `bounds` (in `bounds_epsg`). Lets a caller build rasters on the
+/// published grid (a water mask) before any run exists.
+///
+/// # Errors
+/// The [`plan_bounds`] errors for a grid it would refuse.
+pub fn bounded_output_grid(
+    native: GeoInfo,
+    native_shape: (usize, usize),
+    strides: dolphin_core::Strides,
+    bounds: (f64, f64, f64, f64),
+    bounds_epsg: u32,
+) -> Result<FrameGrid, BoundsError> {
+    let gt = native.geotransform;
+    let burst = BurstGeo {
+        geo: GeoInfo {
+            epsg: native.epsg,
+            geotransform: [
+                gt[0],
+                gt[1] * strides.x as f64,
+                0.0,
+                gt[3],
+                0.0,
+                gt[5] * strides.y as f64,
+            ],
+        },
+        rows: native_shape.0 / strides.y,
+        cols: native_shape.1 / strides.x,
+    };
+    let frame = frame_grid(std::slice::from_ref(&burst))
+        .map_err(|error| BoundsError::InconsistentGrid(error.to_string()))?;
+    validate_frame(&frame)?;
+    let target = target_block(&frame, bounds, bounds_epsg)?;
+    let (left, _, _, top) = block_bounds(&frame, target);
+    Ok(FrameGrid {
+        geo: GeoInfo {
+            epsg: frame.geo.epsg,
+            geotransform: [left, frame.geo.geotransform[1], 0.0, top, 0.0, frame.geo.geotransform[5]],
+        },
+        rows: target.height(),
+        cols: target.width(),
+    })
 }
 
 fn native_window_bounds(
@@ -506,6 +561,29 @@ mod tests {
         cfg.phase_linking.half_window = HalfWindow { y: 2, x: 4 };
         cfg.phase_linking.ministack_size = 5;
         cfg
+    }
+
+    #[test]
+    fn bounded_output_grid_is_the_grid_plan_bounds_publishes() {
+        let strides = Strides { y: 3, x: 6 };
+        let mut cfg = config(strides);
+        let bounds = (1_125.0, 710.0, 1_595.0, 1_615.0);
+        cfg.output_options.bounds = Some(bounds);
+        let source = burst(1_000.0, 120, strides);
+        let plan = plan_bounds(&cfg, std::slice::from_ref(&source), 5)
+            .unwrap()
+            .unwrap();
+        let native = GeoInfo {
+            epsg: 32611,
+            geotransform: [1_000.0, 30.0, 0.0, 2_000.0, 0.0, -30.0],
+        };
+        let grid = bounded_output_grid(native, (60, 120), strides, bounds, 32611).unwrap();
+        let gt = grid.geo.geotransform;
+        assert_eq!(
+            [gt[0], gt[3] + grid.rows as f64 * gt[5], gt[0] + grid.cols as f64 * gt[1], gt[3]],
+            plan.provenance.actual_output_bounds
+        );
+        assert_eq!((gt[1], gt[5]), (180.0, -90.0));
     }
 
     #[test]
