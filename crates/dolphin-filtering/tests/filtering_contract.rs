@@ -133,3 +133,42 @@ fn goldstein_matches_upstream_pr680() {
         }
     }
 }
+
+#[test]
+fn weighted_lowpass_keeps_a_constant_and_averages_down_its_noise() {
+    let values = ndarray::Array2::from_elem((200, 200), 3.0);
+    let sigma = ndarray::Array2::from_elem((200, 200), 2.0);
+    let (estimate, spread) = dolphin_filtering::weighted_gaussian_lowpass(
+        values.view(),
+        sigma.view(),
+        400.0,
+        [80.0, 80.0],
+        0.1,
+    )
+    .unwrap();
+    assert!((estimate[(100, 100)] - 3.0).abs() < 1e-9);
+    // Interior: σ̂ = σ·√(Σk²) = 2 / √(4π·5·5).
+    let expected = 2.0 / (4.0 * std::f64::consts::PI * 25.0).sqrt();
+    assert!(
+        (spread[(100, 100)] / expected - 1.0).abs() < 1e-3,
+        "{}",
+        spread[(100, 100)]
+    );
+}
+
+#[test]
+fn weighted_lowpass_trusts_the_precise_pixels() {
+    let mut values = ndarray::Array2::from_elem((60, 60), 0.0);
+    let mut sigma = ndarray::Array2::from_elem((60, 60), 1.0);
+    values.slice_mut(ndarray::s![.., 30..]).fill(10.0);
+    sigma.slice_mut(ndarray::s![.., 30..]).fill(100.0);
+    let (estimate, _) = dolphin_filtering::weighted_gaussian_lowpass(
+        values.view(),
+        sigma.view(),
+        300.0,
+        [100.0, 100.0],
+        0.1,
+    )
+    .unwrap();
+    assert!(estimate[(30, 31)] < 0.1, "{}", estimate[(30, 31)]);
+}
