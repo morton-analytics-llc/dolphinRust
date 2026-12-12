@@ -96,12 +96,26 @@ struct Summary {
     method: &'static str,
     center_frequency_a_hz: f64,
     lowpass_wavelength_m: f64,
+    filter_sigma_m: f64,
     pairs: Vec<PairSummary>,
     dates: Vec<DateSummary>,
+    /// Median over the output grid of the rate σ the screens add (mm/yr).
+    velocity_sigma_mm_yr_median: Option<f64>,
+}
+
+/// The per-date delay and the one-sigma it adds to the linear rate.
+pub(crate) struct SplitSpectrumDelay {
+    /// Apparent LOS metres `(n_dates, rows, cols)`, zero on date 0.
+    pub(crate) delay: Array3<f64>,
+    /// One-sigma (rad/yr in the run's phase units) the screens' estimation error adds
+    /// to an OLS rate over the post-gauge dates; NaN where unsolved.
+    pub(crate) velocity_sigma_rad_yr: Array2<f64>,
 }
 
 /// The per-date split-spectrum ionospheric delay on the output grid, apparent LOS
-/// metres `(n_dates, rows, cols)`, zero on date 0.
+/// metres `(n_dates, rows, cols)`, zero on date 0, and the rate σ its estimation error
+/// adds: each pair's σ (from [`crate::pairs`]) is propagated through the least-squares
+/// pair-to-date operator and the OLS rate over the post-gauge dates.
 ///
 /// `date_files` and `acquisition_utc` are the run's acquisitions in date order,
 /// `pairs` its interferogram network, `geo`/`shape` its output grid and
@@ -121,14 +135,14 @@ pub(crate) fn split_spectrum_delay(
     geo: GeoInfo,
     shape: (usize, usize),
     wavelength_m: f64,
-) -> Result<Array3<f64>> {
+) -> Result<SplitSpectrumDelay> {
     ensure!(
         date_files.len() == acquisition_utc.len(),
         "split-spectrum ionosphere: {} files but {} acquisition times",
         date_files.len(),
         acquisition_utc.len()
     );
-    let mut pairs_cfg = pairs_config(cfg, options, date_files, acquisition_utc)?;
+    let mut pairs_cfg = pairs_config(cfg, date_files, acquisition_utc)?;
     let side_subdataset = side_band_subdataset(&pairs_cfg.subdataset)?;
     require_side_band(&pairs_cfg, &side_subdataset)?;
     pairs_cfg.strides = band_looks(&pairs_cfg, &side_subdataset)?;
@@ -151,13 +165,13 @@ pub(crate) fn split_spectrum_delay(
         .with_context(|| format!("creating {}", pairs_cfg.work_directory.display()))?;
     let mut summaries = Vec::with_capacity(pairs.len());
     let mut screens = Vec::with_capacity(pairs.len());
+    let mut sigmas = Vec::with_capacity(pairs.len());
     for &(reference, secondary) in pairs {
         let pair = planned(&pairs_cfg.acquisitions, reference, secondary);
-        let estimate = pair_ionosphere(&pairs_cfg, &grid, options.lowpass_wavelength_m, &pair)
-            .with_context(|| format!("split-spectrum pair ({reference}, {secondary})"))?
-            .ionosphere;
+        let estimate = pair_ionosphere(&pairs_cfg, &grid, &pair)
+            .with_context(|| format!("split-spectrum pair ({reference}, {secondary})"))?;
         let (filled, summary) = fill_pair(
-            &estimate,
+            &estimate.ionosphere,
             [
                 grid.geo.geotransform[5].abs(),
                 grid.geo.geotransform[1].abs(),
@@ -173,30 +187,99 @@ pub(crate) fn split_spectrum_delay(
             std_rad = summary.std_rad,
             "pair ionosphere"
         );
+        // A filled pixel is as uncertain as the pair's own spatial spread.
+        let spread = summary.std_rad.unwrap_or(f64::NAN);
+        let sigma = Zip::from(&estimate.ionosphere_sigma)
+            .and(&estimate.ionosphere)
+            .map_collect(|&sd, &value| match value.is_finite() && sd.is_finite() {
+                true => sd,
+                false => spread,
+            });
         summaries.push(summary);
         screens.push(filled);
+        sigmas.push(sigma);
     }
     std::fs::remove_dir_all(&pairs_cfg.work_directory)
         .with_context(|| format!("removing {}", pairs_cfg.work_directory.display()))?;
     let per_date = invert_screens(pairs, &screens, date_files.len())?;
     let (delay, dates) = to_output_delay(&per_date, grid.geo, geo, shape, wavelength_m);
+    let rate_sigma = rate_sigma(pairs, &sigmas, acquisition_utc)?;
+    let velocity_sigma_rad_yr =
+        resample_bilinear(rate_sigma.view(), grid.geo.geotransform, geo.geotransform, shape);
+    let mm_per_rad = wavelength_m / (4.0 * std::f64::consts::PI) * 1000.0;
+    let mut finite_sigma: Vec<f64> = velocity_sigma_rad_yr
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|v| v * mm_per_rad)
+        .collect();
     write_summary(
         &cfg.work_directory,
         &Summary {
             method: "split_spectrum_main_side_band",
             center_frequency_a_hz: center_frequency_hz,
             lowpass_wavelength_m: options.lowpass_wavelength_m,
+            filter_sigma_m: dolphin_corrections::IONOSPHERE_FILTER_SIGMA_M,
             pairs: summaries,
             dates,
+            velocity_sigma_mm_yr_median: median(&mut finite_sigma),
         },
     )?;
-    Ok(delay)
+    Ok(SplitSpectrumDelay {
+        delay,
+        velocity_sigma_rad_yr,
+    })
+}
+
+/// Per pixel, the σ (rad/yr) the pair screens' errors (`sigmas`, independent across
+/// pairs) add to an OLS rate with intercept over the post-gauge dates:
+/// `σ² = Σ_p b_p²·σ_p²`, `b = Pᵀ·a`, with `P` the least-squares pair-to-date operator of
+/// [`invert_screens`] (date 0 the gauge) and `a` the OLS slope weights in years.
+fn rate_sigma(
+    pairs: &[(usize, usize)],
+    sigmas: &[Array2<f64>],
+    acquisition_utc: &[DateTime<Utc>],
+) -> Result<Array2<f64>> {
+    let incidence = get_incidence_matrix(pairs);
+    let n = pairs.len();
+    let mut identity = Array3::<f64>::zeros((n, 1, n));
+    for p in 0..n {
+        identity[(p, 0, p)] = 1.0;
+    }
+    // Columns of P, through the same estimator the screens are solved with.
+    let operator = invert_stack(incidence.view(), identity.view(), None);
+    let years: Vec<f64> = acquisition_utc[1..]
+        .iter()
+        .map(|t| (*t - acquisition_utc[0]).num_seconds() as f64 / (365.25 * 86_400.0))
+        .collect();
+    ensure!(
+        years.len() == operator.dim().0 && years.len() >= 2,
+        "rate σ needs at least two post-gauge dates"
+    );
+    let mean = years.iter().sum::<f64>() / years.len() as f64;
+    let spread: f64 = years.iter().map(|t| (t - mean).powi(2)).sum();
+    let slope: Vec<f64> = years.iter().map(|t| (t - mean) / spread).collect();
+    let b: Vec<f64> = (0..n)
+        .map(|p| {
+            slope
+                .iter()
+                .enumerate()
+                .map(|(d, a)| a * operator[(d, 0, p)])
+                .sum()
+        })
+        .collect();
+    let shape = sigmas.first().context("no interferogram pairs")?.dim();
+    Ok(Array2::from_shape_fn(shape, |at| {
+        b.iter()
+            .zip(sigmas)
+            .map(|(b, sigma)| (b * sigma[at]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }))
 }
 
 /// A `dolphin pairs` interferogram config over the run's acquisitions.
 fn pairs_config(
     cfg: &DisplacementWorkflow,
-    options: &SplitSpectrumIonosphere,
     date_files: &[PathBuf],
     acquisition_utc: &[DateTime<Utc>],
 ) -> Result<PairsConfig> {
@@ -230,7 +313,6 @@ fn pairs_config(
         bounds: None,
         nisar_geometry_group: None,
         nisar_ellipsoidal_dem_file: None,
-        ionosphere_lowpass_wavelength_m: Some(options.lowpass_wavelength_m),
     })
 }
 

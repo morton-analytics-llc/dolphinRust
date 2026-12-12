@@ -3806,6 +3806,7 @@ fn emit_actual_production_fixture(
                 los_geometry: None,
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
             },
         )?,
         unwrap_branch_digest: unwrap_branch_digest(

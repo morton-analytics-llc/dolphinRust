@@ -1396,7 +1396,7 @@ fn correct_and_reference(
         )?
     };
     if let Some(split) = &cfg.correction_options.split_spectrum_ionosphere {
-        corrections.ionosphere = Some(subtract_split_spectrum_ionosphere(
+        let estimate = subtract_split_spectrum_ionosphere(
             cfg,
             split,
             displacement,
@@ -1404,7 +1404,9 @@ fn correct_and_reference(
             &options.acquisition_utc,
             pairs,
             geo,
-        )?);
+        )?;
+        corrections.ionosphere = Some(estimate.delay);
+        corrections.ionosphere_velocity_sigma = Some(estimate.velocity_sigma_rad_yr);
     }
     if cfg.correction_options.nonlinear_ramp {
         let (days, temporal_coherence) = ramp_fit.context(
@@ -1424,7 +1426,7 @@ fn correct_and_reference(
 
 /// Estimate the NISAR split-spectrum ionosphere on the run's network
 /// ([`crate::ionosphere_screens`]) and subtract it from the inverted series. Returns
-/// the per-date delay (apparent LOS metres) for output.
+/// the per-date delay (apparent LOS metres) for output and the rate σ it adds.
 fn subtract_split_spectrum_ionosphere(
     cfg: &DisplacementWorkflow,
     split: &dolphin_core::config::SplitSpectrumIonosphere,
@@ -1433,7 +1435,7 @@ fn subtract_split_spectrum_ionosphere(
     acquisition_utc: &[chrono::DateTime<chrono::Utc>],
     pairs: &[(usize, usize)],
     geo: GeoInfo,
-) -> Result<Array3<f64>> {
+) -> Result<crate::ionosphere_screens::SplitSpectrumDelay> {
     let wavelength = cfg
         .input_options
         .wavelength
@@ -1462,7 +1464,7 @@ fn subtract_split_spectrum_ionosphere(
             wavelength,
         )
     })?;
-    dolphin_corrections::subtract_delay(displacement, delay.view(), wavelength)?;
+    dolphin_corrections::subtract_delay(displacement, delay.delay.view(), wavelength)?;
     Ok(delay)
 }
 
@@ -1629,10 +1631,19 @@ fn scale_outputs(cfg: &DisplacementWorkflow, spatial: &SpatialProducts) -> Scale
             .timeseries_residual_rad
             .as_ref()
             .map(|v| v.mapv(|value| value * phase_to_disp.abs())),
-        velocity_sigma: spatial
-            .velocity_sigma_rad
-            .as_ref()
-            .map(|v| v.mapv(|value| value * phase_to_disp.abs())),
+        // The split-spectrum screens' estimation error adds in quadrature.
+        velocity_sigma: spatial.velocity_sigma_rad.as_ref().map(|v| {
+            let total = match &spatial.corrections.ionosphere_velocity_sigma {
+                Some(iono) => ndarray::Zip::from(v)
+                    .and(iono)
+                    .map_collect(|&fit, &added| match added.is_finite() {
+                        true => fit.hypot(added),
+                        false => fit,
+                    }),
+                None => v.clone(),
+            };
+            total.mapv(|value| value * phase_to_disp.abs())
+        }),
         seasonal_amplitude: scaled_terms.seasonal_amplitude_rad,
         step_magnitude: scaled_terms.step_magnitude_rad,
         relaxation_amplitude: scaled_terms.relaxation_amplitude_rad,
@@ -2792,6 +2803,9 @@ impl SpatialProducts {
         // of this mask, so masking its layers would erase why a pixel was dropped.
         if let Some(layer) = self.corrections.ionosphere.as_mut() {
             mask3_f64(layer, mask);
+        }
+        if let Some(layer) = self.corrections.ionosphere_velocity_sigma.as_mut() {
+            mask2_f64(layer, mask);
         }
         if let Some(layer) = self.corrections.troposphere.as_mut() {
             mask3_f64(layer, mask);
@@ -4333,6 +4347,10 @@ fn trim_corrections(corrections: &mut CorrectionLayers, block: BlockIndices) {
         .ionosphere
         .take()
         .map(|layer| trim3(&layer, block));
+    corrections.ionosphere_velocity_sigma = corrections
+        .ionosphere_velocity_sigma
+        .take()
+        .map(|layer| layer.slice(s![block.rows(), block.cols()]).to_owned());
     corrections.troposphere = corrections
         .troposphere
         .take()
@@ -7136,6 +7154,7 @@ mod tests {
             troposphere: Some(values),
             solid_earth_tide: None,
             plate_motion: None,
+            ionosphere_velocity_sigma: None,
             los_geometry: Some(geometry),
         };
         let target = BlockIndices {
@@ -7209,6 +7228,7 @@ mod tests {
                 troposphere: Some(Array3::from_elem((2, 2, 2), 1.0)),
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
                 los_geometry: Some(LosGeometry {
                     east: Array2::from_elem((2, 2), 1.0),
                     north: Array2::from_elem((2, 2), 1.0),
@@ -7367,6 +7387,7 @@ mod tests {
                 troposphere: None,
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
                 los_geometry: None,
             },
             geotransform: [0.0, 30.0, 0.0, 180.0, 0.0, -30.0],
@@ -7437,6 +7458,7 @@ mod tests {
                 troposphere: None,
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
                 los_geometry: None,
             },
             geotransform: [0.0, 30.0, 0.0, 120.0, 0.0, -30.0],
@@ -7662,6 +7684,7 @@ mod tests {
                     troposphere: None,
                     solid_earth_tide: None,
                     plate_motion: None,
+                    ionosphere_velocity_sigma: None,
                     los_geometry: None,
                 })
             },
@@ -8555,6 +8578,7 @@ mod tests {
                 troposphere: None,
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
                 los_geometry: None,
             },
             geotransform: [0.0, 30.0, 0.0, 60.0, 0.0, -30.0],
@@ -8636,6 +8660,7 @@ mod tests {
                 troposphere: None,
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
                 los_geometry: Some(LosGeometry {
                     east,
                     north: Array2::zeros((4, 4)),
@@ -9926,6 +9951,7 @@ mod tests {
                 troposphere: None,
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
                 los_geometry: None,
             },
             geotransform: [0.0, 30.0, 0.0, 60.0, 0.0, -30.0],
@@ -11160,6 +11186,7 @@ mod tests {
                 troposphere: None,
                 solid_earth_tide: None,
                 plate_motion: None,
+                ionosphere_velocity_sigma: None,
                 los_geometry: None,
             },
             geotransform: [0.0, 30.0, 0.0, 120.0, 0.0, -30.0],

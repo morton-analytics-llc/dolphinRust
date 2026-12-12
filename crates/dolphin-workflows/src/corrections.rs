@@ -47,6 +47,9 @@ pub struct CorrectionLayers {
     /// Rigid-plate-motion equivalent range delay, present when
     /// `correction_options.plate_motion_model` is set.
     pub plate_motion: Option<Array3<f64>>,
+    /// One-sigma (rad/yr) the split-spectrum ionosphere's estimation error adds to the
+    /// linear rate, present with a NISAR split-spectrum correction.
+    pub ionosphere_velocity_sigma: Option<Array2<f64>>,
 }
 
 /// Build and subtract the configured corrections from `disp_rad` in place.
@@ -83,6 +86,7 @@ pub fn apply_corrections(
             troposphere: None,
             solid_earth_tide: None,
             plate_motion: None,
+            ionosphere_velocity_sigma: None,
             los_geometry,
         });
     }
@@ -121,6 +125,7 @@ pub fn apply_corrections(
         troposphere,
         solid_earth_tide,
         plate_motion,
+        ionosphere_velocity_sigma: None,
         los_geometry,
     })
 }
@@ -151,6 +156,7 @@ pub(crate) fn apply_corrections_with_ownership(
         troposphere: None,
         solid_earth_tide: None,
         plate_motion: None,
+        ionosphere_velocity_sigma: None,
         los_geometry,
     };
     for (owner, options, files) in groups {

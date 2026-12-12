@@ -8,12 +8,14 @@
 //! of the full-stack estimate because the normalization only involves `i` and `j`.
 //!
 //! `mode: interferogram` (NISAR GSLC only) forms the `frequencyA` (main band) and
-//! `frequencyB` (side band) interferograms `ref · conj(sec)`, multilooks A onto the B grid,
-//! unwraps both with SNAPHU, aligns B's integer cycles to A within each A connected
-//! component ([`align_side_band_cycles`]) and then per pixel
-//! ([`correct_side_band_cycle_slips`], for B slips inside a component), estimates the ionosphere in the A
-//! interferogram by split-spectrum ([`dolphin_corrections::split_spectrum`]), low-pass
-//! filters it within each component and subtracts it from A. Per pair it writes `unwrapped` (A), `ionosphere`, `corrected`
+//! `frequencyB` (side band) interferograms `ref · conj(sec)`, multilooks A onto the B grid
+//! and unwraps it with SNAPHU. The ionosphere in the A interferogram follows the NISAR
+//! ATBD §5.11.1 main/side-band method as ISCE3 implements it (see
+//! `split_spectrum_ionosphere`): both bands multilooked to 80 m and unwrapped, B aligned to
+//! A's cycles per A component, a 0.5 coherence mask on both bands, an inverse-variance
+//! weighted Gaussian filter, integer unwrapping-error correction against the filtered
+//! components, then interpolation back to the B grid. It is subtracted from A. Per pair it
+//! writes `unwrapped` (A), `ionosphere`, `corrected`
 //! (`unwrapped − ionosphere`), `coherence` (A, `half_window` with strides equal to the
 //! A→B looks) and `connected_components` (A); once per run it writes `los_enu.tif`. A
 //! product without `frequencyB` is refused with [`PairsError::MissingFrequencyB`].
@@ -43,8 +45,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use dolphin_core::config::{DisplacementWorkflow, InputType};
 use dolphin_core::{BlockIndices, Cf32, Cf64, HalfWindow, Strides};
 use dolphin_corrections::split_spectrum::{
-    align_side_band_cycles, correct_side_band_cycle_slips, estimate_ionosphere, lowpass_ionosphere,
-    BandPhase, ComponentCycles,
+    align_side_band_cycles, correct_band_cycles, estimate_ionosphere, split_spectrum_sigma,
+    weighted_lowpass_ionosphere, BandPhase, ComponentCycles, IONOSPHERE_COHERENCE_THRESHOLD,
+    IONOSPHERE_POSTING_M,
 };
 use dolphin_io::geometry::read_nisar_los_layers_for_grid;
 use dolphin_io::nisar::{read_nisar_band_metadata, NisarBandMetadata};
@@ -78,10 +81,6 @@ pub const LOS_ENU_FILENAME: &str = "los_enu.tif";
 
 /// `IONOSPHERE_METHOD` tag value.
 const IONOSPHERE_METHOD: &str = "split_spectrum_main_side_band";
-
-/// Half-width (m) of the window whose median assigns per-pixel side-band cycle slips;
-/// converted to pixels per axis from the output grid spacing (at least one pixel).
-const SLIP_MEDIAN_HALF_WIDTH_M: f64 = 100.0;
 
 /// `PHASE_SIGN` tag value: the `tests/sign_convention.rs` interferogram order.
 const PHASE_SIGN: &str = "reference_times_conj_secondary";
@@ -145,10 +144,6 @@ pub struct PairsConfig {
     /// interpolate the LOS cube.
     #[serde(default)]
     pub nisar_ellipsoidal_dem_file: Option<PathBuf>,
-    /// Interferogram mode: low-pass cutoff wavelength (m) applied to the
-    /// split-spectrum ionosphere estimate.
-    #[serde(default)]
-    pub ionosphere_lowpass_wavelength_m: Option<f64>,
 }
 
 impl PairsConfig {
@@ -268,8 +263,8 @@ pub struct SideBandCycleAlignment {
     pub k: i64,
     /// Pixels with both bands valid, over which `k` was estimated.
     pub pixel_count: usize,
-    /// Pixels then shifted by a further whole number of cycles for a side-band slip
-    /// inside the component ([`correct_side_band_cycle_slips`]).
+    /// Ionosphere-grid pixels of the pair whose integer unwrapping errors were then
+    /// corrected against the filtered components ([`correct_band_cycles`]).
     pub cycle_slip_pixel_count: usize,
 }
 
@@ -695,7 +690,6 @@ fn write_pair_layer(
 struct InterferogramSettings<'a> {
     geometry_group: &'a str,
     dem: &'a Path,
-    lowpass_wavelength_m: f64,
 }
 
 /// The NISAR main/side-band read windows, the A→B looks and the output (B) grid.
@@ -728,6 +722,8 @@ pub(crate) struct PairIonosphere {
     /// `ref · conj(sec)`); NaN outside every frequencyA connected component and where
     /// the low-pass has too little support.
     pub(crate) ionosphere: Array2<f64>,
+    /// One-sigma of `ionosphere` (rad).
+    pub(crate) ionosphere_sigma: Array2<f64>,
     coherence: Array2<f32>,
     components: Array2<f32>,
     alignment: Vec<SideBandCycleAlignment>,
@@ -751,7 +747,7 @@ fn run_interferogram(cfg: &PairsConfig, planned: &[PlannedPair]) -> Result<Pairs
     create_work_directory(cfg)?;
     let pairs = planned
         .iter()
-        .map(|pair| write_interferogram_pair(cfg, &grid, &settings, pair))
+        .map(|pair| write_interferogram_pair(cfg, &grid, pair))
         .collect::<Result<Vec<_>>>()?;
     let los_enu = write_los_enu(cfg, &grid, &settings)?;
     Ok(PairsIndex {
@@ -770,17 +766,9 @@ fn interferogram_settings(cfg: &PairsConfig) -> Result<InterferogramSettings<'_>
         .nisar_ellipsoidal_dem_file
         .as_deref()
         .context("interferogram mode requires nisar_ellipsoidal_dem_file for los_enu.tif")?;
-    let lowpass_wavelength_m = cfg
-        .ionosphere_lowpass_wavelength_m
-        .context("interferogram mode requires ionosphere_lowpass_wavelength_m")?;
-    ensure!(
-        lowpass_wavelength_m.is_finite() && lowpass_wavelength_m > 0.0,
-        "ionosphere_lowpass_wavelength_m must be finite and positive"
-    );
     Ok(InterferogramSettings {
         geometry_group,
         dem,
-        lowpass_wavelength_m,
     })
 }
 
@@ -1015,7 +1003,6 @@ fn bounds_window(
 fn write_interferogram_pair(
     cfg: &PairsConfig,
     grid: &DualBandGrid,
-    settings: &InterferogramSettings,
     pair: &PlannedPair,
 ) -> Result<PairRecord> {
     let PairIonosphere {
@@ -1024,7 +1011,8 @@ fn write_interferogram_pair(
         coherence,
         components,
         alignment,
-    } = pair_ionosphere(cfg, grid, settings.lowpass_wavelength_m, pair)?;
+        ..
+    } = pair_ionosphere(cfg, grid, pair)?;
     let mut record = pair_record(cfg, pair);
     let layers = PairLayers {
         unwrapped: main_unwrapped.mapv(|value| value as f32),
@@ -1037,13 +1025,11 @@ fn write_interferogram_pair(
     Ok(record)
 }
 
-/// Form, unwrap and split-spectrum one pair: the frequencyA and frequencyB
-/// interferograms `ref · conj(sec)` on the frequencyB grid, SNAPHU on both, side-band
-/// cycle alignment and slip correction, then the low-passed ionosphere.
+/// One pair's main-band products on the frequencyB grid (`dolphin pairs` layers), and
+/// its split-spectrum ionosphere and σ from [`split_spectrum_ionosphere`].
 pub(crate) fn pair_ionosphere(
     cfg: &PairsConfig,
     grid: &DualBandGrid,
-    lowpass_wavelength_m: f64,
     pair: &PlannedPair,
 ) -> Result<PairIonosphere> {
     let main = read_pair_stack(
@@ -1072,23 +1058,18 @@ pub(crate) fn pair_ionosphere(
     let main_ifg = multilook_interferogram(main.view(), grid.looks);
     let (main_unwrapped, components) =
         unwrap_band(&main_ifg, &coherence, &nodata, &scratch.join("frequencyA"))?;
-    let side_ifg = multilook_interferogram(side.view(), SINGLE_LOOK);
-    let (side_unwrapped, _) =
-        unwrap_band(&side_ifg, &coherence, &nodata, &scratch.join("frequencyB"))?;
+    let estimate = split_spectrum_ionosphere(grid, main.view(), side.view(), &scratch)?;
     std::fs::remove_dir_all(&scratch).with_context(|| format!("removing {}", scratch.display()))?;
-    let (ionosphere, alignment) = split_spectrum_ionosphere(
-        grid,
-        lowpass_wavelength_m,
-        &main_unwrapped,
-        &side_unwrapped,
-        &components,
-    )?;
+    // Outside every written frequencyA component the unwrapped phase is unreliable, so
+    // neither the ionosphere nor its correction is defined there.
+    let outside = components.mapv(|label| !(label.is_finite() && label != 0.0));
     Ok(PairIonosphere {
         main_unwrapped,
-        ionosphere,
+        ionosphere: masked(&estimate.ionosphere, &outside, f64::NAN),
+        ionosphere_sigma: masked(&estimate.sigma, &outside, f64::NAN),
         coherence,
         components,
-        alignment,
+        alignment: estimate.alignment,
     })
 }
 
@@ -1160,62 +1141,121 @@ fn unwrap_band(
     Ok((unwrapped, components))
 }
 
-/// Low-passed split-spectrum ionosphere in the main-band interferogram (radians), with
-/// the side band first aligned to the main band's cycles per main-band component, then
-/// cleared of whole-cycle slips per pixel inside each component, and the low-pass
-/// applied within each component. Pixels outside every component (SNAPHU
-/// label 0) are NaN: their unwrapping is unreliable and no single offset holds there.
-/// Components come from the main band: it is the written `connected_components` layer
-/// and, multilooked from the wider band, the better-unwrapped of the two.
+/// A pair's split-spectrum ionosphere on the frequencyB grid.
+struct SplitSpectrumEstimate {
+    /// Ionospheric phase in the frequencyA interferogram (rad, `ref · conj(sec)`).
+    ionosphere: Array2<f64>,
+    /// Its one-sigma (rad) after filtering.
+    sigma: Array2<f64>,
+    alignment: Vec<SideBandCycleAlignment>,
+}
+
+/// Split-spectrum ionosphere by the NISAR ATBD §5.11.1 main/side-band method as
+/// ISCE3 implements it (`ionosphere_phase_correction`, `main_side_band`):
+///
+/// 1. both bands are multilooked to [`IONOSPHERE_POSTING_M`] and their coherence
+///    taken from the same looks; each is unwrapped with SNAPHU;
+/// 2. frequencyB is aligned to frequencyA's cycles per frequencyA component
+///    ([`align_side_band_cycles`], the bridging step);
+/// 3. pixels with either coherence ≤ [`IONOSPHERE_COHERENCE_THRESHOLD`] are masked, and
+///    each remaining pixel gets the σ of [`split_spectrum_sigma`];
+/// 4. the dispersive and non-dispersive phases are filtered by the inverse-variance
+///    weighted Gaussian ([`weighted_lowpass_ionosphere`], σ =
+///    [`dolphin_corrections::IONOSPHERE_FILTER_SIGMA_M`]) within each component, the
+///    integer unwrapping errors of both bands are corrected against them
+///    ([`correct_band_cycles`]), and the dispersive phase is recomputed and refiltered;
+/// 5. the result and its σ are interpolated bilinearly onto the frequencyB grid.
 fn split_spectrum_ionosphere(
     grid: &DualBandGrid,
-    lowpass_wavelength_m: f64,
-    main_unwrapped: &Array2<f64>,
-    side_unwrapped: &Array2<f64>,
-    components: &Array2<f32>,
-) -> Result<(Array2<f64>, Vec<SideBandCycleAlignment>)> {
-    // Nodata labels are NaN and cast to 0; both are outside every component.
-    let labels = components.mapv(|label| label as u32);
-    let (main_in_component, side_in_component) = (
-        in_component(main_unwrapped, &labels),
-        in_component(side_unwrapped, &labels),
-    );
-    let main = BandPhase {
-        unwrapped_phase: main_in_component.view(),
-        center_frequency_hz: grid.main_band.center_frequency_hz,
-    };
-    let side = BandPhase {
-        unwrapped_phase: side_in_component.view(),
-        center_frequency_hz: grid.side_band.center_frequency_hz,
-    };
-    let aligned = align_side_band_cycles(&main, &side, labels.view())
-        .context("aligning frequencyB cycles to frequencyA")?;
+    main: ArrayView3<Cf64>,
+    side: ArrayView3<Cf64>,
+    scratch: &Path,
+) -> Result<SplitSpectrumEstimate> {
     let gt = grid.geo.geotransform;
-    let pixel_spacing_m = [gt[5].abs(), gt[1].abs()];
-    let half_window = pixel_spacing_m
-        .map(|spacing| ((SLIP_MEDIAN_HALF_WIDTH_M / spacing).round() as usize).max(1));
-    let slip_free = correct_side_band_cycle_slips(
-        &main,
+    let side_spacing = [gt[5].abs(), gt[1].abs()];
+    let extra = Strides {
+        y: ((IONOSPHERE_POSTING_M / side_spacing[0]).round() as usize).max(1),
+        x: ((IONOSPHERE_POSTING_M / side_spacing[1]).round() as usize).max(1),
+    };
+    let main_looks = Strides {
+        y: grid.looks.y * extra.y,
+        x: grid.looks.x * extra.x,
+    };
+    let iono_spacing = [
+        side_spacing[0] * extra.y as f64,
+        side_spacing[1] * extra.x as f64,
+    ];
+    let nodata = Zip::from(&nodata_mask(main, main_looks))
+        .and(&nodata_mask(side, extra))
+        .map_collect(|&a, &b| a || b);
+    let (main_ifg, main_coherence) = multilook_with_coherence(main, main_looks);
+    let (side_ifg, side_coherence) = multilook_with_coherence(side, extra);
+    let (mut phi_a, components) = unwrap_band(
+        &main_ifg,
+        &main_coherence,
+        &nodata,
+        &scratch.join("ionosphereA"),
+    )?;
+    let (phi_b, _) = unwrap_band(
+        &side_ifg,
+        &side_coherence,
+        &nodata,
+        &scratch.join("ionosphereB"),
+    )?;
+    let labels = components.mapv(|label| label as u32);
+    let (f_a, f_b) = (
+        grid.main_band.center_frequency_hz,
+        grid.side_band.center_frequency_hz,
+    );
+    let aligned = align_side_band_cycles(
         &BandPhase {
-            unwrapped_phase: aligned.unwrapped_phase.view(),
-            ..side
+            unwrapped_phase: in_component(&phi_a, &labels).view(),
+            center_frequency_hz: f_a,
+        },
+        &BandPhase {
+            unwrapped_phase: in_component(&phi_b, &labels).view(),
+            center_frequency_hz: f_b,
         },
         labels.view(),
-        half_window,
     )
-    .context("correcting frequencyB cycle slips")?;
-    let side = BandPhase {
-        unwrapped_phase: slip_free.unwrapped_phase.view(),
-        ..side
+    .context("aligning frequencyB cycles to frequencyA")?;
+    let mut phi_b = aligned.unwrapped_phase;
+    let sigma = masked_sigma(
+        (&main_coherence, main_looks),
+        (&side_coherence, extra),
+        (f_a, f_b),
+    );
+    let dispersive = |a: &Array2<f64>, b: &Array2<f64>| -> Result<Array2<f64>> {
+        estimate_ionosphere(
+            &BandPhase {
+                unwrapped_phase: a.view(),
+                center_frequency_hz: f_a,
+            },
+            Some(&BandPhase {
+                unwrapped_phase: b.view(),
+                center_frequency_hz: f_b,
+            }),
+        )
+        .context("split-spectrum ionosphere")
     };
-    let raw = estimate_ionosphere(&main, Some(&side)).context("split-spectrum ionosphere")?;
-    let lowpassed = lowpass_ionosphere(
-        raw.view(),
-        labels.view(),
-        lowpass_wavelength_m,
-        pixel_spacing_m,
+    let filter = |values: &Array2<f64>| {
+        weighted_lowpass_ionosphere(values.view(), sigma.view(), labels.view(), iono_spacing)
+            .context("filtering the ionosphere")
+    };
+    let raw = dispersive(&phi_a, &phi_b)?;
+    let (iono_hat, _) = filter(&raw)?;
+    let (nondispersive_hat, _) = filter(&(&phi_a - &raw))?;
+    let corrected = correct_band_cycles(
+        &mut phi_a,
+        &mut phi_b,
+        nondispersive_hat.view(),
+        iono_hat.view(),
+        f_a,
+        f_b,
     )
-    .context("low-pass filtering the ionosphere")?;
+    .context("correcting unwrapping errors")?;
+    let (ionosphere, ionosphere_sigma) = filter(&dispersive(&phi_a, &phi_b)?)?;
+    let shape = (grid.side_source.height(), grid.side_source.width());
     let alignment = aligned
         .components
         .iter()
@@ -1223,14 +1263,107 @@ fn split_spectrum_ionosphere(
             component: entry.component,
             k: entry.k,
             pixel_count: entry.pixel_count,
-            cycle_slip_pixel_count: slip_free
-                .corrected_pixels
-                .get(&entry.component)
-                .copied()
-                .unwrap_or(0),
+            cycle_slip_pixel_count: corrected,
         })
         .collect();
-    Ok((lowpassed, alignment))
+    Ok(SplitSpectrumEstimate {
+        ionosphere: upsample_bilinear(&ionosphere, extra, shape),
+        sigma: upsample_bilinear(&ionosphere_sigma, extra, shape),
+        alignment,
+    })
+}
+
+/// Per-pixel σ of the split-spectrum ionosphere ([`split_spectrum_sigma`]), NaN (no
+/// weight) where either band's coherence is at or below
+/// [`IONOSPHERE_COHERENCE_THRESHOLD`].
+fn masked_sigma(
+    (main_coherence, main_looks): (&Array2<f32>, Strides),
+    (side_coherence, side_looks): (&Array2<f32>, Strides),
+    (f_a, f_b): (f64, f64),
+) -> Array2<f64> {
+    let (looks_a, looks_b) = (
+        (main_looks.y * main_looks.x) as f64,
+        (side_looks.y * side_looks.x) as f64,
+    );
+    Zip::from(main_coherence)
+        .and(side_coherence)
+        .map_collect(|&ga, &gb| {
+            match ga > IONOSPHERE_COHERENCE_THRESHOLD && gb > IONOSPHERE_COHERENCE_THRESHOLD {
+                true => split_spectrum_sigma(
+                    f64::from(ga),
+                    f64::from(gb),
+                    looks_a,
+                    looks_b,
+                    f_a,
+                    f_b,
+                ),
+                false => f64::NAN,
+            }
+        })
+}
+
+/// Complex mean of `ref · conj(sec)` over each `looks` block and its coherence
+/// `|Σ r·s*| / √(Σ|r|²·Σ|s|²)` over the same samples.
+fn multilook_with_coherence(stack: ArrayView3<Cf64>, looks: Strides) -> (Array2<Cf32>, Array2<f32>) {
+    let (_, rows, cols) = stack.dim();
+    let shape = looks.out_shape((rows, cols));
+    let mut ifg = Array2::from_elem(shape, Cf32::new(0.0, 0.0));
+    let mut coherence = Array2::from_elem(shape, 0.0f32);
+    let count = (looks.y * looks.x) as f64;
+    Zip::indexed(&mut ifg)
+        .and(&mut coherence)
+        .for_each(|(row, col), out, gamma| {
+            let (r0, c0) = (row * looks.y, col * looks.x);
+            let window = s![r0..r0 + looks.y, c0..c0 + looks.x];
+            let (cross, power_r, power_s) = Zip::from(stack.index_axis(Axis(0), 0).slice(window))
+                .and(stack.index_axis(Axis(0), 1).slice(window))
+                .fold((Cf64::new(0.0, 0.0), 0.0, 0.0), |acc, &r, &sec| {
+                    (acc.0 + r * sec.conj(), acc.1 + r.norm_sqr(), acc.2 + sec.norm_sqr())
+                });
+            let mean = cross / count;
+            *out = Cf32::new(mean.re as f32, mean.im as f32);
+            let denominator = (power_r * power_s).sqrt();
+            *gamma = match denominator > 0.0 {
+                true => (cross.norm() / denominator) as f32,
+                false => 0.0,
+            };
+        });
+    (ifg, coherence)
+}
+
+/// Bilinear interpolation of a field posted at `looks` blocks back onto the
+/// `shape` grid it was multilooked from (block centres at `(i + ½)·looks − ½`).
+/// Where a bracketing sample is NaN, the nearest sample is taken.
+fn upsample_bilinear(coarse: &Array2<f64>, looks: Strides, shape: (usize, usize)) -> Array2<f64> {
+    let (rows, cols) = coarse.dim();
+    if rows == 0 || cols == 0 {
+        return Array2::from_elem(shape, f64::NAN);
+    }
+    let axis = |index: usize, look: usize, n: usize| -> (usize, usize, f64) {
+        let position = ((index as f64 + 0.5) / look as f64 - 0.5).clamp(0.0, (n - 1) as f64);
+        let low = position.floor() as usize;
+        (low, (low + 1).min(n - 1), position - low as f64)
+    };
+    Array2::from_shape_fn(shape, |(row, col)| {
+        let (r0, r1, fr) = axis(row, looks.y, rows);
+        let (c0, c1, fc) = axis(col, looks.x, cols);
+        let corners = [
+            coarse[(r0, c0)],
+            coarse[(r0, c1)],
+            coarse[(r1, c0)],
+            coarse[(r1, c1)],
+        ];
+        match corners.iter().all(|v| v.is_finite()) {
+            true => {
+                (1.0 - fr) * ((1.0 - fc) * corners[0] + fc * corners[1])
+                    + fr * ((1.0 - fc) * corners[2] + fc * corners[3])
+            }
+            false => coarse[(
+                if fr < 0.5 { r0 } else { r1 },
+                if fc < 0.5 { c0 } else { c1 },
+            )],
+        }
+    })
 }
 
 /// `phase` with every pixel outside a SNAPHU connected component (label 0) set to NaN.
