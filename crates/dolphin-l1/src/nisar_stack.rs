@@ -25,6 +25,12 @@
 //! pass orbit (for the LOS cube and static layers) is the lead frame's,
 //! extended by the others' state vectors after checking they agree with it.
 //! `l1SlcGranules` lists the contributing granules in that order.
+//!
+//! **Residual coregistration.** With a reference date's file in the request,
+//! each other date's geometric frequency-A amplitude is correlated with the
+//! reference's ([`crate::offsets`]), the shift becomes one azimuth-time and
+//! slant-range offset, and every band is geocoded once from the RSLC with it
+//! (`processingInformation/coregistration` records it).
 
 use std::path::{Path, PathBuf};
 
@@ -35,11 +41,15 @@ use crate::error::{L1Error, Result};
 use ndarray::Array2;
 use num_complex::Complex32;
 
+use crate::cslc_h5::time_string;
 use crate::geometry::{norm, sub};
 use crate::grid::{GeoGrid, Projection};
-use crate::nisar_geocode::{geocode_band, images_grid, los_cube, GeocodedBand, MASK_FILL};
-use crate::nisar_h5::{write_nisar, NisarProvenance};
+use crate::nisar_geocode::{
+    geocode_band, images_grid, los_cube, sampling_jacobian, GeocodedBand, RadarOffset, MASK_FILL,
+};
+use crate::nisar_h5::{read_reference_amplitude, write_nisar, Coregistration, NisarProvenance};
 use crate::nisar_tec::{tec_corrections, TecCorrections};
+use crate::offsets::estimate_shift;
 use crate::orbit::{duration_from_seconds, seconds_since, Orbit, Vec3};
 use crate::rslc::{AsfClient, Attitude, GranuleRecord, NisarFrame, Rslc};
 use crate::stack::StackOutput;
@@ -81,6 +91,12 @@ pub struct NisarStackRequest {
     pub output_dir: PathBuf,
     /// Apply the NISAR TEC ionospheric timing corrections.
     pub ionosphere: bool,
+    /// The stack's reference date: its CSLC-NISAR file, already written on
+    /// this request's grid. Every other date's residual shift against its
+    /// frequency-A amplitude is estimated and folded into that date's
+    /// sampling. `None`, or the reference date itself, leaves the geometry
+    /// as is.
+    pub reference: Option<PathBuf>,
 }
 
 /// x posting (m) of a band with `range_bandwidth` Hz, as JPL's GSLC posts it.
@@ -536,8 +552,8 @@ fn imaging_pass(
 }
 
 /// Geocode `polarizations` of `frequency` of every frame of `pass` onto
-/// `grid` and mosaic them ([`fill`]). Also returns each frame's RSLC
-/// window.
+/// `grid`, sampled at `offset`, and mosaic them ([`fill`]). Also returns
+/// each frame's RSLC window.
 fn geocode_pass(
     pass: &Pass,
     frequency: char,
@@ -545,6 +561,7 @@ fn geocode_pass(
     dem: &Dem,
     grid: &GeoGrid,
     tec_file: Option<&Path>,
+    offset: RadarOffset,
 ) -> Result<(GeocodedBand, Vec<[usize; 4]>)> {
     let mut mosaic: Option<GeocodedBand> = None;
     let mut windows = Vec::with_capacity(pass.rslcs.len());
@@ -553,7 +570,7 @@ fn geocode_pass(
         let tec: Option<TecCorrections> = tec_file
             .map(|p| tec_corrections(p, rslc, band))
             .transpose()?;
-        let geocoded = geocode_band(rslc, band, polarizations, dem, grid, tec.as_ref())?;
+        let geocoded = geocode_band(rslc, band, polarizations, dem, grid, tec.as_ref(), offset)?;
         windows.push(geocoded.radar_window);
         match mosaic.as_mut() {
             None => mosaic = Some(geocoded),
@@ -574,6 +591,7 @@ fn geocode_bands(
     pass: &Pass,
     dem: &Dem,
     tec_file: Option<&Path>,
+    offset: RadarOffset,
 ) -> Result<(Bands, Vec<[usize; 4]>)> {
     let mut bands: Bands = Vec::with_capacity(request.frequencies.len());
     let mut windows = Vec::new();
@@ -590,6 +608,7 @@ fn geocode_bands(
             dem,
             &grid,
             tec_file,
+            offset,
         )?;
         if bands.is_empty() {
             windows = frame_windows;
@@ -597,6 +616,89 @@ fn geocode_bands(
         bands.push((frequency, mosaic));
     }
     Ok((bands, windows))
+}
+
+/// Residual coregistration of `pass` against the `reference` file: the
+/// geometric frequency-A mosaic of the first polarisation is correlated
+/// with the reference's amplitude ([`estimate_shift`]) and the grid shift is
+/// taken to an azimuth-time and slant-range offset through the lead frame's
+/// sampling Jacobian at the middle retained chip. A grid shift `s` (this
+/// date's content sits `s` pixels from the reference's) is undone by
+/// sampling pixel `p` where the geometry puts `p + s`, i.e. by adding
+/// `J · s`. `None` when `reference` is this date's own file.
+///
+/// # Errors
+/// Read failures, or a reference on another grid.
+fn coregister(
+    request: &NisarStackRequest,
+    pass: &Pass,
+    dem: &Dem,
+    tec_file: Option<&Path>,
+    reference: &Path,
+) -> Result<Option<Coregistration>> {
+    let lead = &pass.rslcs[0];
+    let polarization = request
+        .polarizations
+        .first()
+        .ok_or_else(|| L1Error::Product("no polarisations requested".into()))?;
+    let reference = read_reference_amplitude(reference, polarization)?;
+    if reference.zero_doppler_start == time_string(lead.sensing_start()) {
+        return Ok(None);
+    }
+    let band = lead.band('A')?;
+    let grid = band_grid(request.epsg, request.bounds, band.range_bandwidth)?;
+    let same_axis = |a: &[f64], b: &[f64]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(u, v)| (u - v).abs() < 1e-6)
+    };
+    if !same_axis(&reference.x, &grid.x_coordinates())
+        || !same_axis(&reference.y, &grid.y_coordinates())
+    {
+        return Err(L1Error::Product(format!(
+            "reference {} is not on this request's frequencyA grid",
+            reference.granule_id
+        )));
+    }
+    let (geometric, _) = geocode_pass(
+        pass,
+        'A',
+        std::slice::from_ref(polarization),
+        dem,
+        &grid,
+        tec_file,
+        RadarOffset::default(),
+    )?;
+    let amplitude = geometric.layers[0].mapv(Complex32::norm);
+    let estimate = estimate_shift(reference.amplitude.view(), amplitude.view())?;
+    let offset = match (estimate.shift, estimate.centre) {
+        (Some([rows, cols]), Some([row, col])) => {
+            let tec = tec_file
+                .map(|p| tec_corrections(p, lead, band))
+                .transpose()?;
+            let [[t_row, t_col], [r_row, r_col]] =
+                sampling_jacobian(lead, band, dem, &grid, tec.as_ref(), (row, col))?.ok_or_else(
+                    || L1Error::Geometry(format!("no sampling geometry at pixel {row}, {col}")),
+                )?;
+            RadarOffset {
+                azimuth_time: t_row * rows + t_col * cols,
+                slant_range: r_row * rows + r_col * cols,
+            }
+        }
+        _ => RadarOffset::default(),
+    };
+    tracing::info!(
+        reference = %reference.granule_id,
+        shift = ?estimate.shift,
+        used = estimate.chips_used,
+        rejected = estimate.chips_rejected,
+        ?offset,
+        "residual coregistration"
+    );
+    Ok(Some(Coregistration {
+        reference_granule: reference.granule_id,
+        estimate,
+        offset,
+        spacing: [lead.line_spacing, band.range_spacing],
+    }))
 }
 
 /// Process one date: the acquisitions of one pass (`entries`, sorted by
@@ -641,7 +743,16 @@ fn process_date(
             client.download(&tec, &request.cache_dir.join("tec"))
         })
         .transpose()?;
-    let (bands, windows) = geocode_bands(request, &pass, dem, tec_file.as_deref())?;
+    let coregistration = request
+        .reference
+        .as_deref()
+        .map(|reference| coregister(request, &pass, dem, tec_file.as_deref(), reference))
+        .transpose()?
+        .flatten();
+    let offset = coregistration
+        .as_ref()
+        .map_or_else(RadarOffset::default, |c| c.offset);
+    let (bands, windows) = geocode_bands(request, &pass, dem, tec_file.as_deref(), offset)?;
     let (first_frequency, first) = bands
         .first()
         .ok_or_else(|| L1Error::Product("no frequencies requested".into()))?;
@@ -677,6 +788,7 @@ fn process_date(
             zero_doppler_end: pass.sensing_stop(),
             orbit: &pass.orbit,
             attitude: &pass.attitude,
+            coregistration: coregistration.as_ref(),
         },
     )?;
     std::fs::rename(&part, &path)?;

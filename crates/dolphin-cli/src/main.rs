@@ -233,6 +233,7 @@ fn main() -> Result<()> {
                 cache_dir: cache,
                 output_dir: out,
                 ionosphere: !no_ionosphere,
+                reference: None,
             };
             let client = dolphin_l1::rslc::AsfClient::from_env()?;
             for output in dolphin_l1::nisar_stack::process_nisar_stack(&client, &request)? {

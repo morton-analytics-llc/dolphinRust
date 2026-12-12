@@ -21,6 +21,7 @@ pub mod nisar_geocode;
 pub mod nisar_h5;
 pub mod nisar_stack;
 pub mod nisar_tec;
+pub mod offsets;
 pub mod orbit;
 pub mod radiometry;
 pub mod rslc;
