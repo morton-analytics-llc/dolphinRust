@@ -241,9 +241,18 @@ fn rate_sigma(
 ) -> Result<Array2<f64>> {
     let incidence = get_incidence_matrix(pairs);
     let n = pairs.len();
+    // A pair with no estimate is NaN in every screen, so the screen solve leaves it out;
+    // its row is NaN here so the operator leaves it out too.
+    let used: Vec<bool> = sigmas.iter().map(|s| s.iter().any(|v| v.is_finite())).collect();
     let mut identity = Array3::<f64>::zeros((n, 1, n));
-    for p in 0..n {
-        identity[(p, 0, p)] = 1.0;
+    for k in 0..n {
+        for p in 0..n {
+            identity[(k, 0, p)] = match (used[k], k == p) {
+                (false, _) => f64::NAN,
+                (true, true) => 1.0,
+                (true, false) => 0.0,
+            };
+        }
     }
     // Columns of P, through the same estimator the screens are solved with.
     let operator = invert_stack(incidence.view(), identity.view(), None);
@@ -271,7 +280,9 @@ fn rate_sigma(
     Ok(Array2::from_shape_fn(shape, |at| {
         b.iter()
             .zip(sigmas)
-            .map(|(b, sigma)| (b * sigma[at]).powi(2))
+            .zip(&used)
+            .filter(|(_, &used)| used)
+            .map(|((b, sigma), _)| (b * sigma[at]).powi(2))
             .sum::<f64>()
             .sqrt()
     }))
@@ -512,6 +523,26 @@ mod tests {
             for value in per_date.index_axis(Axis(0), date) {
                 assert!((value - expected).abs() < 1e-12, "date {date}: {value}");
             }
+        }
+    }
+
+    /// The rate σ uses only the pairs the screen solve used: with (0,2) unestimated the
+    /// dates are the chain sums, and the OLS slope over dates at 0.5 and 1 yr is
+    /// 2·(φ12 − 0) so σ_v = 2·σ12, independent of σ01.
+    #[test]
+    fn rate_sigma_leaves_out_unestimated_pairs() {
+        let pairs = [(0, 1), (1, 2), (0, 2)];
+        let sigmas = [
+            Array2::from_elem((1, 2), 0.3),
+            Array2::from_elem((1, 2), 0.1),
+            Array2::from_elem((1, 2), f64::NAN),
+        ];
+        let t0 = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap().to_utc();
+        let year = chrono::Duration::seconds((365.25 * 86_400.0) as i64);
+        let utc = [t0, t0 + year / 2, t0 + year];
+        let sigma = rate_sigma(&pairs, &sigmas, &utc).unwrap();
+        for value in &sigma {
+            assert!((value - 0.2).abs() < 1e-9, "{value}");
         }
     }
 
