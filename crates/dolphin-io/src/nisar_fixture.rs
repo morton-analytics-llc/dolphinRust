@@ -38,44 +38,44 @@ pub struct FixtureBand<'a> {
     pub range_bandwidth_hz: f64,
 }
 
+/// `centerFrequency` (Hz) [`write_nisar_fixture`] writes: the frequencyA carrier the
+/// fixtures' configured wavelengths (`c / 1.2575 GHz`) assume.
+pub const FIXTURE_CENTER_FREQUENCY_HZ: f64 = 1.2575e9;
+
+/// `rangeBandwidth` (Hz) [`write_nisar_fixture`] writes.
+pub const FIXTURE_RANGE_BANDWIDTH_HZ: f64 = 40e6;
+
 /// Write a NISAR-layout fixture to `path`: the complex-`f32` `{r, i}` compound
 /// grid `cpx` at `<FREQUENCY_A_GROUP>/<pol>`, with pixel-center `x`/`y`
-/// coordinate arrays and `projection.epsg_code = epsg`.
+/// coordinate arrays, `projection.epsg_code = epsg` and the band's
+/// `centerFrequency`/`rangeBandwidth` ([`FIXTURE_CENTER_FREQUENCY_HZ`],
+/// [`FIXTURE_RANGE_BANDWIDTH_HZ`]), as every NISAR product carries them.
 ///
 /// # Errors
 /// Returns `Err` on any HDF5 write failure.
-pub fn write_nisar_fixture(
+pub fn write_nisar_fixture<'a>(
     path: &Path,
     pol: &str,
-    cpx: ArrayView2<Cf32>,
-    x: &[f64],
-    y: &[f64],
+    cpx: ArrayView2<'a, Cf32>,
+    x: &'a [f64],
+    y: &'a [f64],
     epsg: u32,
 ) -> Result<()> {
     let file = hdf5::File::create(path)?;
-    let grids = file.create_group(FREQUENCY_A_GROUP)?;
-    grids.new_dataset_builder().with_data(&cpx).create(pol)?;
-    grids
-        .new_dataset_builder()
-        .with_data(x)
-        .create("xCoordinates")?;
-    grids
-        .new_dataset_builder()
-        .with_data(y)
-        .create("yCoordinates")?;
-    let proj = grids.new_dataset::<i64>().create("projection")?;
-    proj.write_scalar(&i64::from(epsg))?;
-    proj.new_attr::<i64>()
-        .create("epsg_code")?
-        .write_scalar(&i64::from(epsg))?;
-    Ok(())
+    let band = FixtureBand {
+        cpx,
+        x,
+        y,
+        center_frequency_hz: FIXTURE_CENTER_FREQUENCY_HZ,
+        range_bandwidth_hz: FIXTURE_RANGE_BANDWIDTH_HZ,
+    };
+    write_band(&file, FREQUENCY_A_GROUP, pol, &band, epsg)
 }
 
 /// Write a dual-band NISAR-layout fixture: `main` under [`FREQUENCY_A_GROUP`]
 /// and `side` under [`FREQUENCY_B_GROUP`], each with its own grid, coordinates,
 /// `projection.epsg_code = epsg`, and `centerFrequency`/`rangeBandwidth`
-/// scalars. [`write_nisar_fixture`] is unchanged and still writes `frequencyA`
-/// only, without band metadata.
+/// scalars. [`write_nisar_fixture`] writes `frequencyA` only.
 ///
 /// # Errors
 /// Returns `Err` on any HDF5 write failure.

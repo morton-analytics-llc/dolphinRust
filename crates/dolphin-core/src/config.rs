@@ -636,6 +636,11 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "CFG-CORRECTIONS",
         "correction_options.nonlinear_ramp is true"
     ),
+    conditional!(
+        "correction_options.split_spectrum_ionosphere",
+        "CFG-CORRECTIONS",
+        "correction_options.split_spectrum_ionosphere is set"
+    ),
     consumed!("output_options.strides", "CFG-BOUNDS-CROP"),
     conditional!(
         "output_options.epsg",
@@ -1497,6 +1502,24 @@ pub struct CorrectionOptions {
     /// correction digests are unchanged.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nonlinear_ramp: bool,
+    /// Estimate the ionosphere from the NISAR main (`frequencyA`) and side
+    /// (`frequencyB`) bands by split-spectrum on the run's own interferogram network,
+    /// invert the per-pair screens to per-date screens (Fattahi et al. 2017) and
+    /// subtract them before velocity. NISAR inputs only, and exclusive with
+    /// `ionosphere_files` (IONEX). dolphinRust-only forward divergence, **unset by
+    /// default**, and omitted from serialized configs while unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_spectrum_ionosphere: Option<SplitSpectrumIonosphere>,
+}
+
+/// `correction_options.split_spectrum_ionosphere` settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSpectrumIonosphere {
+    /// Half-power cutoff wavelength (m) of the Gaussian low-pass applied to each
+    /// pair's split-spectrum estimate within its connected components, and of the
+    /// normalized-convolution fill of the gaps between them.
+    pub lowpass_wavelength_m: f64,
 }
 
 impl Default for CorrectionOptions {
@@ -1516,6 +1539,7 @@ impl Default for CorrectionOptions {
             max_outside_static_fraction: None,
             plate_motion_model: None,
             nonlinear_ramp: false,
+            split_spectrum_ionosphere: None,
         }
     }
 }
@@ -1921,6 +1945,20 @@ impl DisplacementWorkflow {
             return Err(CoreError::InvalidConfig(
                 "timeseries_options.estimate_dem_error requires Sentinel-1 CSLC inputs (l1_cslc or opera_cslc, for orbits) and input_options.wavelength".into(),
             ));
+        }
+        if let Some(split) = &self.correction_options.split_spectrum_ionosphere {
+            let lowpass = split.lowpass_wavelength_m;
+            if !self.input_options.input_type.is_nisar()
+                || !self.correction_options.ionosphere_files.is_empty()
+                || !lowpass.is_finite()
+                || lowpass <= 0.0
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "correction_options.split_spectrum_ionosphere needs NISAR input, no \
+                     ionosphere_files (IONEX would subtract the ionosphere twice) and a finite \
+                     positive lowpass_wavelength_m (got {lowpass})"
+                )));
+            }
         }
         if let Some(fraction) = self.correction_options.max_outside_static_fraction {
             if !(0.0..=1.0).contains(&fraction) {

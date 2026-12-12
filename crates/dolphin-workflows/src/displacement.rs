@@ -413,6 +413,53 @@ fn require_raw_inputs(cfg: &DisplacementWorkflow) -> Result<()> {
     Ok(())
 }
 
+/// A NISAR run's wavelength is the product's: `c / centerFrequency` of the
+/// `input_options.subdataset` band, which must be the same in every acquisition. A
+/// configured `input_options.wavelength` that differs from it is refused rather than
+/// silently mis-scaling every rate. Other inputs are returned unchanged.
+///
+/// # Errors
+/// Unreadable band metadata, acquisitions on different carriers, or a configured
+/// wavelength that is not the product's.
+fn with_product_wavelength(
+    cfg: &DisplacementWorkflow,
+) -> Result<std::borrow::Cow<'_, DisplacementWorkflow>> {
+    let subdataset = match (
+        cfg.input_options.input_type.is_nisar(),
+        cfg.input_options.subdataset.as_deref(),
+    ) {
+        (true, Some(subdataset)) => subdataset,
+        _ => return Ok(std::borrow::Cow::Borrowed(cfg)),
+    };
+    let mut frequency = None;
+    for path in &cfg.cslc_file_list {
+        let hz = dolphin_io::nisar::read_nisar_band_metadata(path, subdataset)
+            .with_context(|| format!("reading {subdataset} centerFrequency of {}", path.display()))?
+            .center_frequency_hz;
+        anyhow::ensure!(
+            frequency.is_none_or(|first| first == hz),
+            "{} is on a {hz} Hz carrier, the stack's first acquisition on {} Hz",
+            path.display(),
+            frequency.unwrap_or_default()
+        );
+        frequency = Some(hz);
+    }
+    let Some(hz) = frequency else {
+        return Ok(std::borrow::Cow::Borrowed(cfg));
+    };
+    let product = dolphin_corrections::ionosphere::SPEED_OF_LIGHT / hz;
+    if let Some(configured) = cfg.input_options.wavelength {
+        anyhow::ensure!(
+            ((configured - product) / product).abs() < 1e-6,
+            "input_options.wavelength {configured} m is not the product's {subdataset} \
+             carrier c/{hz} Hz = {product} m"
+        );
+    }
+    let mut resolved = cfg.clone();
+    resolved.input_options.wavelength = Some(product);
+    Ok(std::borrow::Cow::Owned(resolved))
+}
+
 /// Runtime-only serialization policy for a displacement run.
 ///
 /// This is deliberately separate from scientific configuration: it changes only
@@ -433,6 +480,7 @@ pub fn run_displacement_with_output_policy(
     cfg: &DisplacementWorkflow,
     output_policy: DisplacementOutputPolicy,
 ) -> Result<DisplacementOutput> {
+    let cfg = &with_product_wavelength(cfg)?;
     validate_config(cfg)?;
     anyhow::ensure!(
         !cfg.phase_linking.write_covariance_operator
@@ -713,6 +761,7 @@ fn finish_displacement(
                     cfg,
                     displacement,
                     &date_files,
+                    &pairs,
                     GeoInfo {
                         epsg: epsg.unwrap_or(0),
                         geotransform,
@@ -1280,6 +1329,7 @@ fn correct_and_reference(
     cfg: &DisplacementWorkflow,
     displacement: &mut Array3<f64>,
     date_files: &[PathBuf],
+    pairs: &[(usize, usize)],
     geo: GeoInfo,
     reference: Option<(usize, usize)>,
     ownership: Option<ArrayView3<'_, u32>>,
@@ -1300,7 +1350,7 @@ fn correct_and_reference(
             })
             .collect::<Result<Vec<_>>>()?;
     }
-    let corrections = if let Some(ownership) = ownership.filter(|_| options.is_enabled()) {
+    let mut corrections = if let Some(ownership) = ownership.filter(|_| options.is_enabled()) {
         let groups = workflow_groups(cfg)?;
         let group_options = groups
             .values()
@@ -1345,6 +1395,17 @@ fn correct_and_reference(
             Some(support),
         )?
     };
+    if let Some(split) = &cfg.correction_options.split_spectrum_ionosphere {
+        corrections.ionosphere = Some(subtract_split_spectrum_ionosphere(
+            cfg,
+            split,
+            displacement,
+            date_files,
+            &options.acquisition_utc,
+            pairs,
+            geo,
+        )?);
+    }
     if cfg.correction_options.nonlinear_ramp {
         let (days, temporal_coherence) = ramp_fit.context(
             "correction_options.nonlinear_ramp needs acquisition days and temporal coherence",
@@ -1359,6 +1420,50 @@ fn correct_and_reference(
         reference_to_point(displacement, point);
     }
     Ok(corrections)
+}
+
+/// Estimate the NISAR split-spectrum ionosphere on the run's network
+/// ([`crate::ionosphere_screens`]) and subtract it from the inverted series. Returns
+/// the per-date delay (apparent LOS metres) for output.
+fn subtract_split_spectrum_ionosphere(
+    cfg: &DisplacementWorkflow,
+    split: &dolphin_core::config::SplitSpectrumIonosphere,
+    displacement: &mut Array3<f64>,
+    date_files: &[PathBuf],
+    acquisition_utc: &[chrono::DateTime<chrono::Utc>],
+    pairs: &[(usize, usize)],
+    geo: GeoInfo,
+) -> Result<Array3<f64>> {
+    let wavelength = cfg
+        .input_options
+        .wavelength
+        .context("split-spectrum ionosphere needs the run wavelength")?;
+    let acquisition_utc = match acquisition_utc.is_empty() {
+        false => acquisition_utc.to_vec(),
+        true => date_files
+            .iter()
+            .map(|path| {
+                crate::corrections::acq_utc_datetime(path)
+                    .map(|time| time.and_utc())
+                    .with_context(|| format!("acquisition time of {}", path.display()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    let (_, rows, cols) = displacement.dim();
+    let delay = timed("split_spectrum_ionosphere", || {
+        crate::ionosphere_screens::split_spectrum_delay(
+            cfg,
+            split,
+            date_files,
+            &acquisition_utc,
+            pairs,
+            geo,
+            (rows, cols),
+            wavelength,
+        )
+    })?;
+    dolphin_corrections::subtract_delay(displacement, delay.view(), wavelength)?;
+    Ok(delay)
 }
 
 /// Optional velocity time-function terms, in the same phase units (rad) as the
@@ -4865,6 +4970,7 @@ fn source_layouts(
 pub fn run_displacement_resumable(
     cfg: &DisplacementWorkflow,
 ) -> Result<(DisplacementOutput, DisplacementState)> {
+    let cfg = &with_product_wavelength(cfg)?;
     validate_config(cfg)?;
     anyhow::ensure!(
         !cfg.phase_linking.write_covariance_operator,
@@ -9477,6 +9583,7 @@ mod tests {
             correct_and_reference(
                 &cfg,
                 &mut disp,
+                &[],
                 &[],
                 GeoInfo {
                     epsg: 32611,

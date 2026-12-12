@@ -409,7 +409,11 @@ fn explicit_pair(
     Ok(pair)
 }
 
-fn planned(acquisitions: &[PairAcquisition], reference: usize, secondary: usize) -> PlannedPair {
+pub(crate) fn planned(
+    acquisitions: &[PairAcquisition],
+    reference: usize,
+    secondary: usize,
+) -> PlannedPair {
     let days = acquisition_date(&acquisitions[secondary])
         .signed_duration_since(acquisition_date(&acquisitions[reference]))
         .num_days();
@@ -695,14 +699,38 @@ struct InterferogramSettings<'a> {
 }
 
 /// The NISAR main/side-band read windows, the A→B looks and the output (B) grid.
-struct DualBandGrid {
+pub(crate) struct DualBandGrid {
     side_subdataset: String,
     main_source: BlockIndices,
     side_source: BlockIndices,
     looks: Strides,
-    geo: GeoInfo,
-    main_band: NisarBandMetadata,
+    /// Georeference of the output (frequencyB) grid window.
+    pub(crate) geo: GeoInfo,
+    /// frequencyA centre frequency and bandwidth.
+    pub(crate) main_band: NisarBandMetadata,
     side_band: NisarBandMetadata,
+}
+
+/// Output envelope of the dual-band grid.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Envelope {
+    /// EPSG:4326 `[W, S, E, N]` (`dolphin pairs` `bounds`).
+    LonLat([f64; 4]),
+    /// `[left, bottom, right, top]` in the grid's own projection.
+    Projected([f64; 4]),
+}
+
+/// One pair's main-band products and its split-spectrum ionosphere, on the
+/// frequencyB grid, NaN at nodata.
+pub(crate) struct PairIonosphere {
+    main_unwrapped: Array2<f64>,
+    /// Low-passed ionospheric phase in the frequencyA interferogram (radians,
+    /// `ref · conj(sec)`); NaN outside every frequencyA connected component and where
+    /// the low-pass has too little support.
+    pub(crate) ionosphere: Array2<f64>,
+    coherence: Array2<f32>,
+    components: Array2<f32>,
+    alignment: Vec<SideBandCycleAlignment>,
 }
 
 /// The four per-pair rasters besides `corrected`, on the output grid, NaN at nodata.
@@ -719,7 +747,7 @@ fn run_interferogram(cfg: &PairsConfig, planned: &[PlannedPair]) -> Result<Pairs
     let settings = interferogram_settings(cfg)?;
     let side_subdataset = side_band_subdataset(&cfg.subdataset)?;
     require_side_band(cfg, &side_subdataset)?;
-    let grid = dual_band_grid(cfg, side_subdataset)?;
+    let grid = dual_band_grid(cfg, side_subdataset, cfg.bounds.map(Envelope::LonLat))?;
     create_work_directory(cfg)?;
     let pairs = planned
         .iter()
@@ -757,7 +785,7 @@ fn interferogram_settings(cfg: &PairsConfig) -> Result<InterferogramSettings<'_>
 }
 
 /// `…/frequencyA/HH` → `…/frequencyB/HH`.
-fn side_band_subdataset(subdataset: &str) -> Result<String> {
+pub(crate) fn side_band_subdataset(subdataset: &str) -> Result<String> {
     ensure!(
         subdataset.matches(MAIN_BAND_GROUP).count() == 1,
         "interferogram mode: subdataset {subdataset} must name one frequencyA grid \
@@ -767,7 +795,7 @@ fn side_band_subdataset(subdataset: &str) -> Result<String> {
 }
 
 /// Refuse any acquisition whose product has no side-band grid.
-fn require_side_band(cfg: &PairsConfig, side_subdataset: &str) -> Result<()> {
+pub(crate) fn require_side_band(cfg: &PairsConfig, side_subdataset: &str) -> Result<()> {
     for acquisition in &cfg.acquisitions {
         let present = dataset_exists(&acquisition.path, side_subdataset)
             .with_context(|| format!("opening {}", acquisition.path.display()))?;
@@ -802,7 +830,18 @@ fn dataset_exists(path: &Path, dataset: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn dual_band_grid(cfg: &PairsConfig, side_subdataset: String) -> Result<DualBandGrid> {
+/// frequencyA→frequencyB looks of the acquisitions' grids.
+pub(crate) fn band_looks(cfg: &PairsConfig, side_subdataset: &str) -> Result<Strides> {
+    let (_, main_geo) = common_nisar_grid(cfg, &cfg.subdataset)?;
+    let (_, side_geo) = common_nisar_grid(cfg, side_subdataset)?;
+    Ok(band_alignment(main_geo, side_geo)?.0)
+}
+
+pub(crate) fn dual_band_grid(
+    cfg: &PairsConfig,
+    side_subdataset: String,
+    envelope: Option<Envelope>,
+) -> Result<DualBandGrid> {
     let (main_shape, main_geo) = common_nisar_grid(cfg, &cfg.subdataset)?;
     let (side_shape, side_geo) = common_nisar_grid(cfg, &side_subdataset)?;
     let (looks, [row_offset, col_offset]) = band_alignment(main_geo, side_geo)?;
@@ -815,8 +854,8 @@ fn dual_band_grid(cfg: &PairsConfig, side_subdataset: String) -> Result<DualBand
     );
     let mut rows = covered(row_offset, looks.y, main_shape.0, side_shape.0);
     let mut cols = covered(col_offset, looks.x, main_shape.1, side_shape.1);
-    if let Some(bounds) = cfg.bounds {
-        let (bound_rows, bound_cols) = bounds_window(bounds, side_geo, side_shape)?;
+    if let Some(envelope) = envelope {
+        let (bound_rows, bound_cols) = bounds_window(envelope, side_geo, side_shape)?;
         rows = rows.start.max(bound_rows.start)..rows.end.min(bound_rows.end);
         cols = cols.start.max(bound_cols.start)..cols.end.min(bound_cols.end);
     }
@@ -949,16 +988,19 @@ fn covered(offset: i64, look: usize, main_len: usize, side_len: usize) -> std::o
     first as usize..(last as usize).max(first as usize)
 }
 
-/// Row and column ranges of `shape` on `geo` intersecting EPSG:4326 `bounds`.
+/// Row and column ranges of `shape` on `geo` intersecting `envelope`.
 fn bounds_window(
-    bounds: [f64; 4],
+    envelope: Envelope,
     geo: GeoInfo,
     shape: (usize, usize),
 ) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-    let [west, south, east, north] = bounds;
-    let (left, bottom, right, top) =
-        transform_bounds((west, south, east, north), BOUNDS_EPSG, geo.epsg)
-            .context("projecting bounds onto the frequencyB grid")?;
+    let (left, bottom, right, top) = match envelope {
+        Envelope::LonLat([west, south, east, north]) => {
+            transform_bounds((west, south, east, north), BOUNDS_EPSG, geo.epsg)
+                .context("projecting bounds onto the frequencyB grid")?
+        }
+        Envelope::Projected([left, bottom, right, top]) => (left, bottom, right, top),
+    };
     let gt = geo.geotransform;
     let index = |value: f64, origin: f64, step: f64, len: usize| {
         ((value - origin) / step).clamp(0.0, len as f64)
@@ -976,6 +1018,34 @@ fn write_interferogram_pair(
     settings: &InterferogramSettings,
     pair: &PlannedPair,
 ) -> Result<PairRecord> {
+    let PairIonosphere {
+        main_unwrapped,
+        ionosphere,
+        coherence,
+        components,
+        alignment,
+    } = pair_ionosphere(cfg, grid, settings.lowpass_wavelength_m, pair)?;
+    let mut record = pair_record(cfg, pair);
+    let layers = PairLayers {
+        unwrapped: main_unwrapped.mapv(|value| value as f32),
+        ionosphere: ionosphere.mapv(|value| value as f32),
+        coherence,
+        connected_components: components,
+    };
+    record.interferogram = Some(summarize(&layers, &alignment));
+    record.files = write_interferogram_layers(cfg, grid, pair, &record, &layers)?;
+    Ok(record)
+}
+
+/// Form, unwrap and split-spectrum one pair: the frequencyA and frequencyB
+/// interferograms `ref · conj(sec)` on the frequencyB grid, SNAPHU on both, side-band
+/// cycle alignment and slip correction, then the low-passed ionosphere.
+pub(crate) fn pair_ionosphere(
+    cfg: &PairsConfig,
+    grid: &DualBandGrid,
+    lowpass_wavelength_m: f64,
+    pair: &PlannedPair,
+) -> Result<PairIonosphere> {
     let main = read_pair_stack(
         cfg,
         &cfg.subdataset,
@@ -994,10 +1064,10 @@ fn write_interferogram_pair(
         .and(&nodata_mask(side.view(), SINGLE_LOOK))
         .map_collect(|&main_bad, &side_bad| main_bad || side_bad);
     let coherence = main_band_coherence(cfg, grid, main.view(), &nodata)?;
-    let mut record = pair_record(cfg, pair);
     let scratch = cfg.work_directory.join(format!(
         ".snaphu_{}_{}",
-        record.reference_date, record.secondary_date
+        acquisition_date(&cfg.acquisitions[pair.reference]).format(TAG_DATE_FORMAT),
+        acquisition_date(&cfg.acquisitions[pair.secondary]).format(TAG_DATE_FORMAT)
     ));
     let main_ifg = multilook_interferogram(main.view(), grid.looks);
     let (main_unwrapped, components) =
@@ -1008,20 +1078,18 @@ fn write_interferogram_pair(
     std::fs::remove_dir_all(&scratch).with_context(|| format!("removing {}", scratch.display()))?;
     let (ionosphere, alignment) = split_spectrum_ionosphere(
         grid,
-        settings,
+        lowpass_wavelength_m,
         &main_unwrapped,
         &side_unwrapped,
         &components,
     )?;
-    let layers = PairLayers {
-        unwrapped: main_unwrapped.mapv(|value| value as f32),
-        ionosphere: ionosphere.mapv(|value| value as f32),
+    Ok(PairIonosphere {
+        main_unwrapped,
+        ionosphere,
         coherence,
-        connected_components: components,
-    };
-    record.interferogram = Some(summarize(&layers, &alignment));
-    record.files = write_interferogram_layers(cfg, grid, pair, &record, &layers)?;
-    Ok(record)
+        components,
+        alignment,
+    })
 }
 
 /// Complex mean of `ref · conj(sec)` over each `looks` block.
@@ -1101,7 +1169,7 @@ fn unwrap_band(
 /// and, multilooked from the wider band, the better-unwrapped of the two.
 fn split_spectrum_ionosphere(
     grid: &DualBandGrid,
-    settings: &InterferogramSettings,
+    lowpass_wavelength_m: f64,
     main_unwrapped: &Array2<f64>,
     side_unwrapped: &Array2<f64>,
     components: &Array2<f32>,
@@ -1144,7 +1212,7 @@ fn split_spectrum_ionosphere(
     let lowpassed = lowpass_ionosphere(
         raw.view(),
         labels.view(),
-        settings.lowpass_wavelength_m,
+        lowpass_wavelength_m,
         pixel_spacing_m,
     )
     .context("low-pass filtering the ionosphere")?;
