@@ -12,13 +12,15 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use hdf5::types::FixedAscii;
 use ndarray::{Array2, Array3};
 
 use crate::cslc_h5::{put_f64, put_str, put_vec, time_string, DEM_SOURCE};
 use crate::error::{product, Result};
 use crate::nisar_geocode::GeocodedBand;
-use crate::rslc::{NisarFrame, Rslc};
+use crate::orbit::Orbit;
+use crate::rslc::{Attitude, NisarFrame, Rslc};
 
 /// `identification/processingCenter` of in-house files.
 pub const PROCESSING_CENTER: &str = "Morton Analytics dolphinRust";
@@ -41,12 +43,20 @@ pub struct LosCube {
 
 /// What went into one file.
 pub struct NisarProvenance<'a> {
-    /// Track/frame.
-    pub frame: NisarFrame,
+    /// Frames that contributed, in mosaic order (the first is the lead).
+    pub frames: &'a [NisarFrame],
     /// Output granule id (file stem).
     pub granule_id: &'a str,
+    /// RSLC granules that contributed, in mosaic order.
+    pub granules: &'a [String],
     /// TEC ancillary used, when the ionosphere was applied.
     pub tec_file: Option<&'a str>,
+    /// Zero-Doppler time of the last line of the last frame.
+    pub zero_doppler_end: DateTime<Utc>,
+    /// Orbit of the pass, on the lead RSLC's epoch.
+    pub orbit: &'a Orbit,
+    /// Attitude of the pass, on the lead RSLC's epoch.
+    pub attitude: &'a Attitude,
 }
 
 fn put_projection(group: &hdf5::Group, epsg: u32) -> Result<()> {
@@ -135,6 +145,10 @@ fn write_identification(
     provenance: &NisarProvenance,
     frequencies: &[String],
 ) -> Result<()> {
+    let lead = provenance
+        .frames
+        .first()
+        .ok_or_else(|| product("no contributing frame"))?;
     let ident = lsar.create_group("identification")?;
     put_str(&ident, "granuleId", provenance.granule_id)?;
     put_str(&ident, "productType", "GSLC")?;
@@ -151,12 +165,12 @@ fn write_identification(
     put_str(
         &ident,
         "zeroDopplerEndTime",
-        &time_string(rslc.sensing_stop()),
+        &time_string(provenance.zero_doppler_end),
     )?;
     for (name, value) in [
         ("absoluteOrbitNumber", rslc.absolute_orbit),
-        ("trackNumber", provenance.frame.track),
-        ("frameNumber", provenance.frame.frame),
+        ("trackNumber", lead.track),
+        ("frameNumber", lead.frame),
     ] {
         ident
             .new_dataset::<u32>()
@@ -166,24 +180,29 @@ fn write_identification(
     put_strings(&ident, "listOfFrequencies", frequencies)
 }
 
-fn write_orbit_attitude(metadata: &hdf5::Group, rslc: &Rslc) -> Result<()> {
+fn write_orbit_attitude(
+    metadata: &hdf5::Group,
+    rslc: &Rslc,
+    provenance: &NisarProvenance,
+) -> Result<()> {
+    let (pass_orbit, pass_attitude) = (provenance.orbit, provenance.attitude);
     let units = format!("seconds since {}", rslc.epoch.format("%Y-%m-%dT%H:%M:%S"));
     let orbit = metadata.create_group("orbit")?;
-    put_with_units(&orbit, "time", &rslc.orbit.times, &units)?;
+    put_with_units(&orbit, "time", &pass_orbit.times, &units)?;
     orbit
         .new_dataset_builder()
-        .with_data(&rows(&rslc.orbit.positions)?)
+        .with_data(&rows(&pass_orbit.positions)?)
         .create("position")?;
     orbit
         .new_dataset_builder()
-        .with_data(&rows(&rslc.orbit.velocities)?)
+        .with_data(&rows(&pass_orbit.velocities)?)
         .create("velocity")?;
-    put_str(&orbit, "orbitType", &rslc.orbit.orbit_type)?;
+    put_str(&orbit, "orbitType", &pass_orbit.orbit_type)?;
     let attitude = metadata.create_group("attitude")?;
-    put_with_units(&attitude, "time", &rslc.attitude.times, &units)?;
+    put_with_units(&attitude, "time", &pass_attitude.times, &units)?;
     let quaternions = Array2::from_shape_vec(
-        (rslc.attitude.quaternions.len(), 4),
-        rslc.attitude
+        (pass_attitude.quaternions.len(), 4),
+        pass_attitude
             .quaternions
             .iter()
             .flat_map(|q| q.iter().copied())
@@ -211,18 +230,10 @@ fn write_cube(metadata: &hdf5::Group, cube: &LosCube) -> Result<()> {
     put_projection(&group, cube.epsg)
 }
 
-fn write_processing(
-    metadata: &hdf5::Group,
-    rslc: &Rslc,
-    provenance: &NisarProvenance,
-) -> Result<()> {
+fn write_processing(metadata: &hdf5::Group, provenance: &NisarProvenance) -> Result<()> {
     let processing = metadata.create_group("processingInformation")?;
     let inputs = processing.create_group("inputs")?;
-    put_strings(
-        &inputs,
-        "l1SlcGranules",
-        std::slice::from_ref(&rslc.granule_id),
-    )?;
+    put_strings(&inputs, "l1SlcGranules", provenance.granules)?;
     put_str(&inputs, "demSource", DEM_SOURCE)?;
     if let Some(tec) = provenance.tec_file {
         put_strings(&inputs, "tecFiles", &[tec.to_string()])?;
@@ -244,7 +255,8 @@ fn write_processing(
     Ok(())
 }
 
-/// Write one date: `bands` pairs each geocoded band with its frequency.
+/// Write one date: `bands` pairs each geocoded band with its frequency;
+/// `rslc` is the lead frame, whose band parameters every frame shares.
 ///
 /// # Errors
 /// HDF5 failures.
@@ -266,7 +278,7 @@ pub fn write_nisar(
         write_band(&grids, geocoded, rslc, *frequency, polarizations)?;
     }
     let metadata = product.create_group("metadata")?;
-    write_orbit_attitude(&metadata, rslc)?;
+    write_orbit_attitude(&metadata, rslc, provenance)?;
     write_cube(&metadata, cube)?;
-    write_processing(&metadata, rslc, provenance)
+    write_processing(&metadata, provenance)
 }

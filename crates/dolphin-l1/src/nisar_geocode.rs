@@ -37,6 +37,7 @@ use crate::geometry::{dot, enu_basis, geo2rdr, llh_to_ecef, norm, sub};
 use crate::grid::{GeoGrid, Projection};
 use crate::interp::{SincKernel, SINC_BEFORE, SINC_TAPS};
 use crate::nisar_tec::TecCorrections;
+use crate::orbit::Orbit;
 use crate::rslc::{Rslc, RslcBand};
 
 /// ISCE3 `SINC_HALF`: the chip half-width used for the sub-swath check.
@@ -417,10 +418,11 @@ const CUBE_HEIGHT_STEP: usize = 500;
 /// Ground-to-sensor LOS (east, north) on [`CUBE_POSTING`] nodes covering
 /// `grid` (one node beyond each edge) at [`CUBE_HEIGHTS`], the layout of the
 /// GSLC `radarGrid` cube the NISAR LOS readers interpolate with the DEM.
+/// `t_mid` (s on `orbit`'s axis) seeds the zero-Doppler solve.
 ///
 /// # Errors
 /// Projection failures, or a node the orbit does not reach.
-pub fn los_cube(rslc: &Rslc, grid: &GeoGrid) -> Result<crate::nisar_h5::LosCube> {
+pub fn los_cube(orbit: &Orbit, t_mid: f64, grid: &GeoGrid) -> Result<crate::nisar_h5::LosCube> {
     let x_edges = [
         grid.x0 - grid.dx / 2.0,
         grid.x0 + (grid.cols as f64 - 0.5) * grid.dx,
@@ -451,7 +453,6 @@ pub fn los_cube(rslc: &Rslc, grid: &GeoGrid) -> Result<crate::nisar_h5::LosCube>
         .flat_map(|&v| std::iter::repeat_n(v, x.len()))
         .collect();
     Projection::new(grid.epsg)?.to_lonlat(&mut lon, &mut lat)?;
-    let t_mid = rslc.line_time(0.5 * rslc.lines as f64);
     let shape = (heights.len(), y.len(), x.len());
     let los: Vec<(f32, f32)> = heights
         .iter()
@@ -461,7 +462,7 @@ pub fn los_cube(rslc: &Rslc, grid: &GeoGrid) -> Result<crate::nisar_h5::LosCube>
         .map(|&(h, lo, la)| {
             let (la, lo) = (la.to_radians(), lo.to_radians());
             let target = llh_to_ecef(la, lo, h);
-            let radar = geo2rdr(target, &rslc.orbit, t_mid)?;
+            let radar = geo2rdr(target, orbit, t_mid)?;
             let enu = crate::geometry::line_of_sight_enu(target, la, lo, radar.platform.position);
             Ok((enu[0] as f32, enu[1] as f32))
         })

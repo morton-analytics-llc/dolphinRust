@@ -837,6 +837,53 @@ impl Rslc {
 }
 
 #[cfg(test)]
+impl Rslc {
+    /// Metadata-only RSLC for unit tests of the stack logic: `lines` lines
+    /// from `first_line_time` at 1520 Hz on `orbit` (whose epoch it takes),
+    /// one 1000-sample frequency-A band, no pixel source.
+    pub(crate) fn metadata_only(
+        granule_id: &str,
+        first_line_time: f64,
+        lines: usize,
+        orbit: Orbit,
+    ) -> Self {
+        Self {
+            source: String::new(),
+            granule_id: granule_id.into(),
+            look_side: LookSide::Left,
+            pass_direction: "Ascending".into(),
+            absolute_orbit: 1,
+            track: 5,
+            frame: 20,
+            epoch: orbit.reference_epoch,
+            first_line_time,
+            line_spacing: 1.0 / 1520.0,
+            lines,
+            attitude: Attitude {
+                times: orbit.times.clone(),
+                quaternions: vec![[1.0, 0.0, 0.0, 0.0]; orbit.times.len()],
+            },
+            orbit,
+            bands: vec![RslcBand {
+                frequency: 'A',
+                starting_range: 900_000.0,
+                range_spacing: 3.0,
+                samples: 1000,
+                center_frequency: 1.2575e9,
+                range_bandwidth: 20e6,
+                polarizations: vec!["HH".into()],
+                doppler: Lut2d {
+                    times: vec![0.0],
+                    ranges: vec![0.0],
+                    values: Array2::zeros((1, 1)),
+                },
+                valid_samples: Vec::new(),
+            }],
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

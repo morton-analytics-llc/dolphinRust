@@ -219,11 +219,11 @@ fn main() -> Result<()> {
             };
             let day = |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0).map(|t| t.and_utc());
             let request = dolphin_l1::nisar_stack::NisarStackRequest {
-                frame: dolphin_l1::rslc::NisarFrame {
+                frames: vec![dolphin_l1::rslc::NisarFrame {
                     track,
                     direction: direction.to_ascii_uppercase(),
                     frame,
-                },
+                }],
                 start: day(start).context("start date")?,
                 end: day(end + chrono::Duration::days(1)).context("end date")?,
                 epsg,
