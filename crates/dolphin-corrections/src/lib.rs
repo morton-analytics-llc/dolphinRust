@@ -49,6 +49,8 @@ pub use plate_motion::{
 };
 pub use solid_earth_tide::{tide_displacement_enu, tide_range_delay_grid, LonLatGrid};
 pub use split_spectrum::{
-    estimate_ionosphere, lowpass_ionosphere, side_band_cycle_offset, BandPhase, SplitSpectrumError,
+    correct_band_cycles, estimate_ionosphere, lowpass_ionosphere, side_band_cycle_offset,
+    split_spectrum_sigma, weighted_lowpass_ionosphere, BandPhase, SplitSpectrumError,
+    IONOSPHERE_COHERENCE_THRESHOLD, IONOSPHERE_FILTER_SIGMA_M, IONOSPHERE_POSTING_M,
 };
 pub use troposphere::{read_l4_netcdf, resample_bilinear, DelayGrid};

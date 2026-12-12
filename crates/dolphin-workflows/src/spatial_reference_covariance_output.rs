@@ -2214,6 +2214,7 @@ mod tests {
             los_geometry: None,
             solid_earth_tide: None,
             plate_motion: None,
+            ionosphere_velocity_sigma: None,
         };
         let base = correction_order_digest(&options, Some(0.056), &layers).unwrap();
         let changed_wavelength = correction_order_digest(&options, Some(0.055), &layers).unwrap();

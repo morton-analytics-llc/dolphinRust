@@ -219,36 +219,26 @@ product without `frequencyB` is refused. Per pair:
 1. **Interferograms.** `ref · conj(sec)` in both bands. A is multilooked onto the B grid; B
    must be an integer multilook of A on the same CRS, and `strides` must equal those A→B
    looks. Coherence is estimated on A with `half_window`.
-2. **Unwrapping.** Both bands are unwrapped with SNAPHU. The written
-   `connected_components` layer is A's.
-3. **Label-0 masking.** Pixels outside every A connected component (SNAPHU label 0) are set
-   to NaN in both bands before the ionosphere step. Their unwrapping is unreliable and no
-   single cycle offset holds there, so `ionosphere` and `corrected` are NaN at label 0.
-4. **Per-component inter-band cycle alignment.** SNAPHU picks an arbitrary integer-cycle
-   offset per component and band. Within each A component `c`, the side band is shifted by
-   `k_c = round(median((φ_B − r·φ_A) / 2π))`, `r = f_B / f_A`, over the pixels where both
-   bands are finite: `φ_B ← φ_B − 2π·k_c`. Without it, one slip in B adds a constant
-   `2π·r / (1 − r²)` rad to that component's ionosphere estimate.
-5. **Per-pixel side-band slip correction.** The narrow side band can also slip by whole
-   cycles *inside* one A component (SNAPHU unwraps B with A's coherence, so it rarely
-   puts a component boundary there), which one `k_c` cannot remove; on real data a
-   single such slip leaves a ≈ 73 rad step in the estimate. With `d = (φ_B − r·φ_A)/2π`
-   and `d₀` the component's circular-mean cycle fraction, each pixel is shifted by
-   `k₁ = round(median_w(d) − d₀)`, then re-wrapped against the window median of the
-   corrected field, `k₂ = round(d − k₁ − median_w(d − k₁))`. The window is ±100 m in
-   each axis (in that axis's pixels, at least one), same-component finite pixels only.
-   This assumes the true dispersive term stays within ±½ cycle of `d₀` over a
-   component (`±π·r/(1 − r²)` rad, ≈ ±36 rad at NISAR carriers).
-6. **Split-spectrum estimate.** Ionospheric phase in the A interferogram:
-   `φ_iono = r / (1 − r²) · (φ_B − r·φ_A)`, from the bands' `centerFrequency`.
-7. **Masked anisotropic low-pass.** `φ_iono` is smoothed by normalized convolution
-   (`G∗(x·m) / G∗m`) with a Gaussian whose half-power wavelength is
-   `ionosphere_lowpass_wavelength_m`, applied to each component separately so offsets never
-   bleed across component edges. σ is set per axis from the grid's y and x pixel spacings,
-   so the response is isotropic on the ground even when pixels are not square. A pixel whose
-   kernel holds less than a quarter of its mass on finite pixels of its own component is
-   NaN (straight edges and convex corners are kept; thin slivers and small islands drop).
-8. **Correction.** `corrected = unwrapped − ionosphere` (A, radians).
+2. **Unwrapping.** A on the B grid is unwrapped with SNAPHU; it is the written `unwrapped`
+   layer, and its components the `connected_components` layer.
+3. **Ionosphere grid.** For the ionosphere both bands are multilooked to 80 m (ISCE3 computes
+   it at the 80 m unwrap posting), each band's coherence is taken over the same looks, and
+   both are unwrapped with SNAPHU.
+4. **Bridging.** B is aligned to A's cycles per A component: `k_c = round(median((φ_B −
+   r·φ_A)/2π))`, `φ_B ← φ_B − 2π·k_c`.
+5. **Masking and σ.** A pixel enters only where both bands' coherence exceeds 0.5 (ISCE3
+   `mask_type: coherence`). Its σ is the NISAR ATBD §5.11.1 main/side-band formula:
+   `σ_k² = (1 − γ_k²)/(2·N_k·γ_k²)` per band and
+   `σ² = (r²/(1 − r²))²·σ_A² + (r/(1 − r²))²·σ_B²`.
+6. **Filter, unwrapping-error correction, refilter.** `φ_iono = r/(1 − r²)·(φ_B − r·φ_A)` and
+   the non-dispersive `φ_A − φ_iono` are filtered by an inverse-variance weighted Gaussian
+   (σ = 2.64 km, ISCE3's NISAR default) within each component. Integer errors of both bands
+   are corrected against the filtered components (Gomba et al. 2016 eqs. 28–29):
+   `d = round([(1 − r)·φ̂_nd + (1 − 1/r)·φ̂_i + φ_B − φ_A]/2π)`,
+   `k = round([φ_A + φ_B − (1 + r)·φ̂_nd − (1 + 1/r)·φ̂_i − 2π·d]/4π)`,
+   `φ_A ← φ_A − 2π·k`, `φ_B ← φ_B − 2π·(k + d)`. The estimate is then recomputed and refiltered,
+   with σ̂ = √(Σk²·w)/Σk·w, and interpolated bilinearly onto the B grid.
+7. **Correction.** `corrected = unwrapped − ionosphere` (A, radians).
 
 Outputs per pair (`<layer>_<refYYYYMMDD>_<secYYYYMMDD>.tif`): `unwrapped`, `ionosphere`,
 `corrected`, `coherence`, `connected_components`; once per run `los_enu.tif` (ground→sensor
@@ -289,7 +279,6 @@ strides: {x: 8, y: 1}          # must equal the frequencyA→frequencyB looks
 bounds: [W, S, E, N]           # EPSG:4326
 nisar_geometry_group: /science/LSAR/GSLC/metadata/radarGrid
 nisar_ellipsoidal_dem_file: dem_ellipsoidal.tif
-ionosphere_lowpass_wavelength_m: 20000
 ```
 
 ### Compute backend (CPU / GPU)

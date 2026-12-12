@@ -139,6 +139,74 @@ fn normalized_convolution(
     }))
 }
 
+/// Inverse-variance weighted Gaussian low-pass (the NISAR ATBD §5.11.1 / ISCE3
+/// `ionosphere_filter` weighting): with `w = 1/σ²` and the unit-sum Gaussian `k` of
+/// standard deviation `sigma_m` (`[y, x]` metres via `pixel_spacing`),
+/// `x̂ = Σk·w·x / Σk·w` and `σ̂ = √(Σk²·w) / Σk·w`. Pixels with a non-finite value or a
+/// non-finite, non-positive `sigma` carry no weight. A pixel is NaN where the Gaussian
+/// mass on weighted pixels (`G∗m`) is below `min_weight`; elsewhere, valid or not, it
+/// takes the filtered value (gaps within reach are filled). Returns `(x̂, σ̂)`.
+///
+/// # Errors
+/// Shape mismatch, or a non-finite or non-positive `sigma_m`, spacing or `min_weight`.
+pub fn weighted_gaussian_lowpass(
+    values: ArrayView2<f64>,
+    sigma: ArrayView2<f64>,
+    sigma_m: f64,
+    pixel_spacing: [f64; 2],
+    min_weight: f64,
+) -> Result<(Array2<f64>, Array2<f64>), &'static str> {
+    if values.dim() != sigma.dim() {
+        return Err("sigma shape differs from values");
+    }
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let [spacing_y, spacing_x] = pixel_spacing;
+    if ![sigma_m, spacing_y, spacing_x, min_weight]
+        .into_iter()
+        .all(positive)
+    {
+        return Err("sigma_m, pixel_spacing and min_weight must be finite and positive");
+    }
+    let (rows, cols) = values.dim();
+    let kernel = [sigma_m / spacing_y, sigma_m / spacing_x];
+    let [pad_y, pad_x] = kernel.map(|axis| (3.0 * axis).ceil() as usize);
+    let padded = (rows + 2 * pad_y, cols + 2 * pad_x);
+    let (mut wx, mut w, mut m) = (
+        Array2::<f64>::zeros(padded),
+        Array2::<f64>::zeros(padded),
+        Array2::<f64>::zeros(padded),
+    );
+    ndarray::Zip::indexed(&values)
+        .and(&sigma)
+        .for_each(|(row, col), &value, &s| {
+            if value.is_finite() && positive(s) {
+                let weight = 1.0 / (s * s);
+                let at = (row + pad_y, col + pad_x);
+                wx[at] = weight * value;
+                w[at] = weight;
+                m[at] = 1.0;
+            }
+        });
+    let numerator = gaussian_lowpass(wx.view(), kernel);
+    let denominator = gaussian_lowpass(w.view(), kernel);
+    let mass = gaussian_lowpass(m.view(), kernel);
+    // k² is a Gaussian of σ/√2 scaled by 1/(4π σ_y σ_x) (pixel units).
+    let squared = gaussian_lowpass(w.view(), kernel.map(|axis| axis / 2f64.sqrt()));
+    let k2_scale = 1.0 / (4.0 * PI * kernel[0] * kernel[1]);
+    let mut estimate = Array2::from_elem((rows, cols), f64::NAN);
+    let mut spread = Array2::from_elem((rows, cols), f64::NAN);
+    for row in 0..rows {
+        for col in 0..cols {
+            let at = (row + pad_y, col + pad_x);
+            if mass[at] >= min_weight && denominator[at] > 0.0 {
+                estimate[(row, col)] = numerator[at] / denominator[at];
+                spread[(row, col)] = (squared[at].max(0.0) * k2_scale).sqrt() / denominator[at];
+            }
+        }
+    }
+    Ok((estimate, spread))
+}
+
 /// Filter `sigma` (in pixels) giving a `wavelength_cutoff` half-power point.
 fn filter_sigma(wavelength_cutoff: f64, pixel_spacing: f64) -> f64 {
     let sigma_f = 1.0 / wavelength_cutoff / (1.0 / 0.5f64).ln().sqrt();

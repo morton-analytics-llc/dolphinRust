@@ -66,7 +66,6 @@ fn config(dir: &Path, acquisitions: Vec<PairAcquisition>) -> PairsConfig {
         bounds: None,
         nisar_geometry_group: None,
         nisar_ellipsoidal_dem_file: None,
-        ionosphere_lowpass_wavelength_m: None,
     }
 }
 
@@ -284,8 +283,11 @@ fn every_pair_cog_carries_the_six_pair_tags() {
 
 const MAIN_HZ: f64 = 1.2575e9;
 const SIDE_HZ: f64 = 1.2935e9;
-const SIDE_SPACING_M: f64 = 40.0;
-const MAIN_SPACING_M: f64 = 20.0;
+// Posted far coarser than NISAR so the planted screens sit well above the published
+// 2.64 km ionosphere filter scale: these tests check the estimator's algebra and
+// nodata handling, not the filter's passband.
+const SIDE_SPACING_M: f64 = 4_000.0;
+const MAIN_SPACING_M: f64 = 2_000.0;
 const ORIGIN_X: f64 = 500_000.0;
 const ORIGIN_Y: f64 = 4_200_000.0;
 const EPSG: u32 = 32612;
@@ -478,7 +480,6 @@ fn nisar_pair(dir: &Path, side_n: usize, nan: NanPixels) -> PairsConfig {
         bounds: None,
         nisar_geometry_group: Some(RADAR_GRID.into()),
         nisar_ellipsoidal_dem_file: Some(dem),
-        ionosphere_lowpass_wavelength_m: Some(400.0),
     }
 }
 

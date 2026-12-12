@@ -56,7 +56,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
-use dolphin_filtering::masked_gaussian_lowpass;
+use dolphin_filtering::{masked_gaussian_lowpass, weighted_gaussian_lowpass};
 use ndarray::{s, Array2, ArrayView2, Zip};
 use rayon::prelude::*;
 use thiserror::Error;
@@ -449,6 +449,155 @@ pub fn lowpass_ionosphere(
             });
     }
     Ok(lowpassed)
+}
+
+/// Standard deviation (Gaussian σ, metres) of the ionosphere filter: ISCE3's NISAR
+/// default (`share/nisar/defaults/insar.yaml`, `ionosphere_phase_correction`
+/// `filter_kernel_sigma` 33 px on the 80 m ionosphere grid), consistent with the
+/// 100 px at 30 m of Fattahi and Liang's ISCE2 implementation (σ ≈ 3 km).
+pub const IONOSPHERE_FILTER_SIGMA_M: f64 = 2_640.0;
+/// Posting (m) the two bands are multilooked to before unwrapping and estimation
+/// (ISCE3 computes the ionosphere at the 80 m unwrap posting).
+pub const IONOSPHERE_POSTING_M: f64 = 80.0;
+/// Coherence each band must exceed for a pixel to enter the estimate (ISCE3
+/// `mask_type: coherence`, `coherence_threshold` 0.5 on both bands).
+pub const IONOSPHERE_COHERENCE_THRESHOLD: f32 = 0.5;
+/// Coherence cap in [`split_spectrum_sigma`].
+pub const MAX_SIGMA_COHERENCE: f64 = 0.999;
+
+/// σ (rad) of [`estimate_ionosphere`] at a pixel with band coherences `gamma_a`,
+/// `gamma_b` over `looks_a`, `looks_b` looks (NISAR ATBD §5.11.1; Gomba et al. 2016
+/// eq. 36): per band `σ_k² = (1 − γ_k²)/(2·N_k·γ_k²)`, and with `r = f_B/f_A`,
+/// `σ² = (r²/(1 − r²))²·σ_A² + (r/(1 − r²))²·σ_B²`. NaN for a coherence outside (0, 1].
+/// Coherence is capped at [`MAX_SIGMA_COHERENCE`] so a noiseless pixel keeps a finite
+/// weight (a numerical floor, not a published value).
+#[must_use]
+pub fn split_spectrum_sigma(
+    gamma_a: f64,
+    gamma_b: f64,
+    looks_a: f64,
+    looks_b: f64,
+    main_hz: f64,
+    side_hz: f64,
+) -> f64 {
+    let band = |gamma: f64, looks: f64| match gamma > 0.0 && gamma <= 1.0 {
+        true => {
+            let gamma = gamma.min(MAX_SIGMA_COHERENCE);
+            (1.0 - gamma * gamma) / (2.0 * looks * gamma * gamma)
+        }
+        false => f64::NAN,
+    };
+    let r = side_hz / main_hz;
+    let d = 1.0 - r * r;
+    ((r * r / d).powi(2) * band(gamma_a, looks_a) + (r / d).powi(2) * band(gamma_b, looks_b)).sqrt()
+}
+
+/// Correct the integer unwrapping errors of both bands in place against filtered
+/// dispersive (`dispersive`, the ionospheric phase at `f_A`) and non-dispersive
+/// phase (ISCE3 `main_side_band`; Gomba et al. 2016 eqs. 28–29), with `r = f_B/f_A`:
+///
+/// ```text
+/// d = round([(1 − r)·φ̂_nd + (1 − 1/r)·φ̂_i + φ_B − φ_A] / 2π)
+/// k = round([φ_A + φ_B − (1 + r)·φ̂_nd − (1 + 1/r)·φ̂_i − 2π·d] / 4π)
+/// φ_A ← φ_A − 2π·k,   φ_B ← φ_B − 2π·(k + d)
+/// ```
+///
+/// Pixels where any input is non-finite are left unchanged. Returns the number of
+/// pixels changed.
+///
+/// # Errors
+/// Shape mismatch or unusable frequencies.
+pub fn correct_band_cycles(
+    main: &mut Array2<f64>,
+    side: &mut Array2<f64>,
+    nondispersive: ArrayView2<f64>,
+    dispersive: ArrayView2<f64>,
+    main_hz: f64,
+    side_hz: f64,
+) -> Result<usize, SplitSpectrumError> {
+    for other in [side.dim(), nondispersive.dim(), dispersive.dim()] {
+        if other != main.dim() {
+            return Err(SplitSpectrumError::ShapeMismatch {
+                main: main.dim(),
+                side: other,
+            });
+        }
+    }
+    let r = frequency_ratio(main_hz, side_hz)?;
+    let mut changed = 0;
+    Zip::from(main)
+        .and(side)
+        .and(nondispersive)
+        .and(dispersive)
+        .for_each(|phi_a, phi_b, &nd, &iono| {
+            if !(phi_a.is_finite() && phi_b.is_finite() && nd.is_finite() && iono.is_finite()) {
+                return;
+            }
+            let d = (((1.0 - r) * nd + (1.0 - 1.0 / r) * iono + *phi_b - *phi_a) / TAU).round();
+            let k = ((*phi_a + *phi_b - (1.0 + r) * nd - (1.0 + 1.0 / r) * iono - TAU * d)
+                / (2.0 * TAU))
+                .round();
+            if k != 0.0 || d != 0.0 {
+                *phi_a -= TAU * k;
+                *phi_b -= TAU * (k + d);
+                changed += 1;
+            }
+        });
+    Ok(changed)
+}
+
+/// [`weighted_gaussian_lowpass`] at [`IONOSPHERE_FILTER_SIGMA_M`] within each connected
+/// component (offsets between components never bleed across their edges). Returns the
+/// filtered field and its σ, NaN outside every component and where the weighted mass
+/// is below [`LOWPASS_MIN_WEIGHT`].
+///
+/// # Errors
+/// [`SplitSpectrumError::LabelShapeMismatch`] or [`SplitSpectrumError::Filter`].
+pub fn weighted_lowpass_ionosphere(
+    values: ArrayView2<f64>,
+    sigma: ArrayView2<f64>,
+    components: ArrayView2<u32>,
+    pixel_spacing_m: [f64; 2],
+) -> Result<(Array2<f64>, Array2<f64>), SplitSpectrumError> {
+    if components.dim() != values.dim() || sigma.dim() != values.dim() {
+        return Err(SplitSpectrumError::LabelShapeMismatch {
+            labels: components.dim(),
+            phase: values.dim(),
+        });
+    }
+    let mut filtered = Array2::from_elem(values.dim(), f64::NAN);
+    let mut spread = Array2::from_elem(values.dim(), f64::NAN);
+    for (label, bounds) in component_bounds(values, components) {
+        if label == 0 {
+            continue;
+        }
+        let window = s![bounds[0]..bounds[1], bounds[2]..bounds[3]];
+        let labels = components.slice(window);
+        let own = Zip::from(&labels).map_collect(|&other| other == label);
+        let weights = Zip::from(sigma.slice(window))
+            .and(&own)
+            .map_collect(|&s, &ok| if ok { s } else { f64::NAN });
+        let (value, sd) = weighted_gaussian_lowpass(
+            values.slice(window),
+            weights.view(),
+            IONOSPHERE_FILTER_SIGMA_M,
+            pixel_spacing_m,
+            LOWPASS_MIN_WEIGHT,
+        )
+        .map_err(SplitSpectrumError::Filter)?;
+        Zip::from(filtered.slice_mut(window))
+            .and(spread.slice_mut(window))
+            .and(&value)
+            .and(&sd)
+            .and(&own)
+            .for_each(|out, out_sd, &v, &e, &ok| {
+                if ok {
+                    *out = v;
+                    *out_sd = e;
+                }
+            });
+    }
+    Ok((filtered, spread))
 }
 
 /// `[row_start, row_stop, col_start, col_stop]` of each label's finite pixels.

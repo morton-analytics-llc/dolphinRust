@@ -43,7 +43,9 @@ pub use covariance_artifact::{
     CovarianceArtifactManifest, CovarianceArtifactTransaction, COVARIANCE_OPERATOR_FILENAME,
     COVARIANCE_OPERATOR_MANIFEST_FILENAME,
 };
-pub use crop::{BoundsError, ProcessingBoundsProvenance, UnwrapComponentProvenance};
+pub use crop::{
+    bounded_output_grid, BoundsError, ProcessingBoundsProvenance, UnwrapComponentProvenance,
+};
 pub use cslc_covariance_source::{
     empirical_factor_config, CslcCovarianceGenerationResolverBundle, CslcCovarianceManifest,
     CslcCovarianceResolverMetrics, CslcCovarianceSourceResolver, CslcCovarianceValidityReader,
