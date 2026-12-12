@@ -813,6 +813,32 @@ pub fn process_nisar_stack(
     client: &AsfClient,
     request: &NisarStackRequest,
 ) -> Result<Vec<StackOutput>> {
+    run_stack(client, request, false)
+}
+
+/// [`process_nisar_stack`] coregistered to its own reference: when
+/// `request.reference` is `None`, the earliest date of the window is
+/// geocoded from geometry alone (or its file reused when already written)
+/// and every later date takes that file as its reference.
+///
+/// # Errors
+/// As [`process_nisar_stack`].
+pub fn process_coregistered_stack(
+    client: &AsfClient,
+    request: &NisarStackRequest,
+) -> Result<Vec<StackOutput>> {
+    run_stack(client, request, true)
+}
+
+/// The stack loop; with `own_reference` the first output becomes the
+/// reference of the rest when the request names none.
+fn run_stack(
+    client: &AsfClient,
+    request: &NisarStackRequest,
+    own_reference: bool,
+) -> Result<Vec<StackOutput>> {
+    let mut request = request.clone();
+    let request = &mut request;
     let label = stack_label(request)?;
     let mut records = Vec::new();
     for &frame in &request.frames {
@@ -847,16 +873,20 @@ pub fn process_nisar_stack(
     let mut outputs = Vec::with_capacity(passes.len());
     for pass in &passes {
         let start = pass[0].1.start;
-        if let Some(path) = existing(&request.output_dir, &label, start)? {
-            outputs.push(StackOutput {
+        let output = match existing(&request.output_dir, &label, start)? {
+            Some(path) => StackOutput {
                 sensing_start: start,
                 path,
                 written: false,
                 gim_product: None,
-            });
-            continue;
+            },
+            None => process_date(client, request, &label, pass, &mut dem)?,
+        };
+        if own_reference && request.reference.is_none() {
+            tracing::info!(reference = %output.path.display(), "stack reference date");
+            request.reference = Some(output.path.clone());
         }
-        outputs.push(process_date(client, request, &label, pass, &mut dem)?);
+        outputs.push(output);
     }
     Ok(outputs)
 }
