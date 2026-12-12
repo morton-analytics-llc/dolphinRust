@@ -489,8 +489,7 @@ pub fn split_spectrum_sigma(
     };
     let r = side_hz / main_hz;
     let d = 1.0 - r * r;
-    ((r * r / d).powi(2) * band(gamma_a, looks_a) + (r / d).powi(2) * band(gamma_b, looks_b))
-        .sqrt()
+    ((r * r / d).powi(2) * band(gamma_a, looks_a) + (r / d).powi(2) * band(gamma_b, looks_b)).sqrt()
 }
 
 /// Correct the integer unwrapping errors of both bands in place against filtered

@@ -1289,14 +1289,9 @@ fn masked_sigma(
         .and(side_coherence)
         .map_collect(|&ga, &gb| {
             match ga > IONOSPHERE_COHERENCE_THRESHOLD && gb > IONOSPHERE_COHERENCE_THRESHOLD {
-                true => split_spectrum_sigma(
-                    f64::from(ga),
-                    f64::from(gb),
-                    looks_a,
-                    looks_b,
-                    f_a,
-                    f_b,
-                ),
+                true => {
+                    split_spectrum_sigma(f64::from(ga), f64::from(gb), looks_a, looks_b, f_a, f_b)
+                }
                 false => f64::NAN,
             }
         })
@@ -1304,7 +1299,10 @@ fn masked_sigma(
 
 /// Complex mean of `ref · conj(sec)` over each `looks` block and its coherence
 /// `|Σ r·s*| / √(Σ|r|²·Σ|s|²)` over the same samples.
-fn multilook_with_coherence(stack: ArrayView3<Cf64>, looks: Strides) -> (Array2<Cf32>, Array2<f32>) {
+fn multilook_with_coherence(
+    stack: ArrayView3<Cf64>,
+    looks: Strides,
+) -> (Array2<Cf32>, Array2<f32>) {
     let (_, rows, cols) = stack.dim();
     let shape = looks.out_shape((rows, cols));
     let mut ifg = Array2::from_elem(shape, Cf32::new(0.0, 0.0));
@@ -1318,7 +1316,11 @@ fn multilook_with_coherence(stack: ArrayView3<Cf64>, looks: Strides) -> (Array2<
             let (cross, power_r, power_s) = Zip::from(stack.index_axis(Axis(0), 0).slice(window))
                 .and(stack.index_axis(Axis(0), 1).slice(window))
                 .fold((Cf64::new(0.0, 0.0), 0.0, 0.0), |acc, &r, &sec| {
-                    (acc.0 + r * sec.conj(), acc.1 + r.norm_sqr(), acc.2 + sec.norm_sqr())
+                    (
+                        acc.0 + r * sec.conj(),
+                        acc.1 + r.norm_sqr(),
+                        acc.2 + sec.norm_sqr(),
+                    )
                 });
             let mean = cross / count;
             *out = Cf32::new(mean.re as f32, mean.im as f32);
@@ -1358,10 +1360,12 @@ fn upsample_bilinear(coarse: &Array2<f64>, looks: Strides, shape: (usize, usize)
                 (1.0 - fr) * ((1.0 - fc) * corners[0] + fc * corners[1])
                     + fr * ((1.0 - fc) * corners[2] + fc * corners[3])
             }
-            false => coarse[(
-                if fr < 0.5 { r0 } else { r1 },
-                if fc < 0.5 { c0 } else { c1 },
-            )],
+            false => {
+                coarse[(
+                    if fr < 0.5 { r0 } else { r1 },
+                    if fc < 0.5 { c0 } else { c1 },
+                )]
+            }
         }
     })
 }

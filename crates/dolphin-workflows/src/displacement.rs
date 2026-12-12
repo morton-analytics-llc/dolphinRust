@@ -1633,15 +1633,16 @@ fn scale_outputs(cfg: &DisplacementWorkflow, spatial: &SpatialProducts) -> Scale
             .map(|v| v.mapv(|value| value * phase_to_disp.abs())),
         // The split-spectrum screens' estimation error adds in quadrature.
         velocity_sigma: spatial.velocity_sigma_rad.as_ref().map(|v| {
-            let total = match &spatial.corrections.ionosphere_velocity_sigma {
-                Some(iono) => ndarray::Zip::from(v)
-                    .and(iono)
-                    .map_collect(|&fit, &added| match added.is_finite() {
-                        true => fit.hypot(added),
-                        false => fit,
+            let total =
+                match &spatial.corrections.ionosphere_velocity_sigma {
+                    Some(iono) => ndarray::Zip::from(v).and(iono).map_collect(|&fit, &added| {
+                        match added.is_finite() {
+                            true => fit.hypot(added),
+                            false => fit,
+                        }
                     }),
-                None => v.clone(),
-            };
+                    None => v.clone(),
+                };
             total.mapv(|value| value * phase_to_disp.abs())
         }),
         seasonal_amplitude: scaled_terms.seasonal_amplitude_rad,

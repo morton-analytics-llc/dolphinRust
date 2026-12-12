@@ -204,8 +204,12 @@ pub(crate) fn split_spectrum_delay(
     let per_date = invert_screens(pairs, &screens, date_files.len())?;
     let (delay, dates) = to_output_delay(&per_date, grid.geo, geo, shape, wavelength_m);
     let rate_sigma = rate_sigma(pairs, &sigmas, acquisition_utc)?;
-    let velocity_sigma_rad_yr =
-        resample_bilinear(rate_sigma.view(), grid.geo.geotransform, geo.geotransform, shape);
+    let velocity_sigma_rad_yr = resample_bilinear(
+        rate_sigma.view(),
+        grid.geo.geotransform,
+        geo.geotransform,
+        shape,
+    );
     let mm_per_rad = wavelength_m / (4.0 * std::f64::consts::PI) * 1000.0;
     let mut finite_sigma: Vec<f64> = velocity_sigma_rad_yr
         .iter()
@@ -243,7 +247,10 @@ fn rate_sigma(
     let n = pairs.len();
     // A pair with no estimate is NaN in every screen, so the screen solve leaves it out;
     // its row is NaN here so the operator leaves it out too.
-    let used: Vec<bool> = sigmas.iter().map(|s| s.iter().any(|v| v.is_finite())).collect();
+    let used: Vec<bool> = sigmas
+        .iter()
+        .map(|s| s.iter().any(|v| v.is_finite()))
+        .collect();
     let mut identity = Array3::<f64>::zeros((n, 1, n));
     for k in 0..n {
         for p in 0..n {
@@ -537,7 +544,9 @@ mod tests {
             Array2::from_elem((1, 2), 0.1),
             Array2::from_elem((1, 2), f64::NAN),
         ];
-        let t0 = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap().to_utc();
+        let t0 = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
         let year = chrono::Duration::seconds((365.25 * 86_400.0) as i64);
         let utc = [t0, t0 + year / 2, t0 + year];
         let sigma = rate_sigma(&pairs, &sigmas, &utc).unwrap();

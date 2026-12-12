@@ -161,7 +161,10 @@ pub fn weighted_gaussian_lowpass(
     }
     let positive = |v: f64| v.is_finite() && v > 0.0;
     let [spacing_y, spacing_x] = pixel_spacing;
-    if ![sigma_m, spacing_y, spacing_x, min_weight].into_iter().all(positive) {
+    if ![sigma_m, spacing_y, spacing_x, min_weight]
+        .into_iter()
+        .all(positive)
+    {
         return Err("sigma_m, pixel_spacing and min_weight must be finite and positive");
     }
     let (rows, cols) = values.dim();

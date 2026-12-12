@@ -343,7 +343,14 @@ pub fn bounded_output_grid(
     Ok(FrameGrid {
         geo: GeoInfo {
             epsg: frame.geo.epsg,
-            geotransform: [left, frame.geo.geotransform[1], 0.0, top, 0.0, frame.geo.geotransform[5]],
+            geotransform: [
+                left,
+                frame.geo.geotransform[1],
+                0.0,
+                top,
+                0.0,
+                frame.geo.geotransform[5],
+            ],
         },
         rows: target.height(),
         cols: target.width(),
@@ -580,7 +587,12 @@ mod tests {
         let grid = bounded_output_grid(native, (60, 120), strides, bounds, 32611).unwrap();
         let gt = grid.geo.geotransform;
         assert_eq!(
-            [gt[0], gt[3] + grid.rows as f64 * gt[5], gt[0] + grid.cols as f64 * gt[1], gt[3]],
+            [
+                gt[0],
+                gt[3] + grid.rows as f64 * gt[5],
+                gt[0] + grid.cols as f64 * gt[1],
+                gt[3]
+            ],
             plan.provenance.actual_output_bounds
         );
         assert_eq!((gt[1], gt[5]), (180.0, -90.0));
