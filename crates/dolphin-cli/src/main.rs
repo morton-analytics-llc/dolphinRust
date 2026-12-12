@@ -99,7 +99,9 @@ enum Command {
         no_ionosphere: bool,
     },
     /// Build a geocoded NISAR stack from raw NISAR L1 RSLC on ASF (no GSLC),
-    /// in the NISAR GSLC layout that `input_type: l1_nisar` reads.
+    /// in the NISAR GSLC layout that `input_type: l1_nisar` reads. The
+    /// earliest date is the stack reference; every later date is
+    /// coregistered to it (residual amplitude offsets).
     Nisar {
         /// Track (relative orbit).
         #[arg(long)]
@@ -219,11 +221,11 @@ fn main() -> Result<()> {
             };
             let day = |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0).map(|t| t.and_utc());
             let request = dolphin_l1::nisar_stack::NisarStackRequest {
-                frame: dolphin_l1::rslc::NisarFrame {
+                frames: vec![dolphin_l1::rslc::NisarFrame {
                     track,
                     direction: direction.to_ascii_uppercase(),
                     frame,
-                },
+                }],
                 start: day(start).context("start date")?,
                 end: day(end + chrono::Duration::days(1)).context("end date")?,
                 epsg,
@@ -233,16 +235,12 @@ fn main() -> Result<()> {
                 cache_dir: cache,
                 output_dir: out,
                 ionosphere: !no_ionosphere,
+                reference: None,
             };
             let client = dolphin_l1::rslc::AsfClient::from_env()?;
-            for output in dolphin_l1::nisar_stack::process_nisar_stack(&client, &request)? {
-                let state = if output.written { "wrote" } else { "current" };
-                println!(
-                    "{}  {state}  {}",
-                    output.sensing_start,
-                    output.path.display()
-                );
-            }
+            print_outputs(&dolphin_l1::nisar_stack::process_coregistered_stack(
+                &client, &request,
+            )?);
             Ok(())
         }
     }
@@ -251,8 +249,13 @@ fn main() -> Result<()> {
 /// Run the Sentinel-1 raw front end and print one line per date.
 fn cslc(request: &dolphin_l1::stack::StackRequest) -> Result<()> {
     let mut client = dolphin_l1::CdseClient::from_env()?;
-    let outputs = dolphin_l1::stack::process_stack(&mut client, request)?;
-    for output in &outputs {
+    print_outputs(&dolphin_l1::stack::process_stack(&mut client, request)?);
+    Ok(())
+}
+
+/// One line per date: sensing start, written or current, path.
+fn print_outputs(outputs: &[dolphin_l1::stack::StackOutput]) {
+    for output in outputs {
         let state = if output.written { "wrote" } else { "current" };
         println!(
             "{}  {state}  {}",
@@ -260,7 +263,6 @@ fn cslc(request: &dolphin_l1::stack::StackRequest) -> Result<()> {
             output.path.display()
         );
     }
-    Ok(())
 }
 
 /// Parse a displacement config from YAML.
