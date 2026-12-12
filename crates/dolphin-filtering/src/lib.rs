@@ -7,4 +7,6 @@
 pub mod fft;
 pub mod filters;
 
-pub use filters::{filter_long_wavelength, goldstein, masked_gaussian_lowpass};
+pub use filters::{
+    filter_long_wavelength, goldstein, masked_gaussian_fill, masked_gaussian_lowpass,
+};
