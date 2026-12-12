@@ -25,7 +25,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::dem::{Dem, LonLatBounds};
 use crate::error::{L1Error, Result};
 use crate::grid::{GeoGrid, Projection};
-use crate::nisar_geocode::{geocode_band, los_cube, GeocodedBand};
+use crate::nisar_geocode::{geocode_band, images_grid, los_cube, GeocodedBand};
 use crate::nisar_h5::{write_nisar, NisarProvenance};
 use crate::nisar_tec::{tec_corrections, TecCorrections};
 use crate::rslc::{AsfClient, GranuleRecord, NisarFrame, Rslc};
@@ -88,7 +88,11 @@ pub fn x_posting(range_bandwidth: f64) -> Result<f64> {
 /// # Errors
 /// Empty bounds or an unsupported bandwidth.
 pub fn band_grid(epsg: u32, bounds: [f64; 4], range_bandwidth: f64) -> Result<GeoGrid> {
-    let dx = x_posting(range_bandwidth)?;
+    lattice_grid(epsg, bounds, x_posting(range_bandwidth)?, Y_POSTING)
+}
+
+/// `bounds` snapped outward to the lattice, posted `dx` × `dy` (m).
+fn lattice_grid(epsg: u32, bounds: [f64; 4], dx: f64, dy: f64) -> Result<GeoGrid> {
     let [xmin, ymin, xmax, ymax] = bounds;
     let (x0, x1) = (
         (xmin / LATTICE).floor() * LATTICE,
@@ -104,11 +108,11 @@ pub fn band_grid(epsg: u32, bounds: [f64; 4], range_bandwidth: f64) -> Result<Ge
     Ok(GeoGrid {
         epsg,
         x0: x0 + dx / 2.0,
-        y0: y1 - Y_POSTING / 2.0,
+        y0: y1 - dy / 2.0,
         dx,
-        dy: -Y_POSTING,
+        dy: -dy,
         cols: ((x1 - x0) / dx).round() as usize,
-        rows: ((y1 - y0) / Y_POSTING).round() as usize,
+        rows: ((y1 - y0) / dy).round() as usize,
     })
 }
 
@@ -251,6 +255,30 @@ fn process_date(
     dem: &mut Option<Dem>,
 ) -> Result<StackOutput> {
     let rslc = Rslc::open_remote(client, record)?;
+    let &first_frequency = request
+        .frequencies
+        .first()
+        .ok_or_else(|| L1Error::Product("no frequencies requested".into()))?;
+    if dem.is_none() {
+        let grid = band_grid(
+            request.epsg,
+            request.bounds,
+            rslc.band(first_frequency)?.range_bandwidth,
+        )?;
+        *dem = Some(stack_dem(&grid)?);
+    }
+    let Some(dem) = dem.as_ref() else {
+        unreachable!("DEM initialised above")
+    };
+    // Whether frequency A images the grid at all, decided on the 40 m
+    // lattice before the TEC download and any pixel read (#982).
+    let coarse = lattice_grid(request.epsg, request.bounds, LATTICE, LATTICE)?;
+    if !images_grid(&rslc, rslc.band('A')?, dem, &coarse)? {
+        return Err(L1Error::NotImaged(format!(
+            "{} frequencyA has no valid sample under the requested grid",
+            rslc.granule_id
+        )));
+    }
     let tec_file = request
         .ionosphere
         .then(|| {
@@ -264,12 +292,6 @@ fn process_date(
     for &frequency in &request.frequencies {
         let band = rslc.band(frequency)?;
         let grid = band_grid(request.epsg, request.bounds, band.range_bandwidth)?;
-        if dem.is_none() {
-            *dem = Some(stack_dem(&grid)?);
-        }
-        let Some(dem) = dem.as_ref() else {
-            unreachable!("DEM initialised above")
-        };
         let tec: Option<TecCorrections> = tec_file
             .as_deref()
             .map(|p| tec_corrections(p, &rslc, band))
@@ -284,9 +306,6 @@ fn process_date(
         )?;
         bands.push((frequency, geocoded));
     }
-    let Some(dem) = dem.as_ref() else {
-        return Err(L1Error::Product("no frequencies requested".into()));
-    };
     let (first_frequency, first) = bands
         .first()
         .ok_or_else(|| L1Error::Product("no frequencies requested".into()))?;
@@ -327,7 +346,8 @@ fn process_date(
 /// written are left as they are.
 ///
 /// # Errors
-/// Catalogue, network, geometry or write failures.
+/// Catalogue, network, geometry or write failures; [`L1Error::NotImaged`]
+/// for a date whose frequency A has no valid sample under the grid.
 pub fn process_nisar_stack(
     client: &AsfClient,
     request: &NisarStackRequest,

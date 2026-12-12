@@ -67,6 +67,12 @@ pub enum L1Error {
     #[error("product: {0}")]
     Product(String),
 
+    /// No pixel of the requested grid falls in the product's valid swath
+    /// (`validSamplesSubSwath*` of frequency A): the frame does not image it.
+    /// Decided from metadata and geometry before any pixel data is read.
+    #[error("not imaged: {0}")]
+    NotImaged(String),
+
     /// A geometry solve did not converge or left the valid domain.
     #[error("geometry: {0}")]
     Geometry(String),

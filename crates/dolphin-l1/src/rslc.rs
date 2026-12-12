@@ -494,6 +494,23 @@ impl RslcBand {
             })
             .map_or(0, |k| (k + 1) as u8)
     }
+
+    /// `true` when any line in `lines` holds a valid sample in `samples`
+    /// (both inclusive; parts outside the swath hold none).
+    pub fn any_valid(&self, lines: (i64, i64), samples: (i64, i64)) -> bool {
+        let Ok(first) = usize::try_from(lines.0.max(0)) else {
+            return false;
+        };
+        let count =
+            usize::try_from(lines.1.saturating_sub(lines.0.max(0)).saturating_add(1)).unwrap_or(0);
+        self.valid_samples.iter().any(|swath| {
+            swath
+                .iter()
+                .skip(first)
+                .take(count)
+                .any(|&[a, b]| a < b && i64::from(a) <= samples.1 && samples.0 < i64::from(b))
+        })
+    }
 }
 
 /// Attitude quaternions as stored in the RSLC.
@@ -834,6 +851,34 @@ mod tests {
         assert!((lut.eval(-3.0, 400.0) - 2.0).abs() < 1e-12);
         assert!(lut.contains(10.0, 100.0));
         assert!(!lut.contains(10.1, 100.0));
+    }
+
+    #[test]
+    fn any_valid_intersects_the_sub_swath_intervals() {
+        let band = RslcBand {
+            frequency: 'A',
+            starting_range: 0.0,
+            range_spacing: 1.0,
+            samples: 100,
+            center_frequency: 1.25e9,
+            range_bandwidth: 20e6,
+            polarizations: vec!["HH".into()],
+            doppler: Lut2d {
+                times: vec![0.0],
+                ranges: vec![0.0],
+                values: Array2::zeros((1, 1)),
+            },
+            valid_samples: vec![
+                vec![[0, 0], [10, 20], [10, 20]],
+                vec![[0, 0], [0, 0], [50, 60]],
+            ],
+        };
+        assert!(band.any_valid((1, 1), (19, 30)));
+        assert!(!band.any_valid((1, 1), (20, 30)));
+        assert!(!band.any_valid((0, 0), (0, 99)));
+        assert!(band.any_valid((-5, 2), (59, 70)));
+        assert!(!band.any_valid((3, i64::MAX), (0, 99)));
+        assert!(!band.any_valid((-9, -1), (0, 99)));
     }
 
     fn record(name: &str) -> GranuleRecord {

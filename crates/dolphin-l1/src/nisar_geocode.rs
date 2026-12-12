@@ -43,6 +43,11 @@ use crate::rslc::{Rslc, RslcBand};
 const CHIP_HALF: i64 = 4;
 /// Mask value where nothing was geocoded.
 pub const MASK_FILL: u8 = 255;
+/// Lines and samples a [`images_grid`] footprint is grown by on each side:
+/// what the check leaves out of the geometry, i.e. the ionospheric and tide
+/// timing terms (about 1 m of slant range and 0.15 line, [`crate::nisar_tec`])
+/// and relief inside a coarse cell, which its corners do not see.
+const FOOTPRINT_PAD: i64 = 16;
 /// Output pixels per tile side. Each tile is located, windowed in the RSLC
 /// and sampled on its own, so memory follows the tile, not the grid (#247).
 const TILE: usize = 1024;
@@ -79,8 +84,33 @@ struct Locator<'a> {
     t_mid: f64,
 }
 
-impl Locator<'_> {
+impl<'a> Locator<'a> {
+    fn new(
+        rslc: &'a Rslc,
+        band: &'a RslcBand,
+        dem: &'a Dem,
+        tec: Option<&'a TecCorrections>,
+    ) -> Self {
+        let mid: DateTime<Utc> = rslc.datetime(rslc.line_time(0.5 * rslc.lines as f64));
+        Self {
+            rslc,
+            band,
+            dem,
+            tec,
+            tide: tide_bodies(mid.naive_utc()),
+            t_mid: rslc.orbit.seconds(mid),
+        }
+    }
+
     fn locate(&self, lon: f64, lat: f64) -> Option<Located> {
+        let at = self.locate_unbounded(lon, lat)?;
+        let inside = (0.0..=(self.rslc.lines - 1) as f64).contains(&at.line)
+            && (0.0..=(self.band.samples - 1) as f64).contains(&at.sample);
+        inside.then_some(at)
+    }
+
+    /// [`Self::locate`] without the swath bounds check.
+    fn locate_unbounded(&self, lon: f64, lat: f64) -> Option<Located> {
         let height = self.dem.height(lon, lat).ok().filter(|h| h.is_finite())?;
         let (la, lo) = (lat.to_radians(), lon.to_radians());
         let target = llh_to_ecef(la, lo, height);
@@ -101,15 +131,12 @@ impl Locator<'_> {
             None => (0.0, 0.0),
         };
         let time = radar.azimuth_time + azimuth_shift;
-        let at = Located {
+        Some(Located {
             line: (time - self.rslc.first_line_time) / self.rslc.line_spacing,
             sample: (range + range_shift + tide_range - self.band.starting_range)
                 / self.band.range_spacing,
             geometric_range: range,
-        };
-        let inside = (0.0..=(self.rslc.lines - 1) as f64).contains(&at.line)
-            && (0.0..=(self.band.samples - 1) as f64).contains(&at.sample);
-        inside.then_some(at)
+        })
     }
 
     /// GSLC mask value of a located pixel.
@@ -241,15 +268,7 @@ pub fn geocode_band(
     grid: &GeoGrid,
     tec: Option<&TecCorrections>,
 ) -> Result<GeocodedBand> {
-    let mid: DateTime<Utc> = rslc.datetime(rslc.line_time(0.5 * rslc.lines as f64));
-    let locator = Locator {
-        rslc,
-        band,
-        dem,
-        tec,
-        tide: tide_bodies(mid.naive_utc()),
-        t_mid: rslc.orbit.seconds(mid),
-    };
+    let locator = Locator::new(rslc, band, dem, tec);
     let projection = Projection::new(grid.epsg)?;
     let x = grid.x_coordinates();
     let kernel = SincKernel::new();
@@ -320,6 +339,73 @@ pub fn geocode_band(
         layers,
         mask,
     })
+}
+
+/// Whether `band` of `rslc` images any pixel of `grid`, from metadata and
+/// DEM geometry alone: no pixel data is read.
+///
+/// Each grid pixel is taken as a cell; its four corners are located (orbit
+/// and DEM, no timing corrections) and the cell counts as imaged when a
+/// valid sample (`validSamplesSubSwath*`) lies in the radar box of the
+/// corners grown by [`FOOTPRINT_PAD`]. The test errs one way only: a cell
+/// that would geocode to a valid pixel always passes, while a passing cell
+/// may still geocode to none. Its cost follows the cell count, so callers
+/// pass a coarse grid over the output extent (the NISAR stack uses the 40 m
+/// lattice, the frequency-B posting: 1/64 of the 5 m frequency-A cells).
+///
+/// # Errors
+/// Projection failures.
+pub fn images_grid(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> Result<bool> {
+    let locator = Locator::new(rslc, band, dem, None);
+    let (node_rows, node_cols) = (grid.rows + 1, grid.cols + 1);
+    let mut lon = Vec::with_capacity(node_rows * node_cols);
+    let mut lat = Vec::with_capacity(node_rows * node_cols);
+    for r in 0..node_rows {
+        for c in 0..node_cols {
+            lon.push(grid.x0 + (c as f64 - 0.5) * grid.dx);
+            lat.push(grid.y0 + (r as f64 - 0.5) * grid.dy);
+        }
+    }
+    Projection::new(grid.epsg)?.to_lonlat(&mut lon, &mut lat)?;
+    let corners: Vec<Option<(f64, f64)>> = lon
+        .par_iter()
+        .zip(lat.par_iter())
+        .map(|(&lo, &la)| {
+            locator
+                .locate_unbounded(lo, la)
+                .map(|at| (at.line, at.sample))
+        })
+        .collect();
+    Ok((0..grid.rows * grid.cols).into_par_iter().any(|k| {
+        let (r, c) = (k / grid.cols, k % grid.cols);
+        let mut extent = EMPTY_EXTENT;
+        for node in [
+            r * node_cols + c,
+            r * node_cols + c + 1,
+            (r + 1) * node_cols + c,
+            (r + 1) * node_cols + c + 1,
+        ] {
+            if let Some((line, sample)) = corners[node] {
+                extent = [
+                    extent[0].min(line),
+                    extent[1].max(line),
+                    extent[2].min(sample),
+                    extent[3].max(sample),
+                ];
+            }
+        }
+        extent[0] <= extent[1]
+            && band.any_valid(
+                (
+                    (extent[0].floor() as i64).saturating_sub(FOOTPRINT_PAD),
+                    (extent[1].ceil() as i64).saturating_add(FOOTPRINT_PAD),
+                ),
+                (
+                    (extent[2].floor() as i64).saturating_sub(FOOTPRINT_PAD),
+                    (extent[3].ceil() as i64).saturating_add(FOOTPRINT_PAD),
+                ),
+            )
+    }))
 }
 
 /// Cube node spacing (m).
