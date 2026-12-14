@@ -247,6 +247,23 @@ Entry format:
   output when disabled.
 - **Added**: 2026-11-01 by scheduled scout run
 
+### D25 — Passive-shadow area-projection mask over-flags scattered cells on real S1 bursts
+- **Source**: inbound (cross-repo signal, `../eo`#1037 — found validating eo#1024/PR #1036 against
+  real Lolo Sentinel-1 bursts, `md/validation/terrain-context-lolo-2026-12-08.md`)
+- **Issue**: #292 (enhancement-labeled, NOT backlog-ready)
+- **Re-entry gate**: a design call between the two candidate fixes (per-line radar-profile
+  grouping by exact line instead of rounded line, vs. a DEM-height-error-derived tolerance) and
+  what analytic fixture can stand in for a real deep-shadow burst, since eo#1037 found no 30 m
+  DEM block in either validated burst within 1 dB of the S1 noise floor to exercise the shadow
+  criterion directly.
+- **Design sketch**: `dolphin-l1/src/terrain.rs::passive_shadow` (lines 215-247) groups footprint
+  cells by `f.line.round() as i64` before comparing look angles within a group; the fix replaces
+  that rounded grouping with exact-radar-line grouping or adds a height-error-derived tolerance.
+  Not a live production defect today (production reads the profile mask, not this one, per
+  `gp-dolphin::terrain_product::PRODUCTION_MASK`) but blocks closing the TC-09 shadow-criterion
+  validation gap on real data.
+- **Added**: 2026-12-14 by scheduled scout run
+
 ## SHIPPED
 
 ### D6 — Expose orbit ephemeris class (POE/RESORB) for processing provenance
