@@ -11,6 +11,7 @@
 pub mod blocks;
 pub mod config;
 pub mod error;
+#[cfg(feature = "process")]
 pub mod process;
 pub mod types;
 

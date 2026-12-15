@@ -12,7 +12,7 @@ homepage.workspace = true
 
 [dependencies]
 chrono.workspace = true
-dolphin-core.workspace = true
+dolphin-core = { workspace = true, features = ["process"] }
 dolphin-filtering.workspace = true
 dolphin-io.workspace = true
 ndarray.workspace = true

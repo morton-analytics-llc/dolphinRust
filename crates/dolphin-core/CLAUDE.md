@@ -17,3 +17,7 @@ Cross-cutting primitives every crate depends on. No numerics, no I/O.
 
 ## Conventions
 - Keep this crate dependency-light (no rayon/faer/gdal). Types only.
+- `process` (child-process spawning under the HDF5 library lock) is behind the opt-in
+  `process` feature, the only path to `hdf5`/libhdf5, so the numerical crates build without
+  system libraries (#285; `tests/system_library_contract.rs`). Crates that spawn children
+  enable it.
