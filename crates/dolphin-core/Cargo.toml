@@ -18,8 +18,13 @@ serde.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
-libc = "0.2"
-hdf5 = { package = "hdf5-metno", version = "0.12" }
+libc = { version = "0.2", optional = true }
+hdf5 = { package = "hdf5-metno", version = "0.12", optional = true }
+
+[features]
+# `process`: child-process spawning that holds the HDF5 library lock. Off by
+# default so the numerical crates build without the system HDF5 library.
+process = ["dep:hdf5", "dep:libc"]
 
 [lints]
 workspace = true
