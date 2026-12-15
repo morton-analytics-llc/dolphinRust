@@ -304,6 +304,12 @@ pub struct DisplacementOutput {
     /// subtracted from the series. `None` unless `correction_options.ionosphere_files`
     /// were supplied. The dominant L-band atmospheric term (`1/f²`-scaled).
     pub ionosphere_delay: Option<Array3<f64>>,
+    /// Per-date displacement (meters, same axis, grid, mask and spatial reference as
+    /// `displacement`) before any `correction_options` term was subtracted.
+    /// `None` when no correction is configured, in which case `displacement` is
+    /// already uncorrected. Validation evidence for comparing like with like
+    /// against uncorrected references (e.g. OPERA DISP-S1 `/displacement`).
+    pub uncorrected_displacement: Option<Array3<f64>>,
     /// Per-date negative tropospheric path excess (meters toward sensor), `(n_dates, rows, cols)`, that was
     /// subtracted from the series relative to acquisition 0. `None` unless timed
     /// or per-date tropospheric inputs were supplied.
@@ -753,9 +759,10 @@ fn finish_displacement(
     // on the corrected series so it cannot choose a high-coherence pixel whose
     // displacement became non-finite.
     let date_files = first_burst_files(cfg, &groups);
-    let (corrections, analysis_reference) = timed("corrections", || {
+    let (corrections, analysis_reference, uncorrected_rad) = timed("corrections", || {
         correct_then_reference(
             &mut inversion.displacement,
+            corrections_change_series(&cfg.correction_options),
             |displacement| {
                 correct_and_reference(
                     cfg,
@@ -837,6 +844,7 @@ fn finish_displacement(
     )?;
     let spatial = SpatialProducts {
         disp_rad: inversion.displacement,
+        disp_rad_uncorrected: uncorrected_rad,
         vel_rad: fit.velocity,
         velocity_estimator: fit.estimator,
         velocity_model,
@@ -993,15 +1001,30 @@ fn referenceable_pixel_count(
 
 fn correct_then_reference(
     displacement: &mut Array3<f64>,
+    keep_uncorrected: bool,
     correct: impl FnOnce(&mut Array3<f64>) -> Result<CorrectionLayers>,
     select_reference: impl FnOnce(ArrayView3<f64>) -> Result<Option<SelectedReference>>,
-) -> Result<(CorrectionLayers, Option<SelectedReference>)> {
+) -> Result<(
+    CorrectionLayers,
+    Option<SelectedReference>,
+    Option<Array3<f64>>,
+)> {
+    let mut uncorrected = keep_uncorrected.then(|| displacement.clone());
     let corrections = correct(displacement)?;
     let reference = select_reference(displacement.view())?;
     if let Some((point, _)) = reference {
         reference_to_point(displacement, point);
+        if let Some(series) = uncorrected.as_mut() {
+            reference_to_point(series, point);
+        }
     }
-    Ok((corrections, reference))
+    Ok((corrections, reference, uncorrected))
+}
+
+/// Whether any `correction_options` term changes the series, so an uncorrected copy
+/// differs from the published one.
+fn corrections_change_series(options: &dolphin_core::config::CorrectionOptions) -> bool {
+    options.is_enabled() || options.nonlinear_ramp || options.split_spectrum_ionosphere.is_some()
 }
 
 fn reference_pixel_is_valid(
@@ -1594,6 +1617,7 @@ fn velocity_model(cfg: &DisplacementWorkflow, date_files: &[PathBuf]) -> Result<
 /// together so `emit_displacement` reads as a sequence of steps.
 struct ScaledOutputs {
     displacement: Array3<f64>,
+    uncorrected_displacement: Option<Array3<f64>>,
     velocity: Array2<f64>,
     velocity_mm_yr: Array2<f64>,
     displacement_variance: Option<Array3<f64>>,
@@ -1614,6 +1638,10 @@ fn scale_outputs(cfg: &DisplacementWorkflow, spatial: &SpatialProducts) -> Scale
     let scaled_terms = scale_velocity_terms(&spatial.velocity_terms, phase_to_disp);
     ScaledOutputs {
         displacement: spatial.disp_rad.mapv(|phase| phase * phase_to_disp),
+        uncorrected_displacement: spatial
+            .disp_rad_uncorrected
+            .as_ref()
+            .map(|series| series.mapv(|phase| phase * phase_to_disp)),
         velocity: spatial.vel_rad.mapv(|rate| rate * phase_to_disp),
         velocity_mm_yr: spatial
             .vel_rad
@@ -2103,6 +2131,8 @@ fn fit_velocity_with_model(
 
 struct SpatialProducts {
     disp_rad: Array3<f64>,
+    /// `disp_rad` before corrections, kept on the same reference, mask and trim.
+    disp_rad_uncorrected: Option<Array3<f64>>,
     vel_rad: Array2<f64>,
     velocity_estimator: VelocityEstimator,
     velocity_model: VelocityModel,
@@ -2584,6 +2614,7 @@ fn emit_displacement(
         geotransform: spatial.geotransform,
         reference_point: spatial.reference_point,
         ionosphere_delay: spatial.corrections.ionosphere,
+        uncorrected_displacement: scaled.uncorrected_displacement,
         troposphere_delay: spatial.corrections.troposphere,
         solid_earth_tide_delay: spatial.corrections.solid_earth_tide,
         los_geometry: spatial.corrections.los_geometry,
@@ -2694,6 +2725,9 @@ impl SpatialProducts {
         cfg: &DisplacementWorkflow,
     ) -> Result<()> {
         reference_to_point(&mut self.disp_rad, global);
+        if let Some(series) = self.disp_rad_uncorrected.as_mut() {
+            reference_to_point(series, global);
+        }
         // Re-fit through the same front door as the whole-frame path, so the
         // configured time-function model cannot reach one and not the other.
         let fit = fit_velocity(
@@ -2738,6 +2772,9 @@ impl SpatialProducts {
         }
         let mask = &self.validity_mask;
         mask3_f64(&mut self.disp_rad, mask);
+        if let Some(series) = self.disp_rad_uncorrected.as_mut() {
+            mask3_f64(series, mask);
+        }
         mask2_f64(&mut self.vel_rad, mask);
         mask2_f64(&mut self.temporal_coherence, mask);
         if let Some(layer) = self.phase_linking_coherence.as_mut() {
@@ -2877,6 +2914,10 @@ impl SpatialProducts {
             self.reference_selection = Some(selection);
         }
         self.disp_rad = trim3(&self.disp_rad, target);
+        self.disp_rad_uncorrected = self
+            .disp_rad_uncorrected
+            .take()
+            .map(|series| trim3(&series, target));
         self.vel_rad = trim2(&self.vel_rad, target);
         self.velocity_terms.seasonal_amplitude_rad = self
             .velocity_terms
@@ -7184,6 +7225,7 @@ mod tests {
         let mut displacement = Array3::from_elem((2, 2, 2), 1.0);
         displacement[(1, 0, 1)] = f64::MAX;
         let mut products = SpatialProducts {
+            disp_rad_uncorrected: None,
             disp_rad: displacement,
             vel_rad: velocity,
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
@@ -7357,6 +7399,7 @@ mod tests {
     #[test]
     fn bounded_trim_reselects_a_target_valid_reference_when_original_is_in_halo() {
         let mut products = SpatialProducts {
+            disp_rad_uncorrected: None,
             disp_rad: Array3::from_shape_fn((2, 6, 8), |(date, row, col)| {
                 date as f64 + row as f64 * 0.1 + col as f64 * 0.01
             }),
@@ -7438,6 +7481,7 @@ mod tests {
         let mut displacement = Array3::zeros((2, 4, 4));
         displacement.slice_mut(s![.., 1..4, 1..4]).fill(f64::NAN);
         let mut products = SpatialProducts {
+            disp_rad_uncorrected: None,
             disp_rad: displacement,
             vel_rad: Array2::zeros((4, 4)),
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
@@ -7676,8 +7720,9 @@ mod tests {
             Array3::from_shape_vec((2, 1, 2), vec![10.0, 3.0, 20.0, 5.0]).unwrap();
         let corrections = Array3::from_shape_vec((2, 1, 2), vec![1.0, 4.0, 2.0, 1.0]).unwrap();
 
-        correct_then_reference(
+        let (_, _, uncorrected) = correct_then_reference(
             &mut displacement,
+            true,
             |series| {
                 *series -= &corrections;
                 Ok(CorrectionLayers {
@@ -7696,6 +7741,11 @@ mod tests {
         assert_eq!(
             displacement,
             Array3::from_shape_vec((2, 1, 2), vec![10.0, 0.0, 14.0, 0.0]).unwrap()
+        );
+        assert_eq!(
+            uncorrected,
+            Some(Array3::from_shape_vec((2, 1, 2), vec![7.0, 0.0, 15.0, 0.0]).unwrap()),
+            "the uncorrected copy keeps the corrected series' spatial reference"
         );
     }
 
@@ -8550,6 +8600,7 @@ mod tests {
         cfg.timeseries_options.mask_unwrap_loop_errors = true;
         let pairs = vec![(0, 1), (1, 2), (0, 2)];
         let products = SpatialProducts {
+            disp_rad_uncorrected: None,
             disp_rad: Array3::from_elem((2, 2, 2), f64::NAN),
             vel_rad: Array2::from_elem((2, 2), f64::NAN),
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
@@ -8638,6 +8689,7 @@ mod tests {
             velocity[point] = f64::NAN;
         }
         SpatialProducts {
+            disp_rad_uncorrected: None,
             disp_rad: Array3::from_shape_fn((2, 4, 4), |(date, row, col)| {
                 0.1 * (date + 1) as f64 + 0.01 * (row * 4 + col) as f64
             }),
@@ -9931,6 +9983,7 @@ mod tests {
         };
         cfg.input_options.wavelength = Some(2.0 * std::f64::consts::PI);
         let spatial = SpatialProducts {
+            disp_rad_uncorrected: None,
             disp_rad: Array3::zeros((1, 2, 2)),
             vel_rad: Array2::from_elem((2, 2), 6.0),
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
@@ -11157,6 +11210,7 @@ mod tests {
             // Signal scales with row so re-referencing (which subtracts the
             // reference pixel's whole series) leaves a recoverable row-to-row
             // difference rather than a flat zero.
+            disp_rad_uncorrected: None,
             disp_rad: Array3::from_shape_fn((days.len() - 1, 4, 4), |(t, row, _)| {
                 let time = days[t + 1];
                 let scale = row as f64 + 1.0;

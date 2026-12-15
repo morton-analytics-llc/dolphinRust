@@ -35,6 +35,8 @@ const CORRECTION_SOLID_EARTH_TIDE: &str = "solid_earth_tide";
 const CORRECTION_PLATE_MOTION: &str = "plate_motion";
 const CORRECTION_IONOSPHERE: &str = "ionosphere";
 const CORRECTION_TROPOSPHERE: &str = "troposphere";
+/// Per-date frame plane of the temporally detrended series (`correction_options.nonlinear_ramp`).
+const CORRECTION_NONLINEAR_RAMP: &str = "nonlinear_ramp";
 const CORRECTION_LAYOVER_SHADOW_MASK: &str = "layover_shadow_mask";
 /// NISAR GSLC `<frequency group>/mask` applied at publication (#210).
 const CORRECTION_NATIVE_QUALITY_MASK: &str = "native_quality_mask";
@@ -444,11 +446,14 @@ fn corrections_applied(cfg: &DisplacementWorkflow) -> Vec<String> {
     if corrections.plate_motion_model.is_some() {
         applied.push(CORRECTION_PLATE_MOTION.into());
     }
-    if !corrections.ionosphere_files.is_empty() {
+    if !corrections.ionosphere_files.is_empty() || corrections.split_spectrum_ionosphere.is_some() {
         applied.push(CORRECTION_IONOSPHERE.into());
     }
     if !corrections.troposphere_files.is_empty() || !corrections.troposphere_epochs.is_empty() {
         applied.push(CORRECTION_TROPOSPHERE.into());
+    }
+    if corrections.nonlinear_ramp {
+        applied.push(CORRECTION_NONLINEAR_RAMP.into());
     }
     // Native OPERA masks read the same STATIC `layover_shadow_mask` at
     // publication (#195); NISAR's native mask is the GSLC's own quality layer,
