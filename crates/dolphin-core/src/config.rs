@@ -865,9 +865,11 @@ pub struct PhaseLinkingOptions {
     /// Maximum number of compressed images to use in the sequential estimator.
     pub max_num_compressed: usize,
     /// Index of the input SLC to reference for phase-linked interferograms after EVD/EMI.
-    /// Unset or `0` selects the plan's default, as dolphin's workflow reads the
-    /// option (`output_reference_idx or <default>`): the newest carried
-    /// compressed SLC under `always_first`, index 0 under the other plans.
+    /// Unset selects the plan's default: the newest carried compressed SLC under
+    /// `always_first`, index 0 under the other plans. Any set value, 0
+    /// included, is that index of each combined ministack, as dolphin v0.42.9
+    /// passes the option to `MiniStackPlanner` (`wrapped_phase.py:240`,
+    /// `stack.py:580-582`).
     pub output_reference_idx: Option<usize>,
     /// Half-window size for multilooking during phase linking.
     pub half_window: HalfWindow,

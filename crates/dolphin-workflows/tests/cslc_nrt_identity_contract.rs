@@ -379,7 +379,7 @@ fn resumable_capture_persists_empirical_receipts_and_leaves_only_tail_open() {
         use_evd: true,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan: CompressedSlcPlan::AlwaysFirst,
         compute_crlb: false,
         compute_closure_phase: false,

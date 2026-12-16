@@ -37,7 +37,7 @@ fn cfg() -> SequentialConfig {
         use_evd: false,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan: CompressedSlcPlan::AlwaysFirst,
         compute_crlb: true,
         compute_closure_phase: true,
