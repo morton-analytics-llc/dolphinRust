@@ -38,7 +38,7 @@ use dolphin_phaselink::{
     ComputeEngine, FusedParams, PhaseReplayGrid, ResolvedBackend,
 };
 use dolphin_ps::{fill_ps_pixels, ps_fill_sources, AmplitudeStats, PsResult};
-use dolphin_shp::{estimate_neighbors_glrt, estimate_neighbors_ks};
+use dolphin_shp::{estimate_neighbors_glrt, estimate_neighbors_ks, refine_neighbors_shape};
 use dolphin_stack::{MiniStack, MiniStackPlanner};
 use ndarray::{concatenate, s, Array2, Array3, Array4, ArrayView2, ArrayView3, Axis};
 use sha2::{Digest, Sha256};
@@ -382,20 +382,26 @@ struct ShpStatistics {
 }
 
 /// Amplitude sums over `prior`'s dates plus `slcs`, when the configured SHP
-/// test takes its statistics from the whole stack ([`ShpMethod::Glrt`]);
-/// `None` for every other method, which reads the ministack alone.
+/// test takes its statistics from the whole stack ([`ShpMethod::Glrt`] and
+/// [`ShpMethod::GlrtShape`]); `None` for every other method, which reads the
+/// ministack alone.
 fn full_stack_amplitude_sums(
     cfg: &SequentialConfig,
     prior: Option<&AmplitudeSums>,
     slcs: ArrayView3<Cf64>,
 ) -> Option<AmplitudeSums> {
-    (cfg.shp_method == ShpMethod::Glrt).then(|| AmplitudeSums::extended(prior, slcs))
+    uses_full_stack_statistics(cfg).then(|| AmplitudeSums::extended(prior, slcs))
+}
+
+/// Whether the GLRT compares whole-stack amplitude statistics.
+fn uses_full_stack_statistics(cfg: &SequentialConfig) -> bool {
+    matches!(cfg.shp_method, ShpMethod::Glrt | ShpMethod::GlrtShape)
 }
 
 /// An update needs the prior dates' amplitude sums whenever the SHP test uses
 /// whole-stack statistics and the series already holds dates.
 fn prior_amplitude_sums_are_missing(state: &SequentialState, cfg: &SequentialConfig) -> bool {
-    cfg.shp_method == ShpMethod::Glrt
+    uses_full_stack_statistics(cfg)
         && state.amplitude_sums.is_none()
         && (!state.sealed_compressed.is_empty() || state.open_real_slcs.dim().0 > 0)
 }
@@ -2932,42 +2938,39 @@ fn mask_native_complex(values: &mut Array2<Cf64>, valid_mask: ArrayView2<bool>) 
         });
 }
 
+/// Right-tail level of the [`ShpMethod::GlrtShape`] shape test: the value
+/// Yao, Frery & Balz use (arXiv:2509.12700, Alg. 1) and the #109 research note
+/// measured. `shp_alpha` stays the GLRT's level.
+const SHP_SHAPE_ALPHA: f64 = 0.05;
+
 /// SHP neighbor mask for one ministack's real acquisitions, or `None` for the
 /// full rectangular window ([`ShpMethod::Rect`], which keeps the unmasked
 /// covariance kernel and so stays bit-identical to the pre-SHP output).
 ///
 /// [`ShpMethod::Glrt`] compares the `full_stack` statistics (the same for
 /// every ministack, as in dolphin); [`ShpMethod::GlrtMinistack`], or a missing
-/// `full_stack`, compares this ministack's own.
+/// `full_stack`, compares this ministack's own. [`ShpMethod::GlrtShape`]
+/// refines the whole-stack GLRT mask with the shape test on this ministack's
+/// complex acquisitions at [`SHP_SHAPE_ALPHA`].
 fn shp_neighbors(
     real: ArrayView3<Cf64>,
     cfg: &SequentialConfig,
     full_stack: Option<&ShpStatistics>,
 ) -> Option<Array4<bool>> {
-    let nslc = real.dim().0;
     let amplitude = real.mapv(|z| z.norm());
     match cfg.shp_method {
         ShpMethod::Rect => None,
         ShpMethod::Glrt | ShpMethod::GlrtMinistack => {
-            let ministack;
-            let statistics = match full_stack {
-                Some(statistics) => statistics,
-                None => {
-                    ministack = ShpStatistics {
-                        mean: amplitude.mean_axis(Axis(0))?,
-                        variance: amplitude.var_axis(Axis(0), 0.0),
-                        nslc,
-                    };
-                    &ministack
-                }
-            };
-            Some(estimate_neighbors_glrt(
-                statistics.mean.view(),
-                statistics.variance.view(),
+            glrt_neighbors(amplitude.view(), cfg, full_stack)
+        }
+        ShpMethod::GlrtShape => {
+            let glrt = glrt_neighbors(amplitude.view(), cfg, full_stack)?;
+            Some(refine_neighbors_shape(
+                real,
+                glrt.view(),
                 cfg.half_window,
-                statistics.nslc,
                 cfg.strides,
-                cfg.shp_alpha,
+                SHP_SHAPE_ALPHA,
             ))
         }
         ShpMethod::Ks => Some(estimate_neighbors_ks(
@@ -2978,6 +2981,35 @@ fn shp_neighbors(
             false,
         )),
     }
+}
+
+/// GLRT neighbor mask on the `full_stack` statistics, or on this ministack's
+/// own amplitudes when there are none.
+fn glrt_neighbors(
+    amplitude: ArrayView3<f64>,
+    cfg: &SequentialConfig,
+    full_stack: Option<&ShpStatistics>,
+) -> Option<Array4<bool>> {
+    let ministack;
+    let statistics = match full_stack {
+        Some(statistics) => statistics,
+        None => {
+            ministack = ShpStatistics {
+                mean: amplitude.mean_axis(Axis(0))?,
+                variance: amplitude.var_axis(Axis(0), 0.0),
+                nslc: amplitude.dim().0,
+            };
+            &ministack
+        }
+    };
+    Some(estimate_neighbors_glrt(
+        statistics.mean.view(),
+        statistics.variance.view(),
+        cfg.half_window,
+        statistics.nslc,
+        cfg.strides,
+        cfg.shp_alpha,
+    ))
 }
 
 /// Build the fused-pass parameters. `num_looks` is dolphin's conservative

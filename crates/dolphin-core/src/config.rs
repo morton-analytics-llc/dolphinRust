@@ -726,6 +726,13 @@ pub enum ShpMethod {
     /// so more neighbours are accepted; an incremental update stays
     /// bit-identical to a full rerun.
     GlrtMinistack,
+    /// [`ShpMethod::Glrt`], then each neighbour is kept only if its normalised
+    /// complex time series in the ministack fits the complex angular central
+    /// Gaussian shape of the selected set (Yao, Frery & Balz,
+    /// arXiv:2509.12700; issue #109). Rejects neighbours with matching
+    /// amplitude statistics but different coherence or phase history. Not a
+    /// dolphin value; opt-in.
+    GlrtShape,
     /// Kolmogorov-Smirnov two-sample test.
     Ks,
     /// No SHP search; use the full rectangular window.

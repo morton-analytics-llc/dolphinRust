@@ -19,7 +19,7 @@
 use dolphin_core::config::{CompressedSlcPlan, ComputeBackend, ShpMethod};
 use dolphin_core::{Cf64, HalfWindow, Strides};
 use dolphin_phaselink::{ComputeEngine, FusedParams};
-use dolphin_shp::estimate_neighbors_glrt;
+use dolphin_shp::{estimate_neighbors_glrt, refine_neighbors_shape};
 use dolphin_workflows::{
     run_sequential, run_sequential_resumable, update_sequential, SequentialConfig,
 };
@@ -326,4 +326,40 @@ fn an_update_matches_a_rerun_under_ministack_statistics_only() {
     assert!(bit_identical(&update, &rerun));
     let (update, rerun) = updated(ShpMethod::Glrt);
     assert!(!bit_identical(&update, &rerun));
+}
+
+// ---- Issue #109: `glrt_shape` refines the whole-stack GLRT mask -----------------
+
+/// Under `glrt_shape` the first ministack is linked with the whole-stack GLRT
+/// mask refined by the CACG shape test on that ministack's own complex dates
+/// at α = 0.05, which on this scene removes some GLRT neighbours.
+#[test]
+fn glrt_shape_links_with_the_shape_refined_whole_stack_mask() {
+    let stack = oracle_stack();
+    let first = stack.slice(s![..ORACLE_MINISTACK, .., ..]);
+    let from_all_dates = glrt_neighbors(stack.view());
+    let refined = refine_neighbors_shape(
+        first,
+        from_all_dates.view(),
+        ORACLE_HALF,
+        Strides { y: 1, x: 1 },
+        0.05,
+    );
+    let removed = from_all_dates
+        .iter()
+        .zip(&refined)
+        .filter(|(glrt, shape)| **glrt && !**shape)
+        .count();
+    assert!(removed > 0, "the shape test removed no GLRT neighbour");
+    assert!(from_all_dates
+        .iter()
+        .zip(&refined)
+        .all(|(glrt, shape)| *glrt || !*shape));
+
+    let shape_phase = first_ministack_phase(&stack, ShpMethod::GlrtShape);
+    assert!(bit_identical(&shape_phase, &linked_with(&stack, &refined)));
+    assert!(!bit_identical(
+        &shape_phase,
+        &first_ministack_phase(&stack, ShpMethod::Glrt)
+    ));
 }

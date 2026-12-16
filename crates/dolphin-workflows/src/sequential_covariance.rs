@@ -5928,6 +5928,7 @@ pub fn sequential_replay_config_digest(cfg: &SequentialConfig) -> [u8; 32] {
             ShpMethod::Ks => 1,
             ShpMethod::Rect => 2,
             ShpMethod::Glrt => 3,
+            ShpMethod::GlrtShape => 4,
         },
     ]);
     digest.finalize().into()

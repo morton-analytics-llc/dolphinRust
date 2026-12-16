@@ -7,6 +7,16 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Opt-in shape-consistency SHP refinement** (issue #109). `phase_linking.shp_method: glrt_shape`
+  (`ShpMethod::GlrtShape`) runs the whole-stack GLRT, then keeps a neighbour only if its
+  unit-normalised complex series in the ministack fits the complex angular central Gaussian
+  shape of the selected set (`dolphin_shp::refine_neighbors_shape`; Yao, Frery & Balz,
+  arXiv:2509.12700), at α = 0.05. The threshold is the exact quantile (Imhof integral) rather
+  than the paper's Monte-Carlo bootstrap; it matches the closed-form tail to 1e-8. On the #109
+  synthetic window (amplitude-matched class B, ζ = .6, η∞ = .05, 3 rad ramp, among class-A
+  ζ = .95, η∞ = .2) GLRT keeps 0.888 of class B; the refinement keeps 0.053 of B and 0.970 of
+  A, and rejects 0.032 of a homogeneous window. `glrt` stays the default; outputs under every
+  existing method are unchanged. Not a dolphin method.
 - **JPL rapid GIM fallback for the S1 ionospheric range delay** (eo GPF-02).
   `dolphin_l1::gim::GimClient::fetch` tries the JPL final map (`JPL0OPSFIN`, then legacy `jplg`)
   and, when CDDIS has none yet, the rapid map (`JPL0OPSRAP`, then legacy `jprg`), as OPERA's

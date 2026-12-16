@@ -322,6 +322,20 @@ fn glrt_ministack_is_a_separate_shp_method() {
     );
 }
 
+/// #109: `glrt_shape` is an opt-in SHP method; `glrt` stays the default.
+#[test]
+fn glrt_shape_is_an_opt_in_shp_method() {
+    assert_eq!(
+        serde_yaml::to_string(&ShpMethod::GlrtShape).unwrap().trim(),
+        "glrt_shape"
+    );
+    let parsed =
+        DisplacementWorkflow::from_yaml("phase_linking:\n  shp_method: glrt_shape\n").unwrap();
+    assert_eq!(parsed.phase_linking.shp_method, ShpMethod::GlrtShape);
+    let reparsed = DisplacementWorkflow::from_yaml(&parsed.to_yaml().unwrap()).unwrap();
+    assert_eq!(reparsed, parsed);
+}
+
 /// #232: PS is opt-in; its dependent options are refused while it is off, and
 /// covariance capture refuses it until PS cells have an operator form.
 #[test]
