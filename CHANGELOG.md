@@ -6,6 +6,20 @@ All notable changes to dolphinRust are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **DEM-error sensitivity on NISAR GSLC, and orbit interpolation** (eo#1113).
+  `timeseries_options.estimate_dem_error` failed on every NISAR stack (`l1_nisar`,
+  `nisar_gslc`): the sensitivity read the OPERA CSLC `/identification` and `/metadata/orbit`
+  groups, which NISAR GSLC files do not have. NISAR granules now read the orbit under
+  `/science/LSAR/GSLC/metadata/orbit` (`dolphin_io::read_nisar_orbit`) and the centre of the
+  `frequencyA` grid (`read_nisar_center_lonlat`), and place the platform at that centre's
+  zero-Doppler time, since a NISAR frame spans about 35 s of azimuth time. Orbit states are
+  now cubic-Hermite interpolated from position and velocity; the linear chord between 10 s
+  state vectors sat up to about 100 m inside the orbit arc, which enters `B⊥` whenever two
+  dates fall at different fractions between their state vectors (NISAR's state vectors are on
+  an absolute clock). On in-house Milltown T013D GSLC (2026-07-09, 2026-11-06) the sensitivity
+  is −9.0e-5 m/m (B⊥ ≈ −47 m).
+
 ### Added
 - **DEM error and its one-sigma in `DisplacementOutput`** (eo#1113). With
   `timeseries_options.estimate_dem_error`, `DisplacementOutput` carries `dem_error_m` and

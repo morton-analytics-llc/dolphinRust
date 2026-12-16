@@ -143,6 +143,79 @@ pub fn read_nisar_band_metadata(path: &Path, subdataset: &str) -> Result<NisarBa
     })
 }
 
+/// NISAR GSLC orbit group: JPL L2 GSLC and the in-house `dolphin nisar`
+/// product both carry the pass's state vectors here.
+const ORBIT_GROUP: &str = "/science/LSAR/GSLC/metadata/orbit";
+
+/// Read the state vectors under `/science/LSAR/GSLC/metadata/orbit`: `time`
+/// (seconds since the epoch its `units` attribute names, `seconds since
+/// YYYY-MM-DDTHH:MM:SS`) and the `(N, 3)` ECEF `position` and `velocity`.
+/// `reference_epoch` is returned in the OPERA CSLC format, `YYYY-MM-DD
+/// HH:MM:SS`.
+///
+/// # Errors
+/// `Err` when a dataset or the `units` attribute is missing, the units are not
+/// `seconds since …`, or the arrays disagree in length.
+pub fn read_nisar_orbit(path: &Path) -> Result<crate::CslcOrbit> {
+    let file = hdf5::File::open(path)?;
+    let time = file.dataset(&format!("{ORBIT_GROUP}/time"))?;
+    let units = time
+        .attr("units")?
+        .read_scalar::<hdf5::types::FixedAscii<64>>()
+        .map(|s| s.as_str().to_string())
+        .or_else(|_| {
+            time.attr("units")?
+                .read_scalar::<hdf5::types::VarLenAscii>()
+                .map(|s| s.as_str().to_string())
+        })?;
+    let epoch = units
+        .trim()
+        .strip_prefix("seconds since ")
+        .ok_or_else(|| IoError::Shape(format!("{ORBIT_GROUP}/time units {units:?}")))?
+        .replace('T', " ");
+    let time_s = time.read_raw::<f64>()?;
+    let xyz = |name: &str| -> Result<Vec<[f64; 3]>> {
+        let values = file
+            .dataset(&format!("{ORBIT_GROUP}/{name}"))?
+            .read_2d::<f64>()?;
+        if values.dim() != (time_s.len(), 3) {
+            return Err(IoError::Shape(format!(
+                "{ORBIT_GROUP}/{name}: expected ({}, 3), got {:?}",
+                time_s.len(),
+                values.dim()
+            )));
+        }
+        Ok(values
+            .rows()
+            .into_iter()
+            .map(|r| [r[0], r[1], r[2]])
+            .collect())
+    };
+    Ok(crate::CslcOrbit {
+        position_m: xyz("position")?,
+        velocity_mps: xyz("velocity")?,
+        time_s,
+        reference_epoch: epoch,
+    })
+}
+
+/// Longitude and latitude (degrees) of the centre of the grid holding
+/// `subdataset`, from its `xCoordinates`/`yCoordinates` and projection.
+///
+/// # Errors
+/// `Err` when the coordinates or projection cannot be read, or the CRS
+/// transform cannot be built.
+pub fn read_nisar_center_lonlat(path: &Path, subdataset: &str) -> Result<[f64; 2]> {
+    let group = parent_group(subdataset);
+    let file = hdf5::File::open(path)?;
+    let rows = file.dataset(&format!("{group}/yCoordinates"))?.size();
+    let cols = file.dataset(&format!("{group}/xCoordinates"))?.size();
+    drop(file);
+    let geo = read_nisar_geotransform(path, subdataset)?;
+    let (lon, lat) = crate::grid_centroid_lonlat(geo.geotransform, rows, cols, geo.epsg)?;
+    Ok([lon, lat])
+}
+
 /// EPSG from the `projection` dataset's `epsg_code` attribute (NISAR), else from
 /// the dataset's scalar value.
 fn read_epsg(file: &hdf5::File, group: &str) -> Result<u32> {

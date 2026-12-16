@@ -37,6 +37,10 @@ use std::path::PathBuf;
 
 use dolphin_io::CslcOrbit;
 
+/// Grid the NISAR GSLC granule centre is read from. Both frequency bands cover
+/// the same ground; `frequencyA` is present in every product.
+const NISAR_CENTER_GRID: &str = "/science/LSAR/GSLC/grids/frequencyA/HH";
+
 /// WGS84 semi-major axis, meters.
 const WGS84_A_M: f64 = 6_378_137.0;
 /// WGS84 semi-minor axis, meters.
@@ -103,9 +107,8 @@ pub fn orbit_pair_baseline(
     sec_orbit: &CslcOrbit,
     sec_time_s: f64,
 ) -> Result<PairBaseline, String> {
-    let ref_position = interpolate_span(ref_orbit, ref_time_s, "reference")?;
-    let ref_velocity = interp3_clamped(&ref_orbit.time_s, &ref_orbit.velocity_mps, ref_time_s);
-    let sec_position = interpolate_span(sec_orbit, sec_time_s, "secondary")?;
+    let (ref_position, ref_velocity) = interpolate_span(ref_orbit, ref_time_s, "reference")?;
+    let (sec_position, _) = interpolate_span(sec_orbit, sec_time_s, "secondary")?;
     let [lon_deg, lat_deg] = target_lonlat_deg;
     let target = geodetic_to_ecef(lon_deg, lat_deg, 0.0);
     Ok(pair_baseline(
@@ -119,6 +122,13 @@ pub fn orbit_pair_baseline(
 /// Per-date DEM-error sensitivity `B⊥(t) / (R sin θ)` (metres of LOS
 /// displacement per metre of height error) at the first granule's burst centre,
 /// one value per granule, zero at acquisition 0 (issue #143).
+///
+/// `nisar` selects the NISAR GSLC layout (`nisar_gslc`, `l1_nisar`): the orbit
+/// under `/science/LSAR/GSLC/metadata/orbit` and the target at the centre of the
+/// `frequencyA` grid. A NISAR frame spans about 35 s of azimuth time, so the
+/// platform is placed at the zero-Doppler time of that centre rather than at the
+/// frame's mid time. The CSLC layout (`l1_cslc`, `opera_cslc`) keeps the burst's
+/// mid zero-Doppler time and its `input_burst_metadata/center`.
 ///
 /// `B⊥(t)` is [`pair_baseline`]'s perpendicular baseline from granule 0 to
 /// granule `t`, each platform at its own mid zero-Doppler time; `R` is the
@@ -137,10 +147,14 @@ pub fn orbit_pair_baseline(
 /// # Errors
 /// `Err` naming the granule when its orbit, identification or burst metadata
 /// cannot be read, its times do not parse, or a time falls outside its orbit.
-pub fn dem_error_sensitivity(granules: &[PathBuf]) -> Result<Vec<f64>, String> {
+pub fn dem_error_sensitivity(granules: &[PathBuf], nisar: bool) -> Result<Vec<f64>, String> {
+    let read = match nisar {
+        true => nisar_granule_state,
+        false => granule_state,
+    };
     let states = granules
         .iter()
-        .map(|path| granule_state(path).map_err(|e| format!("{}: {e}", path.display())))
+        .map(|path| read(path).map_err(|e| format!("{}: {e}", path.display())))
         .collect::<Result<Vec<_>, String>>()?;
     sensitivity_from_states(&states)
 }
@@ -196,14 +210,71 @@ fn granule_state(path: &std::path::Path) -> Result<GranuleState, String> {
         .num_microseconds()
         .ok_or("mid zero-Doppler time overflows")? as f64
         / 1e6;
+    let (position, velocity) = interpolate_span(&orbit, seconds, "granule")?;
     Ok(GranuleState {
-        position: interpolate_span(&orbit, seconds, "granule")?,
-        velocity: interp3_clamped(&orbit.time_s, &orbit.velocity_mps, seconds),
+        position,
+        velocity,
         center_lonlat_deg: burst.center_lonlat_deg,
     })
 }
 
-fn interpolate_span(orbit: &CslcOrbit, time_s: f64, which: &str) -> Result<[f64; 3], String> {
+/// A NISAR GSLC granule's platform state at the zero-Doppler time of its grid
+/// centre.
+fn nisar_granule_state(path: &std::path::Path) -> Result<GranuleState, String> {
+    let orbit = dolphin_io::read_nisar_orbit(path).map_err(|e| e.to_string())?;
+    let center_lonlat_deg =
+        dolphin_io::read_nisar_center_lonlat(path, NISAR_CENTER_GRID).map_err(|e| e.to_string())?;
+    let [lon_deg, lat_deg] = center_lonlat_deg;
+    let seconds = zero_doppler_time(&orbit, geodetic_to_ecef(lon_deg, lat_deg, 0.0))?;
+    let (position, velocity) = interpolate_span(&orbit, seconds, "granule")?;
+    Ok(GranuleState {
+        position,
+        velocity,
+        center_lonlat_deg,
+    })
+}
+
+/// Orbit time (seconds since its epoch) at which `target` is at zero Doppler,
+/// `(target − S(t)) · V(t) = 0`, by bisection over the state-vector span. The
+/// function decreases through zero as the platform passes the target.
+fn zero_doppler_time(orbit: &CslcOrbit, target: [f64; 3]) -> Result<f64, String> {
+    let doppler = |t: f64| -> Result<f64, String> {
+        let (position, velocity) = interpolate_span(orbit, t, "zero-Doppler")?;
+        Ok(dot(subtract(target, position), velocity))
+    };
+    let (Some(&first), Some(&last)) = (orbit.time_s.first(), orbit.time_s.last()) else {
+        return Err("orbit has no state vectors".into());
+    };
+    let (mut early, mut late) = (first, last);
+    let (f_early, f_late) = (doppler(early)?, doppler(late)?);
+    if f_early.signum() == f_late.signum() {
+        return Err(format!(
+            "target is not at zero Doppler within the orbit span [{first:.1}, {last:.1}]s"
+        ));
+    }
+    // 60 halvings of a span of minutes resolve the time to well under a microsecond.
+    for _ in 0..60 {
+        let mid = 0.5 * (early + late);
+        match doppler(mid)?.signum() == f_early.signum() {
+            true => early = mid,
+            false => late = mid,
+        }
+    }
+    Ok(0.5 * (early + late))
+}
+
+/// Platform position and velocity at `time_s` by cubic Hermite interpolation of
+/// the bracketing state vectors, which uses the velocities as the end
+/// derivatives (ISCE's orbit interpolation). Linear interpolation of 10 s
+/// state vectors cuts the chord inside the orbit arc, up to `a·Δt²/8` ≈ 100 m
+/// low at S1/NISAR orbital acceleration; that error lands in the perpendicular
+/// baseline whenever two dates fall at different fractions between their state
+/// vectors.
+fn interpolate_span(
+    orbit: &CslcOrbit,
+    time_s: f64,
+    which: &str,
+) -> Result<([f64; 3], [f64; 3]), String> {
     if orbit.time_s.len() < 2 {
         return Err(format!("{which} orbit has fewer than 2 state vectors"));
     }
@@ -213,20 +284,35 @@ fn interpolate_span(orbit: &CslcOrbit, time_s: f64, which: &str) -> Result<[f64;
             "{which} orbit time {time_s:.1}s outside state-vector span [{first:.1}, {last:.1}]s"
         ));
     }
-    Ok(interp3_clamped(&orbit.time_s, &orbit.position_m, time_s))
-}
-
-/// `numpy.interp`-style clamped linear interpolation of `[x, y, z]` samples.
-fn interp3_clamped(t: &[f64], values: &[[f64; 3]], x: f64) -> [f64; 3] {
-    let hi = t.partition_point(|&ti| ti < x).clamp(1, t.len() - 1);
+    let t = &orbit.time_s;
+    let hi = t.partition_point(|&ti| ti < time_s).clamp(1, t.len() - 1);
     let lo = hi - 1;
-    let span = t[hi] - t[lo];
-    let frac = if span == 0.0 {
-        0.0
-    } else {
-        ((x - t[lo]) / span).clamp(0.0, 1.0)
-    };
-    std::array::from_fn(|i| values[lo][i] + frac * (values[hi][i] - values[lo][i]))
+    let h = t[hi] - t[lo];
+    if h <= 0.0 {
+        return Err(format!("{which} orbit times are not increasing"));
+    }
+    let s = (time_s - t[lo]) / h;
+    let (s2, s3) = (s * s, s * s * s);
+    // Hermite basis for value and its derivative in s; derivatives scale by 1/h.
+    let (h00, h10, h01, h11) = (
+        2.0 * s3 - 3.0 * s2 + 1.0,
+        s3 - 2.0 * s2 + s,
+        -2.0 * s3 + 3.0 * s2,
+        s3 - s2,
+    );
+    let (d00, d10, d01, d11) = (
+        6.0 * s2 - 6.0 * s,
+        3.0 * s2 - 4.0 * s + 1.0,
+        -6.0 * s2 + 6.0 * s,
+        3.0 * s2 - 2.0 * s,
+    );
+    let (p0, p1) = (orbit.position_m[lo], orbit.position_m[hi]);
+    let (v0, v1) = (orbit.velocity_mps[lo], orbit.velocity_mps[hi]);
+    let position =
+        std::array::from_fn(|i| h00 * p0[i] + h10 * h * v0[i] + h01 * p1[i] + h11 * h * v1[i]);
+    let velocity =
+        std::array::from_fn(|i| (d00 * p0[i] + d01 * p1[i]) / h + d10 * v0[i] + d11 * v1[i]);
+    Ok((position, velocity))
 }
 
 /// Geodetic (lon, lat, ellipsoidal height) → WGS84 ECEF meters.
@@ -349,6 +435,136 @@ mod tests {
         );
     }
 
+    /// A circular orbit through `reference`, flying `+Z`, sampled every 10 s
+    /// with the samples offset by `phase_s` from the closest approach to the
+    /// equator, and translated by `offset`.
+    fn circular_orbit(reference: [f64; 3], phase_s: f64, offset: [f64; 3]) -> CslcOrbit {
+        let radius = dot(reference, reference).sqrt();
+        let u = normalize(reference);
+        let omega = 7_500.0 / radius;
+        let time_s: Vec<f64> = (-6..=6).map(|k| f64::from(k) * 10.0 + phase_s).collect();
+        let position_m = time_s
+            .iter()
+            .map(|&t| {
+                let (c, s) = ((omega * t).cos(), (omega * t).sin());
+                [
+                    radius * c * u[0] + offset[0],
+                    radius * c * u[1] + offset[1],
+                    radius * s + offset[2],
+                ]
+            })
+            .collect();
+        let velocity_mps = time_s
+            .iter()
+            .map(|&t| {
+                let (c, s) = ((omega * t).cos(), (omega * t).sin());
+                [
+                    -radius * omega * s * u[0],
+                    -radius * omega * s * u[1],
+                    radius * omega * c,
+                ]
+            })
+            .collect();
+        CslcOrbit {
+            time_s,
+            position_m,
+            velocity_mps,
+            reference_epoch: "2026-07-09 00:00:00".into(),
+        }
+    }
+
+    /// Hermite interpolation between 10 s state vectors stays on the orbit arc;
+    /// the linear chord it replaces sat about 100 m inside it at mid-interval.
+    #[test]
+    fn orbit_interpolation_stays_on_the_arc_between_state_vectors() {
+        let (_, reference, _) = equatorial_reference();
+        let orbit = circular_orbit(reference, 0.0, [0.0; 3]);
+        let radius = dot(reference, reference).sqrt();
+        let (position, velocity) = interpolate_span(&orbit, 5.0, "test").unwrap();
+        assert!(
+            (dot(position, position).sqrt() - radius).abs() < 1e-3,
+            "{position:?}"
+        );
+        assert!((dot(velocity, velocity).sqrt() - 7_500.0).abs() < 1e-3);
+    }
+
+    /// Write the NISAR GSLC fields the sensitivity reads: the orbit group and a
+    /// 3 × 3 `frequencyA` grid in EPSG:4326 centred on lon 0, lat 0.
+    fn write_nisar_orbit_fixture(path: &std::path::Path, orbit: &CslcOrbit) {
+        use hdf5::types::FixedAscii;
+        let file = hdf5::File::create(path).unwrap();
+        let group = file
+            .create_group("science/LSAR/GSLC/metadata/orbit")
+            .unwrap();
+        group
+            .new_dataset_builder()
+            .with_data(&orbit.time_s)
+            .create("time")
+            .unwrap()
+            .new_attr::<FixedAscii<64>>()
+            .create("units")
+            .unwrap()
+            .write_scalar(
+                &FixedAscii::<64>::from_ascii("seconds since 2026-07-09T00:00:00").unwrap(),
+            )
+            .unwrap();
+        for (name, rows) in [
+            ("position", &orbit.position_m),
+            ("velocity", &orbit.velocity_mps),
+        ] {
+            let flat: Vec<f64> = rows.iter().flatten().copied().collect();
+            group
+                .new_dataset_builder()
+                .with_data(&ndarray::Array2::from_shape_vec((rows.len(), 3), flat).unwrap())
+                .create(name)
+                .unwrap();
+        }
+        let grid = file
+            .create_group("science/LSAR/GSLC/grids/frequencyA")
+            .unwrap();
+        for (name, values) in [
+            ("xCoordinates", [-0.001, 0.0, 0.001]),
+            ("yCoordinates", [0.001, 0.0, -0.001]),
+        ] {
+            grid.new_dataset_builder()
+                .with_data(&values)
+                .create(name)
+                .unwrap();
+        }
+        grid.new_dataset::<i64>()
+            .create("projection")
+            .unwrap()
+            .new_attr::<i64>()
+            .create("epsg_code")
+            .unwrap()
+            .write_scalar(&4326)
+            .unwrap();
+    }
+
+    /// #1113: NISAR GSLC granules (orbit under `/science/LSAR`, no OPERA
+    /// `/identification`) give the closed-form `B⊥ / (R sin θ)`, with the two
+    /// dates' state vectors at different offsets from the zero-Doppler time.
+    #[test]
+    fn dem_error_sensitivity_reads_the_nisar_gslc_layout() {
+        let _hdf5 = crate::corrections::hdf5_guard();
+        let (target, reference, slant) = equatorial_reference();
+        let offset = subtract(raised_secondary(target, reference, 100.0), reference);
+        let dir = std::env::temp_dir().join(format!("dolphin-nisar-dem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("a.h5"), dir.join("b.h5")];
+        write_nisar_orbit_fixture(&files[0], &circular_orbit(reference, 2.0, [0.0; 3]));
+        write_nisar_orbit_fixture(&files[1], &circular_orbit(reference, 6.7, offset));
+        let values = dem_error_sensitivity(&files, true).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let expected = 100.0 / (slant * 30.0_f64.to_radians().sin());
+        assert_eq!(values[0], 0.0);
+        assert!(
+            (values[1] - expected).abs() < 1e-5 * expected,
+            "{} vs {expected}",
+            values[1]
+        );
+    }
+
     /// A synthetic side-looking geometry: target on the `+X` axis (its own ECEF
     /// direction is `up = [1,0,0]`), 30° incidence look vector in the X/Y plane,
     /// and an along-track direction on the `Z` axis — orthogonal to the look
@@ -444,9 +660,8 @@ mod tests {
         };
         let got = orbit_pair_baseline([0.0, 89.9], &orbit, 5.0, &sec, 5.0).unwrap();
 
-        let ref_position = interp3_clamped(&orbit.time_s, &orbit.position_m, 5.0);
-        let ref_velocity = interp3_clamped(&orbit.time_s, &orbit.velocity_mps, 5.0);
-        let sec_position = interp3_clamped(&sec.time_s, &sec.position_m, 5.0);
+        let (ref_position, ref_velocity) = interpolate_span(&orbit, 5.0, "reference").unwrap();
+        let (sec_position, _) = interpolate_span(&sec, 5.0, "secondary").unwrap();
         let target = geodetic_to_ecef(0.0, 89.9, 0.0);
         let want = pair_baseline(target, ref_position, ref_velocity, sec_position);
 
