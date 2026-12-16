@@ -104,6 +104,9 @@ const TEMPORAL_PREREGISTRATION_BYTES: &[u8] =
 const TEMPORAL_PREREGISTRATION_V4_BYTES: &[u8] = include_bytes!(
     "../../../validation/temporal_covariance_synthetic_engine_preregistration_v4.json"
 );
+const TEMPORAL_PREREGISTRATION_AMENDMENTS_BYTES: &[u8] = include_bytes!(
+    "../../../validation/temporal_covariance_synthetic_engine_preregistration_amendments.json"
+);
 const GENERATOR_SOURCE_BYTES: &[u8] =
     include_bytes!("../../../validation/temporal_covariance_simulation.py");
 const ESTIMATOR_SOURCE_BYTES: &[u8] =
@@ -1231,8 +1234,7 @@ fn validate_synthetic_result(
             && producer.estimator_source_sha256 == sha256(ESTIMATOR_SOURCE_BYTES)
             && preregistration["file_hashes"]["generator_sha256"].as_str()
                 == Some(producer.generator_sha256.as_str())
-            && preregistration["file_hashes"]["batch_source_sha256"].as_str()
-                == Some(producer.batch_source_sha256.as_str())
+            && batch_source_hash_is_preregistered(&preregistration, &producer.batch_source_sha256)
             && preregistration["file_hashes"]["estimator_source_sha256"].as_str()
                 == Some(producer.estimator_source_sha256.as_str())
             && producer.source_set_schema == TEMPORAL_PRODUCER_SOURCE_SET_SCHEMA
@@ -1283,6 +1285,53 @@ fn validate_synthetic_result(
         "synthetic temporal-covariance resource gates did not all pass"
     );
     Ok(())
+}
+
+/// Whether `current` is the preregistered batch-source hash, or follows from it
+/// through the amendments sidecar.
+fn batch_source_hash_is_preregistered(preregistration: &Value, current: &str) -> bool {
+    let Ok(amendments) = serde_json::from_slice(TEMPORAL_PREREGISTRATION_AMENDMENTS_BYTES) else {
+        return false;
+    };
+    preregistration["file_hashes"]["batch_source_sha256"]
+        .as_str()
+        .is_some_and(|pinned| {
+            amended_file_hash_reaches(&amendments, "batch_source_sha256", pinned, current)
+        })
+}
+
+/// Whether `current` is the preregistered `pinned` hash of a frozen file, or is
+/// reached from it by following that file's recorded amendments, each from its
+/// `old_sha256` to its `new_sha256`. Any other hash change fails.
+fn amended_file_hash_reaches(
+    amendments: &Value,
+    file_hash: &str,
+    pinned: &str,
+    current: &str,
+) -> bool {
+    let steps: Vec<(&str, &str)> = amendments["amendments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|amendment| amendment["file_hash"].as_str() == Some(file_hash))
+        .filter_map(|amendment| {
+            Some((
+                amendment["old_sha256"].as_str()?,
+                amendment["new_sha256"].as_str()?,
+            ))
+        })
+        .collect();
+    let mut hash = pinned;
+    for _ in 0..=steps.len() {
+        if hash == current {
+            return true;
+        }
+        match steps.iter().find(|(old, _)| *old == hash) {
+            Some((_, new)) => hash = new,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn validate_manifest(
@@ -5728,6 +5777,56 @@ mod tests {
                 "resource_benchmark_binary_sha256": "0a".repeat(32),
             }));
         assert!(parsed.is_ok());
+    }
+
+    #[test]
+    fn batch_source_amendment_chain_from_the_preregistered_pin_is_accepted() {
+        let preregistration: Value =
+            serde_json::from_slice(super::TEMPORAL_PREREGISTRATION_BYTES).unwrap();
+        let amendments: Value =
+            serde_json::from_slice(super::TEMPORAL_PREREGISTRATION_AMENDMENTS_BYTES).unwrap();
+        let pinned = preregistration["file_hashes"]["batch_source_sha256"]
+            .as_str()
+            .unwrap();
+        let current = super::sha256(super::BATCH_SOURCE_BYTES);
+        assert_ne!(pinned, current);
+        assert!(super::amended_file_hash_reaches(
+            &amendments,
+            "batch_source_sha256",
+            pinned,
+            &current
+        ));
+    }
+
+    #[test]
+    fn batch_source_change_without_an_amendment_chain_is_rejected() {
+        let preregistration: Value =
+            serde_json::from_slice(super::TEMPORAL_PREREGISTRATION_BYTES).unwrap();
+        let amendments: Value =
+            serde_json::from_slice(super::TEMPORAL_PREREGISTRATION_AMENDMENTS_BYTES).unwrap();
+        let pinned = preregistration["file_hashes"]["batch_source_sha256"]
+            .as_str()
+            .unwrap();
+        let current = super::sha256(super::BATCH_SOURCE_BYTES);
+        let unchained = "ee".repeat(32);
+        assert!(!super::amended_file_hash_reaches(
+            &amendments,
+            "batch_source_sha256",
+            pinned,
+            &unchained
+        ));
+        assert!(!super::amended_file_hash_reaches(
+            &amendments,
+            "batch_source_sha256",
+            &unchained,
+            &current
+        ));
+        assert!(!super::amended_file_hash_reaches(
+            &amendments,
+            "estimator_source_sha256",
+            pinned,
+            &current
+        ));
     }
 
     #[test]

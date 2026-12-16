@@ -1,0 +1,17 @@
+{
+  "schema": "dolphinrust-temporal-covariance-preregistration-amendments/1",
+  "preregistration": "validation/temporal_covariance_synthetic_engine_preregistration.json",
+  "preregistration_sha256": "bf8a0cc92d6f0f4e03bb3c0fea88ea411b897d20373376d021540c55dce77166",
+  "amendments": [
+    {
+      "date": "2026-12-16",
+      "file_hash": "batch_source_sha256",
+      "path": "crates/dolphin-timeseries/examples/temporal_covariance_batch.rs",
+      "old_sha256": "448afa0813edf06b1ee435c724ab11de16f64a6fee56fec41b08aaea742ee937",
+      "new_sha256": "b81084e7d58293e0470eb923384d9adde8a34eaa6e436241bc98efa7ab620bc9",
+      "diff": "-        output_reference_idx: 0,\n+        output_reference_idx: None,",
+      "reason": "#299 changed SequentialConfig::output_reference_idx from usize to Option<usize>, where an explicit 0 is index 0. None is the plan default the frozen 0 meant, so the batch producer's behaviour is unchanged.",
+      "reference": "#305"
+    }
+  ]
+}
