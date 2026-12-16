@@ -107,7 +107,7 @@ fn config() -> SequentialConfig {
         use_evd: true,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan: CompressedSlcPlan::AlwaysFirst,
         compute_crlb: false,
         compute_closure_phase: false,
@@ -2730,7 +2730,7 @@ fn central_difference_config(
         use_evd: true,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan,
         compute_crlb: false,
         compute_closure_phase: false,
@@ -3750,7 +3750,7 @@ fn unsupported_scope_returns_stable_status_before_topology_allocation() {
     );
 
     let mut cfg = config();
-    cfg.output_reference_idx = 1;
+    cfg.output_reference_idx = Some(1);
     assert_eq!(
         SequentialReplayTopology::plan(6, (4, 4), (2, 2), 9, &cfg, scope())
             .unwrap_err()
@@ -3776,9 +3776,9 @@ fn workflow_rejects_invalid_references_zero_carry_and_nonfinite_acquisitions() {
     let engine = ComputeEngine::new(ComputeBackend::Cpu);
 
     let mut invalid_reference = config();
-    invalid_reference.output_reference_idx = 6;
+    invalid_reference.output_reference_idx = Some(6);
     assert!(run_sequential(stack.view(), &invalid_reference, &engine).is_err());
-    invalid_reference.output_reference_idx = usize::MAX;
+    invalid_reference.output_reference_idx = Some(usize::MAX);
     assert!(run_sequential(stack.view(), &invalid_reference, &engine).is_err());
 
     let mut zero_carry = config();

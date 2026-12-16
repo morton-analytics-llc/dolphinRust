@@ -67,11 +67,13 @@ pub struct SequentialConfig {
     /// Coherence values at or below this are treated as zero.
     pub zero_correlation_threshold: f64,
     /// Configured phase-linking output reference, an index into each combined
-    /// (carried compressed, then real) ministack. `0` selects the plan's
-    /// default, as dolphin's workflow reads the option: the newest carried
-    /// compressed SLC under [`CompressedSlcPlan::AlwaysFirst`], index 0 under
-    /// the other plans.
-    pub output_reference_idx: usize,
+    /// (carried compressed, then real) ministack. `None` selects the plan's
+    /// default: the newest carried compressed SLC under
+    /// [`CompressedSlcPlan::AlwaysFirst`], index 0 under the other plans.
+    /// `Some(0)` is index 0, the oldest carried compressed SLC, as dolphin
+    /// v0.42.9 `MiniStackPlanner.plan` takes any value that is not `None`
+    /// (`stack.py:580-591`).
+    pub output_reference_idx: Option<usize>,
     /// Strategy for choosing each ministack's compressed-SLC reference.
     pub compressed_slc_plan: CompressedSlcPlan,
     /// Produce the per-date CRLB σ layer (dolphin `write_crlb`).
@@ -2547,12 +2549,15 @@ pub(crate) fn planner_for(
     num_slc: usize,
     cfg: &SequentialConfig,
 ) -> Result<MiniStackPlanner, &'static str> {
-    let configured = isize::try_from(cfg.output_reference_idx)
+    let output_reference_idx = cfg
+        .output_reference_idx
+        .map(isize::try_from)
+        .transpose()
         .map_err(|_| "output reference index exceeds isize")?;
     Ok(MiniStackPlanner {
         num_slc,
         max_num_compressed: cfg.max_num_compressed,
-        output_reference_idx: (configured != 0).then_some(configured),
+        output_reference_idx,
         compressed_slc_plan: cfg.compressed_slc_plan,
     })
 }
@@ -3076,7 +3081,7 @@ mod tests {
             use_evd: true,
             beta: 0.0,
             zero_correlation_threshold: 0.0,
-            output_reference_idx: 0,
+            output_reference_idx: None,
             compressed_slc_plan: CompressedSlcPlan::AlwaysFirst,
             compute_crlb: false,
             compute_closure_phase: false,

@@ -5289,8 +5289,15 @@ fn validate_config(cfg: &DisplacementWorkflow) -> Result<()> {
             "phase_linking.write_covariance_operator requires the CPU f64 backend"
         );
         anyhow::ensure!(
-            cfg.phase_linking.output_reference_idx.unwrap_or(0) == 0,
-            "phase_linking.write_covariance_operator requires output_reference_idx = 0"
+            match cfg.phase_linking.output_reference_idx {
+                None => true,
+                Some(0) => {
+                    cfg.phase_linking.compressed_slc_plan == CompressedSlcPlan::AlwaysFirstLegacy
+                }
+                Some(_) => false,
+            },
+            "phase_linking.write_covariance_operator requires output_reference_idx unset \
+             (or 0 with always_first_legacy)"
         );
         anyhow::ensure!(
             matches!(
@@ -5771,7 +5778,7 @@ fn sequential_config(cfg: &DisplacementWorkflow) -> SequentialConfig {
         use_evd: cfg.phase_linking.use_evd,
         beta: cfg.phase_linking.beta,
         zero_correlation_threshold: cfg.phase_linking.zero_correlation_threshold,
-        output_reference_idx: cfg.phase_linking.output_reference_idx.unwrap_or(0),
+        output_reference_idx: cfg.phase_linking.output_reference_idx,
         compressed_slc_plan: cfg.phase_linking.compressed_slc_plan,
         compute_crlb: cfg.phase_linking.write_crlb || cfg.timeseries_options.use_coherence_weights,
         // The phase-bias correction consumes the closure layer, so force it on
@@ -10205,7 +10212,12 @@ mod tests {
         assert!(validate_config(&cfg)
             .unwrap_err()
             .to_string()
-            .contains("output_reference_idx = 0"));
+            .contains("output_reference_idx unset"));
+        cfg.phase_linking.output_reference_idx = Some(0);
+        assert!(validate_config(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("output_reference_idx unset"));
         cfg.phase_linking.output_reference_idx = None;
 
         cfg.phase_linking.compressed_slc_plan = CompressedSlcPlan::FirstPerMinistack;
@@ -10319,9 +10331,11 @@ mod tests {
         assert!(error.contains("full batch"), "{error}");
     }
 
-    /// Issue #192: an unset (or zero) output reference plans dolphin v0.42.9's
+    /// Issue #192: an unset output reference plans dolphin v0.42.9's
     /// `always_first` rule, the newest carried compressed SLC, and the junction
-    /// provenance records the reference each later ministack actually used.
+    /// provenance records the reference each later ministack actually used. An
+    /// explicit 0 references the output to the oldest carried compressed SLC
+    /// while compression stays on the newest (`stack.py:568-591`).
     #[test]
     fn default_workflow_references_the_newest_compressed_slc_and_records_it() {
         let references = |cfg: &DisplacementWorkflow| {
@@ -10353,7 +10367,12 @@ mod tests {
         let newest = vec![(1, 0, 0), (2, 1, 1), (3, 2, 2)];
         assert_eq!(references(&cfg), newest);
         cfg.phase_linking.output_reference_idx = Some(0);
-        assert_eq!(references(&cfg), newest, "0 reads as unset, as in dolphin");
+        assert_eq!(
+            references(&cfg),
+            vec![(1, 0, 0), (2, 0, 1), (3, 0, 2)],
+            "an explicit 0 is index 0, as in dolphin's planner"
+        );
+        cfg.phase_linking.output_reference_idx = None;
 
         cfg.phase_linking.compressed_slc_plan = CompressedSlcPlan::AlwaysFirstLegacy;
         assert_eq!(references(&cfg), vec![(1, 0, 0), (2, 0, 0), (3, 0, 0)]);
@@ -10383,7 +10402,7 @@ mod tests {
         let mapped = sequential_config(&cfg);
         assert_eq!(mapped.ministack_size, 7);
         assert_eq!(mapped.max_num_compressed, 3);
-        assert_eq!(mapped.output_reference_idx, 4);
+        assert_eq!(mapped.output_reference_idx, Some(4));
         assert_eq!(mapped.half_window, HalfWindow { y: 5, x: 6 });
         assert_eq!(mapped.strides, Strides { y: 2, x: 3 });
         assert!(mapped.use_evd);

@@ -17,12 +17,21 @@ The sequential estimator is run from dolphin primitives (`run_phase_linking` +
 The dolphin version is part of every file name and the script refuses any other
 release.
 
+`--output-reference-idx K` passes `K` to the planner instead of the release
+default and adds `_refK` to the fixture names. dolphin's planner takes any value
+that is not `None`, 0 included (`stack.py:580-582`), so under v0.42.9 `0`
+references phase linking to the oldest carried compressed SLC while
+compression stays on the newest.
+
     oracle/.venv/bin/python oracle/gen_sequential_multi.py              # v0.35.0
     PYTHONPATH=<dolphin v0.42.9> oracle/.venv-v042/bin/python oracle/gen_sequential_multi.py
+    PYTHONPATH=<dolphin v0.42.9> oracle/.venv-v042/bin/python oracle/gen_sequential_multi.py --output-reference-idx 0
 """
 
 from __future__ import annotations
 
+import argparse
+import inspect
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -58,17 +67,22 @@ def synth_stack() -> np.ndarray:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-reference-idx", type=int, default=None)
+    configured = parser.parse_args().output_reference_idx
     version = dolphin.__version__
     if version not in DEFAULT_REFERENCE:
         raise SystemExit(f"no sequential oracle pinned for dolphin {version}; expected one of {sorted(DEFAULT_REFERENCE)}")
     tag = "v" + version.replace(".", "")
+    if configured is not None:
+        tag += f"_ref{configured}"
     stack = synth_stack()
     planner = MiniStackPlanner(
         file_list=[f"{i}.h5" for i in range(N)],
         dates=[[datetime(2020, 1, 1) + timedelta(days=12 * i)] for i in range(N)],
         is_compressed=[False] * N,
         max_num_compressed=MAXC,
-        output_reference_idx=DEFAULT_REFERENCE[version],
+        output_reference_idx=DEFAULT_REFERENCE[version] if configured is None else configured,
         compressed_slc_plan=CompressedSlcPlan.ALWAYS_FIRST,
     )
 
@@ -86,9 +100,12 @@ def main() -> None:
             combined, HALF, STRIDES, use_evd=False, reference_idx=ms.output_reference_idx
         )
         cpx = np.asarray(pl.cpx_phase)
-        comp_slcs.append(
-            compress(combined, cpx, first_real_slc_idx=num_comp, reference_idx=ms.compressed_reference_idx)
-        )
+        # The compressed SLCs lead `combined`; later releases take a mask for them.
+        if "is_real_mask" in inspect.signature(compress).parameters:
+            excluded = {"is_real_mask": np.arange(len(combined)) >= num_comp}
+        else:
+            excluded = {"first_real_slc_idx": num_comp}
+        comp_slcs.append(compress(combined, cpx, reference_idx=ms.compressed_reference_idx, **excluded))
         real_phases.append(cpx[num_comp:])
         references.append((ms.output_reference_idx, ms.compressed_reference_idx))
 

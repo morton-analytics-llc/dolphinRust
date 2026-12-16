@@ -5899,7 +5899,10 @@ pub fn sequential_replay_config_digest(cfg: &SequentialConfig) -> [u8; 32] {
         cfg.half_window.x,
         cfg.strides.y,
         cfg.strides.x,
-        cfg.output_reference_idx,
+        // Unset hashes as 0, the value every earlier artifact carries. An
+        // explicit 0 shares it: under `always_first_legacy` it plans the same
+        // references, and under `always_first` `assess_support` refuses it.
+        cfg.output_reference_idx.unwrap_or(0),
     ] {
         digest.update((value as u64).to_le_bytes());
     }
@@ -5993,7 +5996,7 @@ fn assess_support(
         CompressedSlcPlan::AlwaysFirst | CompressedSlcPlan::AlwaysFirstLegacy
     ) {
         ReplayStatus::UnsupportedReferencePlan
-    } else if cfg.output_reference_idx != 0 {
+    } else if !replays_output_reference(cfg) {
         ReplayStatus::UnsupportedOutputReference
     } else if scope.backend != ReplayBackend::CpuF64 {
         ReplayStatus::UnsupportedBackend
@@ -6109,6 +6112,18 @@ fn persisted_phase_angle(is_reference: bool, phase: Cf64) -> f64 {
     match is_reference {
         true => 0.0,
         false => phase.arg(),
+    }
+}
+
+/// Whether the configured output reference coincides with the compression
+/// reference in every block, as [`replay_reference_component`] requires: unset
+/// under either `always_first` plan, or an explicit 0 under
+/// `always_first_legacy`, which references both to index 0.
+fn replays_output_reference(cfg: &SequentialConfig) -> bool {
+    match cfg.output_reference_idx {
+        None => true,
+        Some(0) => cfg.compressed_slc_plan == CompressedSlcPlan::AlwaysFirstLegacy,
+        Some(_) => false,
     }
 }
 

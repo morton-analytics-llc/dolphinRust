@@ -53,7 +53,7 @@ fn sequential_phase_history_matches_oracle() {
         use_evd: false,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan: CompressedSlcPlan::AlwaysFirst,
         compute_crlb: false,
         compute_closure_phase: false,
@@ -93,7 +93,10 @@ fn sequential_phase_history_matches_oracle() {
 /// The multi-ministack oracle run (`oracle/gen_sequential_multi.py`): four
 /// ministacks of a decorrelating stack, so up to three compressed SLCs are
 /// carried and the reference rule matters.
-fn multi_ministack_run(plan: CompressedSlcPlan) -> dolphin_workflows::SequentialOutput {
+fn multi_ministack_run(
+    plan: CompressedSlcPlan,
+    output_reference_idx: Option<usize>,
+) -> dolphin_workflows::SequentialOutput {
     let stack = to_c64(
         ndarray_npy::read_npy::<_, Array3<Cf32>>(fixtures().join("sequential_multi_slc_stack.npy"))
             .expect("committed multi-ministack oracle stack"),
@@ -106,7 +109,7 @@ fn multi_ministack_run(plan: CompressedSlcPlan) -> dolphin_workflows::Sequential
         use_evd: false,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx,
         compressed_slc_plan: plan,
         compute_crlb: false,
         compute_closure_phase: false,
@@ -118,7 +121,8 @@ fn multi_ministack_run(plan: CompressedSlcPlan) -> dolphin_workflows::Sequential
 }
 
 /// Worst per-pixel phase-history similarity and worst compressed-SLC error of
-/// a run against one dolphin release's fixture (`tag` is `v0429` or `v0350`).
+/// a run against one dolphin release's fixture (`tag` is `v0429`, `v0429_ref0`
+/// or `v0350`).
 fn multi_ministack_agreement(out: &dolphin_workflows::SequentialOutput, tag: &str) -> (f64, f64) {
     let load = |layer: &str| {
         let file = fixtures().join(format!("sequential_{tag}_{layer}.npy"));
@@ -151,8 +155,8 @@ fn multi_ministack_agreement(out: &dolphin_workflows::SequentialOutput, tag: &st
 /// each plan matches only its own.
 #[test]
 fn always_first_plans_match_their_dolphin_release_across_four_ministacks() {
-    let newest = multi_ministack_run(CompressedSlcPlan::AlwaysFirst);
-    let oldest = multi_ministack_run(CompressedSlcPlan::AlwaysFirstLegacy);
+    let newest = multi_ministack_run(CompressedSlcPlan::AlwaysFirst, None);
+    let oldest = multi_ministack_run(CompressedSlcPlan::AlwaysFirstLegacy, None);
     assert_eq!(newest.compressed_slcs.len(), 4, "four ministacks");
 
     for (out, tag) in [(&newest, "v0429"), (&oldest, "v0350")] {
@@ -183,6 +187,29 @@ fn always_first_plans_match_their_dolphin_release_across_four_ministacks() {
     assert_eq!(newest.compressed_slcs[..2], oldest.compressed_slcs[..2]);
 }
 
+/// An explicit `output_reference_idx: 0` under `always_first` is index 0 of
+/// each combined ministack, the oldest carried compressed SLC, while
+/// compression stays on the newest: dolphin v0.42.9 hands the planner any value
+/// that is not `None` (`wrapped_phase.py:240`, `stack.py:580-582`). Reading 0
+/// as unset referenced the output to the newest instead, which moved every
+/// date from the third ministack on (0.21 rad, then 0.41 rad, on this stack).
+#[test]
+fn explicit_zero_output_reference_matches_dolphin_v0429_across_four_ministacks() {
+    let explicit = multi_ministack_run(CompressedSlcPlan::AlwaysFirst, Some(0));
+    let (min_sim, compressed_err) = multi_ministack_agreement(&explicit, "v0429_ref0");
+    assert!(min_sim > 1.0 - 1e-3, "phase-history cos-sim {min_sim}");
+    assert!(
+        compressed_err < 1e-3,
+        "compressed-SLC error {compressed_err}"
+    );
+
+    let (min_sim, _) = multi_ministack_agreement(&explicit, "v0429");
+    assert!(
+        min_sim < 1.0 - 1e-2,
+        "an explicit 0 must not plan the unset rule: cos-sim {min_sim}"
+    );
+}
+
 /// Stitched temporal coherence + concatenated CRLB/closure on a >=2-ministack
 /// stack must match dolphin v0.42 composed per `sequential.rs` (gen_stitch_v042).
 /// Closes the CRLB/closure many-ministack concatenation caveat: the same stack
@@ -209,7 +236,7 @@ fn stitching_and_quality_match_oracle_multiministack() {
         use_evd: false,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan: CompressedSlcPlan::AlwaysFirst,
         compute_crlb: true,
         compute_closure_phase: true,
@@ -309,7 +336,7 @@ fn zero_power_phase_does_not_resurrect_across_ministacks() {
         use_evd: false,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan: CompressedSlcPlan::AlwaysFirst,
         compute_crlb: false,
         compute_closure_phase: false,

@@ -385,6 +385,20 @@ All notable changes to dolphinRust are documented here. The format follows
   not worse than the old on any frozen metric, and no reduction in junction steps was measured.
 
 ### Fixed
+- **An explicit `phase_linking.output_reference_idx: 0` is index 0 again, as in dolphin's
+  planner.** #192 read 0 as unset after `wrapped_phase.py:296` (`output_reference_idx or
+  <default>`), but that line only picks the interferogram reference date; dolphin v0.42.9 hands
+  the planner the raw value (`wrapped_phase.py:240`) and `MiniStackPlanner.plan` takes anything
+  that is not `None` (`stack.py:580-582`). With `always_first` and three or more ministacks, an
+  explicit 0 references phase linking to the oldest carried compressed SLC while compression
+  stays on the newest; dolphinRust referenced both to the newest, so every date from the third
+  ministack on moved. `SequentialConfig::output_reference_idx` is `Option<usize>`; unset keeps
+  the plan default and its outputs are bit-identical. The covariance replay and
+  `write_covariance_operator` accept an unset reference, or 0 under `always_first_legacy`.
+  Oracle: `sequential_v0429_ref0_*` from dolphin v0.42.9 (`gen_sequential_multi.py
+  --output-reference-idx 0`). Lolo T173 (61 dates, ministack 15, against dolphin v0.42.9 run with
+  the same config): median per-date p95 of engine minus Python by ministack, re-referenced at the
+  same pixel, was 0.65 / 0.85 / 4.03 / 7.99 mm and is 0.65 / 0.86 / 0.90 / 1.83 mm.
 - **Every child process goes through `dolphin_core::process`** (eo GPF-10). `clippy.toml` denies
   `std::process::Command::{spawn, output, status}` (`disallowed_methods = "deny"` in the
   workspace lints) everywhere but `dolphin_core::process`, the one allowed site, so a plain spawn

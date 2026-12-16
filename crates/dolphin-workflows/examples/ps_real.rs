@@ -110,7 +110,7 @@ fn nrt_vs_full(stack: &Array3<Cf64>) -> anyhow::Result<()> {
         use_evd: false,
         beta: 0.0,
         zero_correlation_threshold: 0.0,
-        output_reference_idx: 0,
+        output_reference_idx: None,
         compressed_slc_plan: CompressedSlcPlan::default(),
         compute_crlb: false,
         compute_closure_phase: false,
