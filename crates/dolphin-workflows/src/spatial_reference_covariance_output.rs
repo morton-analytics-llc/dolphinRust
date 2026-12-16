@@ -1740,7 +1740,8 @@ pub(crate) fn production_resource_admission(
 fn support_method(method: ShpMethod) -> &'static str {
     match method {
         ShpMethod::Rect => "rect",
-        ShpMethod::Glrt | ShpMethod::GlrtMinistack => "glrt_frozen",
+        // The label names the test family; the mask digest tells them apart.
+        ShpMethod::Glrt | ShpMethod::GlrtMinistack | ShpMethod::GlrtShape => "glrt_frozen",
         ShpMethod::Ks => "ks_frozen",
     }
 }

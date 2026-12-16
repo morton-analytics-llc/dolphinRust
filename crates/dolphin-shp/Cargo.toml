@@ -13,13 +13,14 @@ readme = "README.md"
 
 [dependencies]
 dolphin-core.workspace = true
+faer.workspace = true
 ndarray.workspace = true
+num-complex.workspace = true
 rayon.workspace = true
 statrs.workspace = true
 
 [dev-dependencies]
 dolphin-phaselink.workspace = true
-num-complex.workspace = true
 ndarray-npy = { version = "0.9", default-features = false, features = ["num-complex-0_4"] }
 
 [lints]

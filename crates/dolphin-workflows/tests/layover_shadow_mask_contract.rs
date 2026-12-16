@@ -127,7 +127,9 @@ fn selected_neighbors(stack: &Array3<Cf64>, cfg: &SequentialConfig) -> Array4<bo
             cfg.shp_alpha,
             false,
         ),
-        ShpMethod::Rect => panic!("adaptive-neighbor contract requires GLRT or KS"),
+        ShpMethod::Rect | ShpMethod::GlrtShape => {
+            panic!("adaptive-neighbor contract requires GLRT or KS")
+        }
     }
 }
 

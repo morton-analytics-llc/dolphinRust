@@ -12,8 +12,18 @@ neighbor mask consumed by dolphin-phaselink covariance estimation.
 - **KS test:** non-parametric, sorted-amplitude ECDF max distance vs. critical value. In
   dolphin this is the numba `njit(parallel=True)` hot loop; here it is rayon over center
   pixels — a prime optimization target.
+- **Shape refinement (`glrt_shape`, opt-in, issue #109):** `shape.rs` keeps a GLRT
+  neighbor only if its unit-normalised complex series `z̃` passes the right-sided CACG test
+  `z̃ᴴ Σ̂⁻¹ z̃ ≤ c` against Tyler's trace-`N` shape `Σ̂` of the kept set (Yao, Frery & Balz,
+  arXiv:2509.12700), iterated up to 10 times from the GLRT set. `c` is the exact `α` quantile
+  (Imhof integral of `Σ(1 − cλᵢ)Eᵢ`), not the paper's bootstrap; the workflow uses α = 0.05.
+  Output ⊆ GLRT mask; untestable pixels keep the GLRT decision. No seeding or mask-reversal
+  heuristics (see `md/research/shp-complex-elliptical-2026-10.md`). Not a dolphin method.
 
 ## Contracts
 - Validate the mask against analytic distributions (known SHP / non-SHP pairs), with
   dolphin as a reference oracle. The decision boundary must agree; the vectorization is
   ours to optimize.
+- `tests/shape_contract.rs`: threshold vs. the closed-form exponential-sum tail (1e-8);
+  Tyler fixed point, scale invariance, consistency; the #109 synthetic window (research
+  coherence model `(1 − η∞)ζ^|i−j| + η∞`).

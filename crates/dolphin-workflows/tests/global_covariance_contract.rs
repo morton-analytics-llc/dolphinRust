@@ -1509,7 +1509,7 @@ fn adaptive_capture_matches_glrt_and_ks_production_and_persists_realized_support
                     cfg.shp_alpha,
                     false,
                 ),
-                ShpMethod::Rect | ShpMethod::GlrtMinistack => unreachable!(),
+                ShpMethod::Rect | ShpMethod::GlrtMinistack | ShpMethod::GlrtShape => unreachable!(),
             };
             assert_eq!(block.support_bits_per_output, 9);
             for output in 0..4 {

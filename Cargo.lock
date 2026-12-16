@@ -776,6 +776,7 @@ version = "1.6.0"
 dependencies = [
  "dolphin-core",
  "dolphin-phaselink",
+ "faer",
  "ndarray",
  "ndarray-npy",
  "num-complex",
