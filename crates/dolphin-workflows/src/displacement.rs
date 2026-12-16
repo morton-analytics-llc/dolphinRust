@@ -226,6 +226,19 @@ pub struct DisplacementOutput {
     /// Independent-residual conditional linear-rate standard error in the same
     /// units/year as `velocity`. This is not total or field-calibrated uncertainty.
     pub velocity_sigma: Option<Array2<f64>>,
+    /// Residual DEM error per pixel in **metres** (Fattahi & Amelung 2013),
+    /// fitted jointly with the velocity, relative to the reference point's own
+    /// height error, like the displacement it is fitted from. Positive is a
+    /// scatterer above the DEM. `Some` only when
+    /// `timeseries_options.estimate_dem_error` is set, `(rows, cols)`.
+    pub dem_error_m: Option<Array2<f64>>,
+    /// Independent-residual conditional one-sigma standard error of
+    /// [`Self::dem_error_m`] in **metres**, from the same design matrix and
+    /// residuals as [`Self::velocity_sigma`] and under the same gate. `Some`
+    /// only when `timeseries_options.estimate_dem_error` and
+    /// `write_velocity_uncertainty` are both set; `NaN` wherever
+    /// [`Self::velocity_sigma`]'s fit sigma is, including the reference point.
+    pub dem_error_sigma_m: Option<Array2<f64>>,
     /// Per-pixel temporal-fit support and non-inferential correlation diagnostics.
     pub velocity_diagnostics: Option<VelocityTemporalDiagnostics>,
     /// L2 network-parameter covariance diagonal under an independent-IFG error
@@ -1503,6 +1516,9 @@ struct VelocityTerms {
     relaxation_amplitude_rad: Vec<Array2<f64>>,
     /// Residual DEM error in metres (unit-independent of the phase series).
     dem_error_m: Option<Array2<f64>>,
+    /// Conditional one-sigma of `dem_error_m`, metres; present only on the
+    /// path that emits the velocity sigma.
+    dem_error_sigma_m: Option<Array2<f64>>,
 }
 
 /// Rate, one-sigma, and optional time-function terms in one place, so the
@@ -1628,6 +1644,7 @@ struct ScaledOutputs {
     step_magnitude: Vec<Array2<f64>>,
     relaxation_amplitude: Vec<Array2<f64>>,
     dem_error_m: Option<Array2<f64>>,
+    dem_error_sigma_m: Option<Array2<f64>>,
 }
 
 fn scale_outputs(cfg: &DisplacementWorkflow, spatial: &SpatialProducts) -> ScaledOutputs {
@@ -1677,6 +1694,7 @@ fn scale_outputs(cfg: &DisplacementWorkflow, spatial: &SpatialProducts) -> Scale
         step_magnitude: scaled_terms.step_magnitude_rad,
         relaxation_amplitude: scaled_terms.relaxation_amplitude_rad,
         dem_error_m: scaled_terms.dem_error_m,
+        dem_error_sigma_m: scaled_terms.dem_error_sigma_m,
     }
 }
 
@@ -1702,6 +1720,7 @@ fn scale_velocity_terms(terms: &VelocityTerms, phase_to_disp: f64) -> VelocityTe
         step_magnitude_rad: signed(&terms.step_magnitude_rad),
         relaxation_amplitude_rad: signed(&terms.relaxation_amplitude_rad),
         dem_error_m: terms.dem_error_m.clone(),
+        dem_error_sigma_m: terms.dem_error_sigma_m.clone(),
     }
 }
 
@@ -1970,9 +1989,22 @@ fn fit_velocity(
         days.len() == displacement.dim().0 + 1,
         "velocity dates do not match the displacement series"
     );
+    anyhow::ensure!(
+        model.dem_error_sensitivity.is_empty() || model.dem_error_sensitivity.len() == days.len(),
+        "DEM-error sensitivity does not match the velocity dates"
+    );
     // The gauge date is the series' own zero by construction; the fit is over the
-    // dates that carry evidence.
+    // dates that carry evidence. The DEM-error sensitivity is per acquisition
+    // like `days`, and its gauge entry (zero baseline) leaves with the gauge date.
     let post_gauge_days = &days[1..];
+    let post_gauge_model = VelocityModel {
+        dem_error_sensitivity: model
+            .dem_error_sensitivity
+            .get(1..)
+            .map_or_else(Vec::new, <[f64]>::to_vec),
+        ..model.clone()
+    };
+    let model = &post_gauge_model;
     let precision = displacement.mapv(|value| f64::from(value.is_finite()));
     if !cfg.timeseries_options.write_velocity_uncertainty {
         return Ok(point_estimate_only(
@@ -2095,6 +2127,7 @@ fn fit_post_gauge_velocity_with_model(
             step_magnitude_rad: output.step_magnitude,
             relaxation_amplitude_rad: output.relaxation_amplitude,
             dem_error_m: output.dem_error,
+            dem_error_sigma_m: output.dem_error_sigma,
         },
     }
 }
@@ -2125,6 +2158,7 @@ fn fit_velocity_with_model(
             step_magnitude_rad: output.step_magnitude,
             relaxation_amplitude_rad: output.relaxation_amplitude,
             dem_error_m: output.dem_error,
+            dem_error_sigma_m: None,
         },
     }
 }
@@ -2474,6 +2508,7 @@ fn emit_displacement(
             step_magnitude: &scaled.step_magnitude,
             relaxation_amplitude: &scaled.relaxation_amplitude,
             dem_error_m: scaled.dem_error_m.as_ref(),
+            dem_error_sigma_m: scaled.dem_error_sigma_m.as_ref(),
         },
         loop_closure: spatial.loop_closure.as_ref(),
         junction_steps: cfg
@@ -2590,6 +2625,8 @@ fn emit_displacement(
         velocity_estimator: spatial.velocity_estimator,
         velocity_mm_yr: scaled.velocity_mm_yr,
         velocity_sigma: scaled.velocity_sigma,
+        dem_error_m: scaled.dem_error_m,
+        dem_error_sigma_m: scaled.dem_error_sigma_m,
         velocity_diagnostics: spatial.velocity_diagnostics,
         displacement_variance: scaled.displacement_variance,
         network_misclosure_rms: scaled.network_misclosure_rms,
@@ -2834,6 +2871,7 @@ impl SpatialProducts {
             .chain(terms.step_magnitude_rad.iter_mut())
             .chain(terms.relaxation_amplitude_rad.iter_mut())
             .chain(terms.dem_error_m.iter_mut())
+            .chain(terms.dem_error_sigma_m.iter_mut())
         {
             mask2_f64(layer, mask);
         }
@@ -2942,6 +2980,11 @@ impl SpatialProducts {
         self.velocity_terms.dem_error_m = self
             .velocity_terms
             .dem_error_m
+            .take()
+            .map(|layer| trim2(&layer, target));
+        self.velocity_terms.dem_error_sigma_m = self
+            .velocity_terms
+            .dem_error_sigma_m
             .take()
             .map(|layer| trim2(&layer, target));
         self.temporal_coherence = trim2(&self.temporal_coherence, target);
@@ -6472,16 +6515,7 @@ fn write_outputs(
             relaxation.view(),
         )?;
     }
-    if let Some(dem_error) = quality.velocity_terms.dem_error_m {
-        write_raster_with_metadata(
-            &dir.join("dem_error.tif"),
-            dem_error.mapv(|v| v as f32).view(),
-            gt,
-            epsg,
-            None,
-            &[("UNITTYPE", "m")],
-        )?;
-    }
+    write_dem_error_layers(dir, &quality.velocity_terms, gt, epsg)?;
     if let Some(qc) = quality.loop_closure {
         write_f32("loop_closure_bad_count.tif", qc.bad_loop_count.view())?;
         write_f32(
@@ -6629,6 +6663,50 @@ const VELOCITY_CONDITIONAL_SE_NOTE: &str =
      spatially referenced displacement series, excluding the structural acquisition-0 gauge. \
      Temporal covariance and total field calibration are not included.";
 
+/// `dem_error.tif` and, on the sigma-emitting path, `dem_error_sigma.tif`, both
+/// in metres relative to the reference point.
+fn write_dem_error_layers(
+    dir: &std::path::Path,
+    terms: &VelocityTermLayers,
+    gt: [f64; 6],
+    epsg: Option<u32>,
+) -> Result<()> {
+    if let Some(dem_error) = terms.dem_error_m {
+        write_raster_with_metadata(
+            &dir.join("dem_error.tif"),
+            dem_error.mapv(|v| v as f32).view(),
+            gt,
+            epsg,
+            None,
+            &[("UNITTYPE", "m")],
+        )?;
+    }
+    if let Some(sigma) = terms.dem_error_sigma_m {
+        write_raster_with_metadata(
+            &dir.join("dem_error_sigma.tif"),
+            sigma.mapv(|v| v as f32).view(),
+            gt,
+            epsg,
+            None,
+            &[
+                ("UNITTYPE", "m"),
+                ("UNCERTAINTY_COMPONENT", "independent_residual_conditional"),
+                ("TEMPORAL_GAUGE", "acquisition_0_excluded"),
+                ("TEMPORAL_COVARIANCE", "not_modeled"),
+                ("CALIBRATION_STATUS", "uncalibrated_component"),
+                ("DESCRIPTION", DEM_ERROR_CONDITIONAL_SE_NOTE),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+const DEM_ERROR_CONDITIONAL_SE_NOTE: &str =
+    "Independent-residual conditional standard error of the residual DEM-error coefficient \
+     (metres, relative to the reference point), from the same design matrix and residuals as \
+     velocity_sigma.tif, excluding the structural acquisition-0 gauge. Temporal covariance, the \
+     burst-centre baseline geometry and total field calibration are not included.";
+
 const UNWRAP_INTERPOLATED_COUNT_NOTE: &str =
     "Interferograms whose wrapped phase at this pixel was replaced by neighbour \
      interpolation before unwrapping (unwrap_options.run_interpolation). The \
@@ -6676,6 +6754,7 @@ struct VelocityTermLayers<'a> {
     step_magnitude: &'a [Array2<f64>],
     relaxation_amplitude: &'a [Array2<f64>],
     dem_error_m: Option<&'a Array2<f64>>,
+    dem_error_sigma_m: Option<&'a Array2<f64>>,
 }
 
 /// Write each band of a `(bands, rows, cols)` layer as `{prefix}_NN.tif`.
@@ -7246,6 +7325,7 @@ mod tests {
                 ],
                 relaxation_amplitude_rad: vec![Array2::from_elem((2, 2), 5.0)],
                 dem_error_m: Some(Array2::from_elem((2, 2), 6.0)),
+                dem_error_sigma_m: Some(Array2::from_elem((2, 2), 7.0)),
             },
             loop_closure: Some(LoopClosureQc {
                 bad_loop_count: Array2::from_elem((2, 2), 1.0),
@@ -7354,6 +7434,9 @@ mod tests {
                 .iter()
                 .all(|layer| layer[(row, col)].is_nan()));
             assert!(products.velocity_terms.dem_error_m.as_ref().unwrap()[(row, col)].is_nan());
+            assert!(
+                products.velocity_terms.dem_error_sigma_m.as_ref().unwrap()[(row, col)].is_nan()
+            );
             // Loop-closure QC describes the analysed grid (#224): the gate is
             // part of the publication mask, so masking these layers would hide
             // why a pixel was dropped.
@@ -11217,6 +11300,134 @@ mod tests {
             "fixture must show the linear fit absorbing the cycle, got {}",
             linear.velocity[(0, 0)]
         );
+    }
+
+    /// eo#1113: a per-acquisition DEM-error sensitivity (zero at acquisition 0)
+    /// reaches the post-gauge fit; the recovered height error is within three
+    /// sigma of the truth, and the sigma is the analytic OLS standard error of
+    /// that coefficient on the post-gauge design `[1, t, s(t)]` (MintPy
+    /// `dem_error.py` fits the same columns). The reference pixel, zero on every
+    /// date, gets a zero height error and the same `NaN` sigma as its rate.
+    #[test]
+    fn dem_error_and_its_sigma_match_the_analytic_ols_fit() {
+        let n: u32 = 40;
+        let days: Vec<f64> = (0..n).map(|k| 12.0 * f64::from(k)).collect();
+        // B⊥ within ±150 m over R sin θ = 550 km, in LOS phase per metre of
+        // height at the Sentinel-1 wavelength.
+        let phase_per_metre = -4.0 * std::f64::consts::PI / 0.055_465_763;
+        let sensitivity: Vec<f64> = (0..n)
+            .map(|k| 150.0 * (2.3 * f64::from(k)).sin() / 550_000.0 * phase_per_metre)
+            .collect();
+        let (rate_per_day, height_m) = (2.0 / 365.25, 15.0);
+        let noise = |k: u32| 0.3 * (f64::from((k * k * 37) % 101) / 101.0 - 0.5);
+        let signal =
+            |k: usize| rate_per_day * days[k] + height_m * sensitivity[k] + noise(k as u32);
+        let displacement = Array3::from_shape_fn((days.len() - 1, 1, 2), |(t, _, col)| match col {
+            0 => 0.0,
+            _ => signal(t + 1),
+        });
+        let mut cfg = DisplacementWorkflow::default();
+        cfg.timeseries_options.write_velocity_uncertainty = true;
+        let model = VelocityModel {
+            dem_error_sensitivity: sensitivity.clone(),
+            ..VelocityModel::default()
+        };
+        let fit =
+            fit_velocity(&cfg, displacement.view(), &days, Some((0, 0)), None, &model).unwrap();
+        let dem_error = fit.terms.dem_error_m.expect("DEM error fitted");
+        let dem_error_sigma = fit
+            .terms
+            .dem_error_sigma_m
+            .expect("DEM-error sigma emitted");
+
+        // Analytic OLS on the post-gauge rows: β = N⁻¹Gᵀy, N = GᵀG, and
+        // se(β₂) = sqrt(N⁻¹₂₂ · SSE / (m − 3)), N⁻¹ by the adjugate.
+        let rows: Vec<[f64; 3]> = (1..days.len())
+            .map(|k| [1.0, days[k], sensitivity[k]])
+            .collect();
+        let y: Vec<f64> = (1..days.len()).map(signal).collect();
+        let normal: [[f64; 3]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| rows.iter().map(|g| g[i] * g[j]).sum())
+        });
+        let cofactor = |i: usize, j: usize| {
+            let (r0, r1) = ((i + 1) % 3, (i + 2) % 3);
+            let (c0, c1) = ((j + 1) % 3, (j + 2) % 3);
+            normal[r0][c0] * normal[r1][c1] - normal[r0][c1] * normal[r1][c0]
+        };
+        let det: f64 = (0..3).map(|j| normal[0][j] * cofactor(0, j)).sum();
+        let inverse: [[f64; 3]; 3] =
+            std::array::from_fn(|i| std::array::from_fn(|j| cofactor(j, i) / det));
+        let gty: [f64; 3] =
+            std::array::from_fn(|i| rows.iter().zip(&y).map(|(g, v)| g[i] * v).sum());
+        let beta: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| inverse[i][j] * gty[j]).sum());
+        let sse: f64 = rows
+            .iter()
+            .zip(&y)
+            .map(|(g, v)| (v - (0..3).map(|i| g[i] * beta[i]).sum::<f64>()).powi(2))
+            .sum();
+        let expected_sigma = (inverse[2][2] * sse / (rows.len() - 3) as f64).sqrt();
+
+        let (recovered, sigma) = (dem_error[(0, 1)], dem_error_sigma[(0, 1)]);
+        assert!(
+            (recovered - beta[2]).abs() < 1e-9 * beta[2].abs(),
+            "{recovered} vs {}",
+            beta[2]
+        );
+        assert!(
+            (sigma - expected_sigma).abs() < 1e-9 * expected_sigma,
+            "{sigma} vs analytic {expected_sigma}"
+        );
+        assert!(
+            (recovered - height_m).abs() < 3.0 * sigma && sigma < 1.0,
+            "{recovered} ± {sigma} m vs {height_m} m"
+        );
+        assert_eq!(dem_error[(0, 0)], 0.0);
+        assert!(dem_error_sigma[(0, 0)].is_nan());
+        assert!(fit.sigma.expect("velocity sigma")[(0, 0)].is_nan());
+    }
+
+    /// With `estimate_dem_error` off the model carries no sensitivity: neither
+    /// DEM-error layer exists, on either fit path, and the rate, its sigma and the
+    /// residual are bit-identical to the time-function estimator called directly
+    /// on the post-gauge series.
+    #[test]
+    fn dem_error_off_emits_no_dem_layers_and_leaves_the_fit_unchanged() {
+        let days: Vec<f64> = (0..16).map(|t| f64::from(t) * 12.0).collect();
+        let displacement = Array3::from_shape_fn((days.len() - 1, 1, 2), |(t, _, col)| {
+            let time = days[t + 1];
+            match col {
+                0 => 0.0,
+                _ => 0.02 * time + (0.017 * time).cos() + 0.1 * (1.3 * time).sin(),
+            }
+        });
+        let mut cfg = DisplacementWorkflow::default();
+        cfg.timeseries_options.velocity_seasonal = true;
+        let model = velocity_model(&cfg, &dated_files(&["20230104"])).unwrap();
+        assert!(model.dem_error_sensitivity.is_empty());
+        for write_sigma in [false, true] {
+            cfg.timeseries_options.write_velocity_uncertainty = write_sigma;
+            let fit =
+                fit_velocity(&cfg, displacement.view(), &days, Some((0, 0)), None, &model).unwrap();
+            assert!(fit.terms.dem_error_m.is_none());
+            assert!(fit.terms.dem_error_sigma_m.is_none());
+            let precision = displacement.mapv(|value| f64::from(value.is_finite()));
+            let direct = estimate_velocity_with_model(
+                &days[1..],
+                displacement.view(),
+                Some(precision.view()),
+                &model,
+            );
+            let bits = |a: &Array2<f64>| a.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&fit.velocity), bits(&direct.velocity));
+            assert_eq!(
+                bits(fit.residual_rms.as_ref().unwrap()),
+                bits(&direct.residual_rms)
+            );
+            match write_sigma {
+                true => assert_eq!(bits(fit.sigma.as_ref().unwrap()), bits(&direct.sigma)),
+                false => assert!(fit.sigma.is_none()),
+            }
+        }
     }
 
     /// The bounded/tiled path re-fits through the same front door, so a configured

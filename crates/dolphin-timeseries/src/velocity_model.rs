@@ -173,6 +173,11 @@ pub struct VelocityModelOutput {
     /// Fitted residual DEM error, metres. `None` unless
     /// [`VelocityModel::dem_error_sensitivity`] is set.
     pub dem_error: Option<Array2<f64>>,
+    /// IID-conditional one-sigma standard error of [`Self::dem_error`], metres:
+    /// the same estimator and availability rule as [`Self::sigma`], applied to
+    /// the DEM-error column. `NaN` wherever [`Self::sigma`] is; `None` unless
+    /// [`VelocityModel::dem_error_sensitivity`] is set.
+    pub dem_error_sigma: Option<Array2<f64>>,
 }
 
 /// Fitted parameters and diagnostics for one pixel; the estimates are all
@@ -181,6 +186,7 @@ pub struct VelocityModelOutput {
 struct PixelModelFit {
     parameters: Vec<f64>,
     sigma_per_year: f64,
+    dem_error_sigma: f64,
     residual_rms: f64,
     valid_date_count: u32,
     rank: u32,
@@ -264,6 +270,8 @@ pub fn estimate_velocity_with_model(
             .collect(),
         dem_error: (!model.dem_error_sensitivity.is_empty())
             .then(|| parameter(model.dem_error_offset())),
+        dem_error_sigma: (!model.dem_error_sensitivity.is_empty())
+            .then(|| layer(&|fit| fit.dem_error_sigma)),
     }
 }
 
@@ -337,16 +345,27 @@ fn pixel_model_fit(
     let residual_sse: f64 = residuals.iter().map(|r| r * r).sum();
     let regression_dof = (valid.len() - n) as u32;
     let residual_scale = weighted_sse / f64::from(regression_dof);
-    // Rate variance is the (1,1) entry of the inverted normal matrix; solving
-    // against e1 costs one back-substitution instead of a full inverse.
-    let unit_rate = Mat::from_fn(n, 1, |i, _| f64::from(i == 1));
-    let rate_variance = llt.solve(unit_rate)[(1, 0)] * residual_scale;
-    let uncertainty_available = residual_scale.is_finite()
-        && residual_scale > 0.0
-        && rate_variance.is_finite()
-        && rate_variance > 0.0;
-    let sigma_per_year = match uncertainty_available {
-        true => rate_variance.sqrt() * DAYS_PER_YEAR,
+    // A coefficient's variance is its diagonal entry of the inverted normal
+    // matrix times the residual scale; solving against e_k costs one
+    // back-substitution instead of a full inverse. NaN when either is not
+    // positive and finite.
+    let coefficient_sigma = |column: usize| {
+        let unit = Mat::from_fn(n, 1, |i, _| f64::from(i == column));
+        let variance = llt.solve(unit)[(column, 0)] * residual_scale;
+        match residual_scale.is_finite()
+            && residual_scale > 0.0
+            && variance.is_finite()
+            && variance > 0.0
+        {
+            true => variance.sqrt(),
+            false => f64::NAN,
+        }
+    };
+    let rate_sigma = coefficient_sigma(1);
+    let uncertainty_available = rate_sigma.is_finite();
+    let sigma_per_year = rate_sigma * DAYS_PER_YEAR;
+    let dem_error_sigma = match uncertainty_available && !model.dem_error_sensitivity.is_empty() {
+        true => coefficient_sigma(model.dem_error_offset()),
         false => f64::NAN,
     };
     let uncertainty_status = match uncertainty_available {
@@ -371,6 +390,7 @@ fn pixel_model_fit(
     PixelModelFit {
         parameters,
         sigma_per_year,
+        dem_error_sigma,
         residual_rms: (residual_sse / valid.len() as f64).sqrt(),
         valid_date_count: support.valid_date_count,
         rank: u32::try_from(n).unwrap_or(u32::MAX),
@@ -407,6 +427,7 @@ fn singular_fit(n: usize, support: FitSupport, rank: usize) -> PixelModelFit {
     PixelModelFit {
         parameters: vec![f64::NAN; n],
         sigma_per_year: f64::NAN,
+        dem_error_sigma: f64::NAN,
         residual_rms: f64::NAN,
         valid_date_count: support.valid_date_count,
         rank,
