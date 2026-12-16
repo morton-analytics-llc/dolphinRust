@@ -25,6 +25,9 @@ ENGINE_PREREGISTRATION = (
 ENGINE_V4_PREREGISTRATION = (
     ROOT / "validation/temporal_covariance_synthetic_engine_preregistration_v4.json"
 )
+ENGINE_PREREGISTRATION_AMENDMENTS = (
+    ROOT / "validation/temporal_covariance_synthetic_engine_preregistration_amendments.json"
+)
 
 
 def load_generator():
@@ -1768,11 +1771,26 @@ class TemporalCovariancePreregistrationTests(unittest.TestCase):
                 ),
             },
         )
-        for identity in ("generator_sha256", "batch_source_sha256"):
-            self.assertEqual(
-                hashlib.sha256(paths[identity].read_bytes()).hexdigest(),
-                self.prereg["file_hashes"][identity],
-            )
+        self.assertEqual(
+            hashlib.sha256(paths["generator_sha256"].read_bytes()).hexdigest(),
+            self.prereg["file_hashes"]["generator_sha256"],
+        )
+        amendments = json.loads(ENGINE_PREREGISTRATION_AMENDMENTS.read_text())
+        self.assertEqual(
+            amendments["preregistration_sha256"],
+            hashlib.sha256(ENGINE_PREREGISTRATION.read_bytes()).hexdigest(),
+        )
+        (batch_amendment,) = [
+            amendment for amendment in amendments["amendments"]
+            if amendment["file_hash"] == "batch_source_sha256"
+        ]
+        self.assertEqual(
+            batch_amendment["old_sha256"], self.prereg["file_hashes"]["batch_source_sha256"]
+        )
+        self.assertEqual(
+            hashlib.sha256(paths["batch_source_sha256"].read_bytes()).hexdigest(),
+            batch_amendment["new_sha256"],
+        )
         self.assertNotEqual(
             hashlib.sha256(paths["estimator_source_sha256"].read_bytes()).hexdigest(),
             self.prereg["file_hashes"]["estimator_source_sha256"],
