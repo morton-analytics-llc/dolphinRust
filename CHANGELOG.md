@@ -7,6 +7,17 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **DEM error and its one-sigma in `DisplacementOutput`** (eo#1113). With
+  `timeseries_options.estimate_dem_error`, `DisplacementOutput` carries `dem_error_m` and
+  `dem_error_sigma_m`, both metres relative to the reference point's own height error.
+  The sigma is the independent-residual conditional OLS standard error of the DEM-error
+  coefficient, `sqrt((GᵀG)⁻¹_kk · SSE / (n − p))`, from the same design matrix, residuals,
+  gate (`write_velocity_uncertainty`) and code as `velocity_sigma`; it is also written to
+  `dem_error_sigma.tif` beside `dem_error.tif`. The design is MintPy `dem_error.py`'s
+  (Fattahi & Amelung 2013) phase-history OLS, `[B⊥/(R sin θ), 1, t, …]`, with the same sign
+  (positive is a scatterer above the DEM, appearing as motion toward the satellite) but without
+  the acquisition-0 gauge row. MintPy reports no uncertainty for this term. Off by default, and
+  outputs with it off are unchanged.
 - **Opt-in shape-consistency SHP refinement** (issue #109). `phase_linking.shp_method: glrt_shape`
   (`ShpMethod::GlrtShape`) runs the whole-stack GLRT, then keeps a neighbour only if its
   unit-normalised complex series in the ministack fits the complex angular central Gaussian
@@ -385,6 +396,10 @@ All notable changes to dolphinRust are documented here. The format follows
   not worse than the old on any frozen metric, and no reduction in junction steps was measured.
 
 ### Fixed
+- **`estimate_dem_error` no longer panics in the velocity fit.** The DEM-error sensitivity has
+  one value per acquisition, but the fit runs on the post-gauge dates, so
+  `estimate_velocity_with_model` asserted on a length mismatch on every run with the term on.
+  The gauge date's entry (zero baseline) now leaves with the gauge date.
 - **An explicit `phase_linking.output_reference_idx: 0` is index 0 again, as in dolphin's
   planner.** #192 read 0 as unset after `wrapped_phase.py:296` (`output_reference_idx or
   <default>`), but that line only picks the interferogram reference date; dolphin v0.42.9 hands
