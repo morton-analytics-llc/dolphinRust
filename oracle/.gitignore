@@ -31,4 +31,7 @@ fixtures/*
 !fixtures/plan_v*.npy
 !fixtures/sequential_multi_slc_stack.npy
 !fixtures/sequential_v*.npy
+# Issue #302: SNAPHU through snaphu-py with dolphin v0.42 parameters, on a
+# real decorrelated 56x64 window (~72 KB).
+!fixtures/unwsnaphupy_ci_*.npy
 __pycache__/

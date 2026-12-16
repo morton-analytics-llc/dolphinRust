@@ -7,6 +7,21 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **SNAPHU components are regrown after the ambiguity transfer, and tiled SNAPHU takes dolphin's
+  region parameters** (issue #302). dolphin v0.42 regrows connected components on the
+  ambiguity-transferred phase with `MINCONNCOMPFRAC 0.0001` (`unwrap/_unwrap.py:565-573`);
+  dolphinRust instead zeroed the labels of interpolated pixels. With the SNAPHU backend and
+  `run_interpolation`, `dolphin_unwrap::regrow_conncomps` now runs SNAPHU's `REGROWCONNCOMPS`
+  mode the way snaphu-py `grow_conncomps` does. On the Lolo Creek T173 interferogram
+  20241211_20250221 (OPERA DISP-S1 config) the target goes from 1 component over 23.7k labelled
+  pixels to 9 over 39.1k; dolphin has 32 over 41.4k. Other backends keep the label zeroing. Tiled SNAPHU now passes `TILECOSTTHRESH 500` and
+  `MINREGIONSIZE 300` (`unwrap/_snaphu_py.py:136-138`). Untiled unwraps are unchanged: re-running
+  the shipped SNAPHU inputs with snaphu-py and dolphin's parameters reproduces them bit for bit.
+  The one-cycle offset on that interferogram remains and does not come from SNAPHU: dolphin masks
+  outside `output_options.bounds` during phase linking (`workflows/wrapped_phase.py:583-596`),
+  so its wrapped phase changes in the three output pixels at the target edge, where dolphinRust's
+  versioned dependency halo keeps full-frame windows. Oracle:
+  `oracle/gen_unwrap_snaphu_py_v042.py`.
 - **DEM-error sensitivity on NISAR GSLC, and orbit interpolation** (eo#1113).
   `timeseries_options.estimate_dem_error` failed on every NISAR stack (`l1_nisar`,
   `nisar_gslc`): the sensitivity read the OPERA CSLC `/identification` and `/metadata/orbit`

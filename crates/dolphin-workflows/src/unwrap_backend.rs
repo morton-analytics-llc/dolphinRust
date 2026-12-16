@@ -15,8 +15,8 @@ use dolphin_core::{Cf32, Cf64};
 use dolphin_phaselink::{interpolate, INTERPOLATION_ALPHA, INTERPOLATION_NUM_NEIGHBORS};
 use dolphin_unwrap::native::{unwrap_native, NativeConfig};
 use dolphin_unwrap::{
-    unwrap_multiscale, unwrap_whirlwind, unwrap_with_corr, write_correlation, TophuConfig,
-    UnwrapConfig, WhirlwindConfig,
+    regrow_conncomps, unwrap_multiscale, unwrap_whirlwind, unwrap_with_corr, write_correlation,
+    TophuConfig, UnwrapConfig, WhirlwindConfig,
 };
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, Axis};
 use rayon::prelude::*;
@@ -39,6 +39,21 @@ pub trait UnwrapBackend: Send + Sync {
         correlation: ArrayView2<f32>,
         scratch: &Path,
     ) -> Result<UnwrapNetworkOutput>;
+
+    /// Relabel connected components on an unwrapped phase the workflow has
+    /// modified, as dolphin regrows them after transferring ambiguities.
+    /// `None` when the backend has no regrow step.
+    ///
+    /// # Errors
+    /// Backend-specific (solver failure, scratch I/O).
+    fn regrow_components(
+        &self,
+        _unwrapped: ArrayView2<f64>,
+        _correlation: ArrayView2<f32>,
+        _scratch: &Path,
+    ) -> Result<Option<Array2<u32>>> {
+        Ok(None)
+    }
 }
 
 /// Network-aligned unwrap products. Both cubes follow `pairs` order.
@@ -137,15 +152,15 @@ fn first_layer(output: UnwrapNetworkOutput) -> UnwrapLayer {
     )
 }
 
-/// dolphin's interpolate → unwrap → `transfer_ambiguities` sequence for one ifg.
-/// The interpolated phase reaches only the unwrapper, with the ifg's original
-/// correlation (dolphin v0.35.0 passes the original `corr_filename`); every
+/// dolphin's interpolate → unwrap → `transfer_ambiguities` → regrow sequence for
+/// one ifg. The interpolated phase reaches only the unwrapper, with the ifg's
+/// original correlation (dolphin passes the original `corr_filename`); every
 /// pixel's output is its own wrapped phase plus the solved whole-cycle ambiguity.
-/// Replaced pixels lose their connected-component label: their ambiguity came
-/// from neighbours, so the interpolation never adds unwrap support (and a
-/// phase-driven solver such as SNAPHU would otherwise label the smoothed gap).
-/// This stands in for dolphin's post-transfer SNAPHU component regrow, which is
-/// not ported. Also returns which pixels were replaced.
+/// Components are then regrown on that phase where the backend can
+/// (dolphin v0.42 `unwrap/_unwrap.py:565-573`). A backend without a regrow
+/// step drops the labels of replaced pixels instead: their ambiguity came from
+/// neighbours, so the interpolation never adds unwrap support. Also returns
+/// which pixels were replaced.
 fn unwrap_interpolated(
     backend: &dyn UnwrapBackend,
     ifg: ArrayView2<Cf32>,
@@ -178,17 +193,18 @@ fn unwrap_interpolated(
         scratch,
     )?;
     let (estimate, mut components) = first_layer(output);
-    ndarray::Zip::from(&mut components)
-        .and(&replaced)
-        .for_each(|label, &replaced| {
-            if replaced {
-                *label = 0;
-            }
-        });
-    Ok((
-        (transfer_ambiguities(ifg, estimate.view()), components),
-        Some(replaced),
-    ))
+    let transferred = transfer_ambiguities(ifg, estimate.view());
+    match backend.regrow_components(transferred.view(), correlation, scratch)? {
+        Some(regrown) => components = regrown,
+        None => ndarray::Zip::from(&mut components)
+            .and(&replaced)
+            .for_each(|label, &replaced| {
+                if replaced {
+                    *label = 0;
+                }
+            }),
+    }
+    Ok(((transferred, components), Some(replaced)))
 }
 
 /// A two-date linked-phase stack whose single pair `(0, 1)` forms exactly `ifg`,
@@ -301,6 +317,26 @@ impl UnwrapBackend for SnaphuBackend {
                 Ok((out.unwrapped.mapv(f64::from), out.conncomp))
             },
         )
+    }
+
+    /// dolphin v0.42 `unwrap/_snaphu_py.py:grow_conncomp_snaphu`, called without
+    /// `min_conncomp_frac`, so its 0.0001 default applies.
+    fn regrow_components(
+        &self,
+        unwrapped: ArrayView2<f64>,
+        correlation: ArrayView2<f32>,
+        scratch: &Path,
+    ) -> Result<Option<Array2<u32>>> {
+        const DOLPHIN_REGROW_MIN_CONNCOMP_FRAC: f64 = 0.0001;
+        let corr_path = write_correlation(scratch, correlation)?;
+        let labels = regrow_conncomps(
+            unwrapped.mapv(|value| value as f32).view(),
+            &corr_path,
+            &self.0,
+            DOLPHIN_REGROW_MIN_CONNCOMP_FRAC,
+            scratch,
+        )?;
+        Ok(Some(labels))
     }
 }
 

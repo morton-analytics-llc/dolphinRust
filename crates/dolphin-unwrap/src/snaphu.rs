@@ -193,11 +193,56 @@ fn run_snaphu(
     cmd.arg("-c").arg(corr).arg("-o").arg(unw).arg("-g").arg(cc);
     add_tiling(&mut cmd, cfg);
     cmd.arg(ifg).arg(cols.to_string());
+    execute(&mut cmd)
+}
 
+/// Relabel connected components on an already-unwrapped phase with SNAPHU's
+/// `REGROWCONNCOMPS` mode, as snaphu-py `grow_conncomps` does
+/// (`snaphu/_conncomp.py:regrow_conncomp_from_unw`). dolphin v0.42 runs it
+/// after transferring ambiguities back to the original phase
+/// (`unwrap/_unwrap.py:565-573`). Non-finite phase is written as zero, as
+/// snaphu-py's `nan_to_zero` does.
+///
+/// # Errors
+/// Returns `Err` if scratch I/O fails, SNAPHU exits non-zero, or the labels are
+/// the wrong size.
+pub fn regrow_conncomps(
+    unwrapped: ArrayView2<f32>,
+    corr_path: &Path,
+    cfg: &UnwrapConfig,
+    min_conncomp_frac: f64,
+    scratch: &Path,
+) -> Result<Array2<u32>> {
+    let (rows, cols) = unwrapped.dim();
+    let unw_path = scratch.join("regrow_unw.f4");
+    let cc_path = scratch.join("regrow_conncomp.u4");
+    let finite = unwrapped.mapv(|value| if value.is_finite() { value } else { 0.0 });
+    std::fs::write(&unw_path, f32_bytes(finite.view()))?;
+
+    let mut cmd = Command::new(&cfg.snaphu_path);
+    cmd.arg(cost_flag(cfg.cost));
+    cmd.args(["-C", "REGROWCONNCOMPS TRUE"]);
+    cmd.args(["-C", "INFILEFORMAT FLOAT_DATA"]);
+    cmd.args(["-C", "UNWRAPPEDINFILEFORMAT FLOAT_DATA"]);
+    cmd.args(["-C", "CORRFILEFORMAT FLOAT_DATA"]);
+    cmd.args(["-C", "CONNCOMPOUTTYPE UINT"]);
+    if let Some(looks) = cfg.ncorrlooks {
+        cmd.args(["-C", &format!("NCORRLOOKS {looks}")]);
+    }
+    cmd.args(["-C", &format!("MINCONNCOMPFRAC {min_conncomp_frac}")]);
+    cmd.arg("-c").arg(corr_path).arg("-g").arg(&cc_path);
+    cmd.arg("-o").arg(scratch.join("regrow_out.f4"));
+    cmd.arg(&unw_path).arg(cols.to_string());
+    execute(&mut cmd)?;
+    read_u32(&cc_path, (rows, cols))
+}
+
+/// Run a SNAPHU command, erroring with its stderr on a non-zero exit.
+fn execute(cmd: &mut Command) -> Result<()> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = dolphin_core::process::spawn_isolated(&mut cmd)?.wait_with_output()?;
+    let output = dolphin_core::process::spawn_isolated(cmd)?.wait_with_output()?;
     if output.status.success() {
         return Ok(());
     }
@@ -207,6 +252,10 @@ fn run_snaphu(
 }
 
 /// Add multi-tile flags when more than one tile is requested.
+///
+/// The region parameters follow dolphin v0.42 `unwrap/_snaphu_py.py:136-138`
+/// (`tile_cost_thresh=500`, `min_region_size=300`); SNAPHU reads them only
+/// when tiled.
 fn add_tiling(cmd: &mut Command, cfg: &UnwrapConfig) {
     if cfg.ntiles == (1, 1) {
         return;
@@ -221,6 +270,8 @@ fn add_tiling(cmd: &mut Command, cfg: &UnwrapConfig) {
         &cov.to_string(),
     ]);
     cmd.args(["--nproc", &cfg.nproc.to_string()]);
+    cmd.args(["-C", "TILECOSTTHRESH 500"]);
+    cmd.args(["-C", "MINREGIONSIZE 300"]);
 }
 
 fn cost_flag(cost: CostMode) -> &'static str {
