@@ -1611,13 +1611,14 @@ fn velocity_model(cfg: &DisplacementWorkflow, date_files: &[PathBuf]) -> Result<
             )?;
             // The fit runs on LOS phase; displacement = phase · (−λ/4π).
             let phase_per_metre = -4.0 * std::f64::consts::PI / wavelength;
-            crate::baseline::dem_error_sensitivity(date_files)
-                .map_err(|reason| {
-                    anyhow::anyhow!("timeseries_options.estimate_dem_error: {reason}")
-                })?
-                .into_iter()
-                .map(|metres_per_metre| metres_per_metre * phase_per_metre)
-                .collect()
+            crate::baseline::dem_error_sensitivity(
+                date_files,
+                cfg.input_options.input_type.is_nisar(),
+            )
+            .map_err(|reason| anyhow::anyhow!("timeseries_options.estimate_dem_error: {reason}"))?
+            .into_iter()
+            .map(|metres_per_metre| metres_per_metre * phase_per_metre)
+            .collect()
         }
         false => Vec::new(),
     };

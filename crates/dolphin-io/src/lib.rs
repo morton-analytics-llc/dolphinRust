@@ -67,7 +67,10 @@ pub use geotiff::{
     read_raster_header, read_raster_window, write_raster, write_raster_with_metadata,
     BoundedCogWriter, RasterData, RasterHeader,
 };
-pub use nisar::{read_nisar_geotransform, read_nisar_grid, read_nisar_stack, read_nisar_window};
+pub use nisar::{
+    read_nisar_center_lonlat, read_nisar_geotransform, read_nisar_grid, read_nisar_orbit,
+    read_nisar_stack, read_nisar_window,
+};
 
 #[cfg(test)]
 pub(crate) mod test_hdf5_lock {
