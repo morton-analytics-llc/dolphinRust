@@ -726,6 +726,7 @@ dependencies = [
  "gdal",
  "gdal-sys",
  "hdf5-metno",
+ "hdf5-metno-sys",
  "ndarray",
  "num-complex",
  "rayon",

@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use hdf5::types::FixedAscii;
 use ndarray::Array1;
 
+use crate::cf_grid::describe_grid;
 use crate::error::{product, Result};
 use crate::geocode::GeocodedBurst;
 use crate::orbit::Orbit;
@@ -120,6 +121,7 @@ pub fn write_cslc(
     data.new_dataset::<i32>()
         .create("projection")?
         .write_scalar(&i32::try_from(geocoded.grid.epsg).map_err(product)?)?;
+    describe_grid(&data, geocoded.grid.epsg, "x_coordinates", "y_coordinates")?;
     write_identification(&file, burst, provenance)?;
     write_orbit(&file, orbit, burst)?;
     write_calibration(&file, burst)?;
@@ -150,6 +152,8 @@ pub fn write_cslc_polarization(
         .deflate(4)
         .create(burst.polarization.as_str())?
         .write(&geocoded.data)?;
+    let epsg = u32::try_from(data.dataset("projection")?.read_scalar::<i32>()?).map_err(product)?;
+    describe_grid(&data, epsg, "x_coordinates", "y_coordinates")?;
     write_calibration(&file, burst)
 }
 
