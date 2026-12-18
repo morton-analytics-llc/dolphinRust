@@ -7,6 +7,20 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **A run whose bursts are all excluded fails with a typed error that names them** (issue #294).
+  When every burst was dropped as `globally_all_nonfinite` (no finite pixel in the processing
+  window), `run_displacement` reported `cslc_file_list is empty`, which points at the stack
+  builder rather than at coverage. It now fails with `CoverageError::EveryBurstExcluded`, whose
+  message lists each reason with its bursts and the input file count, e.g. `every burst excluded:
+  globally_all_nonfinite (2 burst(s): ...); 10 input file(s)`. `cslc_file_list is empty` is kept
+  for a truly empty input list. Callers that matched the old message on this path need the new
+  one.
+- **Regression test for DEM-error estimation on a screened stack** (issue #307). The panic
+  (`dem_error_sensitivity needs one value per date`) came from the velocity fit receiving the
+  post-gauge dates with the all-dates sensitivity; #301 fixed it by slicing the sensitivity with
+  the gauge date. `screened_run_estimates_dem_error_over_the_kept_dates` runs the reported
+  combination end to end (acquisition screen on, `estimate_dem_error`,
+  `write_velocity_uncertainty`) on CSLCs that carry orbit metadata.
 - **SNAPHU components are regrown after the ambiguity transfer, and tiled SNAPHU takes dolphin's
   region parameters** (issue #302). dolphin v0.42 regrows connected components on the
   ambiguity-transferred phase with `MINCONNCOMPFRAC 0.0001` (`unwrap/_unwrap.py:565-573`);
@@ -36,6 +50,14 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **CF-1.8 grid mapping and dimension scales in the CSLC, GSLC and static-layer HDF5 files**
+  (issue #296). `projection` now carries `grid_mapping_name`, `spatial_ref` and `crs_wkt` (WKT
+  from GDAL) beside `epsg_code`; every raster on the grid names it in `grid_mapping`; the x/y
+  coordinate vectors carry `standard_name`/`units`/`long_name` and are HDF5 dimension scales
+  attached to the raster axes, as OPERA CSLC-S1 and NISAR GSLC write them. GDAL's netCDF driver
+  (`gdalinfo NETCDF:"<file>":/data/VV`), xarray and MintPy now read the CRS and geotransform.
+  Metadata only; pixel values are unchanged. The `H5DS` attributes are written with the core
+  HDF5 library, so no `hdf5_hl` link is needed.
 - **DEM error and its one-sigma in `DisplacementOutput`** (eo#1113). With
   `timeseries_options.estimate_dem_error`, `DisplacementOutput` carries `dem_error_m` and
   `dem_error_sigma_m`, both metres relative to the reference point's own height error.

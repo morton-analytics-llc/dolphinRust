@@ -216,6 +216,131 @@ fn screened_acquisition_is_dropped_from_the_displacement_run() {
     );
 }
 
+/// ECEF of a point on the WGS84 ellipsoid.
+fn ecef(lon_deg: f64, lat_deg: f64) -> [f64; 3] {
+    let (a, e2) = (6_378_137.0, 6.694_379_990_14e-3);
+    let (lon, lat) = (lon_deg.to_radians(), lat_deg.to_radians());
+    let n = a / (1.0 - e2 * lat.sin().powi(2)).sqrt();
+    [
+        n * lat.cos() * lon.cos(),
+        n * lat.cos() * lon.sin(),
+        n * (1.0 - e2) * lat.sin(),
+    ]
+}
+
+/// The `/identification`, burst-centre and `/metadata/orbit` datasets the
+/// DEM-error sensitivity reads: a side-looking satellite 700 km up and 400 km
+/// east of the burst centre, moving north, displaced along the local vertical
+/// by a date-dependent baseline of up to 150 m.
+fn write_orbit_metadata(path: &Path, date: chrono::NaiveDate, index: usize) {
+    use hdf5::types::FixedAscii;
+    let file = hdf5::File::open_rw(path).unwrap();
+    let text = |group: &hdf5::Group, name: &str, value: &str| {
+        group
+            .new_dataset::<FixedAscii<64>>()
+            .create(name)
+            .unwrap()
+            .write_scalar(&FixedAscii::<64>::from_ascii(value).unwrap())
+            .unwrap();
+    };
+    let day = date.format("%Y-%m-%d");
+    let ident = file.create_group("identification").unwrap();
+    for (name, value) in [
+        ("orbit_pass_direction", "Ascending".to_owned()),
+        ("look_direction", "Right".to_owned()),
+        ("burst_id", "t020_041086_iw2".to_owned()),
+        ("zero_doppler_start_time", format!("{day} 01:28:14.000000")),
+        ("zero_doppler_end_time", format!("{day} 01:28:17.000000")),
+    ] {
+        text(&ident, name, &value);
+    }
+    let (lon, lat) = (-117.0_f64, 38.0_f64);
+    let burst = file
+        .create_group("metadata/processing_information/input_burst_metadata")
+        .unwrap();
+    burst
+        .new_dataset_builder()
+        .with_data(&[lon, lat])
+        .create("center")
+        .unwrap();
+    for (name, value) in [
+        ("range_pixel_spacing", 2.33),
+        ("azimuth_time_interval", 2e-3),
+    ] {
+        burst
+            .new_dataset::<f64>()
+            .create(name)
+            .unwrap()
+            .write_scalar(&value)
+            .unwrap();
+    }
+    let (lo, la) = (lon.to_radians(), lat.to_radians());
+    let up = [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()];
+    let east = [-lo.sin(), lo.cos(), 0.0];
+    let north = [-la.sin() * lo.cos(), -la.sin() * lo.sin(), la.cos()];
+    let baseline = 150.0 * (2.3 * index as f64).sin();
+    let target = ecef(lon, lat);
+    let times: Vec<f64> = (0..11).map(|k| 10.0 * f64::from(k)).collect();
+    let orbit = file.create_group("metadata/orbit").unwrap();
+    text(&orbit, "reference_epoch", &format!("{day} 01:27:25.500000"));
+    orbit
+        .new_dataset_builder()
+        .with_data(&times)
+        .create("time")
+        .unwrap();
+    for (axis, i) in [("x", 0), ("y", 1), ("z", 2)] {
+        let velocity = 7_500.0 * north[i];
+        let position: Vec<f64> = times
+            .iter()
+            .map(|t| {
+                target[i] + (700e3 + baseline) * up[i] + 400e3 * east[i] + velocity * (t - 50.0)
+            })
+            .collect();
+        orbit
+            .new_dataset_builder()
+            .with_data(&position)
+            .create(format!("position_{axis}").as_str())
+            .unwrap();
+        orbit
+            .new_dataset_builder()
+            .with_data(&vec![velocity; times.len()])
+            .create(format!("velocity_{axis}").as_str())
+            .unwrap();
+    }
+}
+
+/// #307: with the screen dropping an acquisition and the DEM-error term on,
+/// the per-acquisition sensitivity and the velocity fit run over the same
+/// (screened, post-gauge) dates, so the run completes with a DEM-error layer
+/// and its sigma instead of panicking on a length mismatch.
+#[test]
+fn screened_run_estimates_dem_error_over_the_kept_dates() {
+    if !snaphu_available() {
+        eprintln!("skipping: snaphu not on PATH");
+        return;
+    }
+    let mut cfg = workflow("dem_error", Some(5));
+    let base = chrono::NaiveDate::from_ymd_opt(2026, 1, 7).unwrap();
+    for (index, path) in cfg.cslc_file_list.iter().enumerate() {
+        write_orbit_metadata(
+            path,
+            base + chrono::Duration::days(index as i64 * 12),
+            index,
+        );
+    }
+    cfg.input_options.screen_incoherent_acquisitions = true;
+    cfg.timeseries_options.estimate_dem_error = true;
+    cfg.timeseries_options.write_velocity_uncertainty = true;
+    let out = run_displacement(&cfg).unwrap();
+    assert_eq!(out.screened_acquisitions.len(), 1);
+    assert_eq!(out.displacement.dim().0, 6);
+    let dem_error = out.dem_error_m.expect("DEM error estimated");
+    let sigma = out.dem_error_sigma_m.expect("DEM-error sigma written");
+    assert_eq!(dem_error.dim(), out.velocity_mm_yr.dim());
+    assert!(dem_error.iter().any(|value| value.is_finite()));
+    assert!(sigma.iter().any(|value| value.is_finite()));
+}
+
 #[test]
 fn screen_off_keeps_every_acquisition() {
     if !snaphu_available() {
