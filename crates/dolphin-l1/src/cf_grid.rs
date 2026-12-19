@@ -235,6 +235,27 @@ mod tests {
             .unwrap();
     }
 
+    /// A real-valued layer on the grid, as the static layers write.
+    fn write_real_layer(data: &hdf5::Group, name: &str, rows: usize, cols: usize) {
+        data.new_dataset_builder()
+            .with_data(&Array2::from_elem((rows, cols), 0.25_f32))
+            .create(name)
+            .unwrap();
+    }
+
+    /// Whether this GDAL's netCDF driver lists a complex64 HDF5 dataset as a
+    /// variable at all. netCDF-C reads HDF5 complex compounds from 4.9.3 on;
+    /// older builds (Ubuntu 24.04 ships 4.9.2) hide them, whatever metadata
+    /// the file carries. GDAL's HDF5 driver does not georeference them either.
+    fn netcdf_lists_complex_layers(dir: &std::path::Path) -> bool {
+        let probe = dir.join("complex_probe.h5");
+        {
+            let file = hdf5::File::create(&probe).unwrap();
+            write_layer(&file.create_group("data").unwrap(), "VV", 2, 2);
+        }
+        Dataset::open(format!("NETCDF:\"{}\":/data/VV", probe.display())).is_ok()
+    }
+
     fn opened_with_gdal(path: &std::path::Path, layer: &str) -> (u32, [f64; 6]) {
         let dataset =
             Dataset::open(format!("NETCDF:\"{}\":/data/{layer}", path.display())).unwrap();
@@ -246,9 +267,10 @@ mod tests {
     }
 
     /// #296: after `describe_grid`, GDAL's netCDF driver reads EPSG:32611 and
-    /// the pixel-corner geotransform from a CSLC, for the first polarisation
-    /// and for one added afterwards; the grid-mapping and coordinate
-    /// attributes are the CF ones OPERA writes.
+    /// the pixel-corner geotransform from a real-valued layer on the grid and,
+    /// where netCDF-C reads complex compounds, from the first polarisation and
+    /// one added afterwards; the grid-mapping and coordinate attributes are
+    /// the CF ones OPERA writes.
     #[test]
     fn gdal_reads_the_crs_and_geotransform_of_a_described_grid() {
         let dir = std::env::temp_dir().join(format!("dolphin-cf-grid-{}", std::process::id()));
@@ -275,6 +297,7 @@ mod tests {
                 .unwrap()
                 .write_scalar(&32611)
                 .unwrap();
+            write_real_layer(&data, "los_east", rows, cols);
             describe_grid(&data, 32611, "x_coordinates", "y_coordinates").unwrap();
             write_layer(&data, "VH", rows, cols);
             describe_grid(&data, 32611, "x_coordinates", "y_coordinates").unwrap();
@@ -302,12 +325,21 @@ mod tests {
             let x = data.dataset("x_coordinates").unwrap();
             assert_eq!(text(&x, "standard_name"), "projection_x_coordinate");
             assert_eq!(text(&x, "units"), "m");
-            assert_eq!(
-                text(&data.dataset("VH").unwrap(), "grid_mapping"),
-                "projection"
-            );
+            for layer in ["VV", "VH", "los_east"] {
+                assert_eq!(
+                    text(&data.dataset(layer).unwrap(), "grid_mapping"),
+                    "projection",
+                    "{layer}"
+                );
+            }
         }
-        for layer in ["VV", "VH"] {
+        let mut layers = vec!["los_east"];
+        if netcdf_lists_complex_layers(&dir) {
+            layers.extend(["VV", "VH"]);
+        } else {
+            eprintln!("netCDF-C before 4.9.3: complex layers checked by attribute only");
+        }
+        for layer in layers {
             let (epsg, transform) = opened_with_gdal(&path, layer);
             assert_eq!(epsg, 32611, "{layer}");
             assert_eq!(transform, [x0, dx, 0.0, y0, 0.0, -dx], "{layer}");
