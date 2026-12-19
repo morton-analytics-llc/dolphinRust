@@ -486,6 +486,7 @@ pub fn write_static(
     data.new_dataset::<i32>()
         .create("projection")?
         .write_scalar(&i32::try_from(layers.grid.epsg).map_err(crate::error::product)?)?;
+    crate::cf_grid::describe_grid(&data, layers.grid.epsg, "x_coordinates", "y_coordinates")?;
     let ident = file.create_group("identification")?;
     let id = hdf5::types::FixedAscii::<64>::from_ascii(identity.burst_id.as_bytes())
         .map_err(crate::error::product)?;

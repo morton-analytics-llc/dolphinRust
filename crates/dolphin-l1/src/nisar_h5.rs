@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use hdf5::types::FixedAscii;
 use ndarray::{Array2, Array3};
 
+use crate::cf_grid::describe_grid;
 use crate::cslc_h5::{put_f64, put_str, put_vec, time_string, DEM_SOURCE};
 use crate::error::{product, Result};
 use crate::nisar_geocode::{GeocodedBand, RadarOffset};
@@ -191,6 +192,7 @@ fn write_band(
     put_f64(&group, "xCoordinateSpacing", geocoded.grid.dx)?;
     put_f64(&group, "yCoordinateSpacing", geocoded.grid.dy)?;
     put_projection(&group, geocoded.grid.epsg)?;
+    describe_grid(&group, geocoded.grid.epsg, "xCoordinates", "yCoordinates")?;
     put_f64(&group, "centerFrequency", band.center_frequency)?;
     put_f64(&group, "rangeBandwidth", band.range_bandwidth)?;
     put_f64(&group, "slantRangeSpacing", band.range_spacing)?;

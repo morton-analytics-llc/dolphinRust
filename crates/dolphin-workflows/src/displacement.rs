@@ -141,6 +141,37 @@ pub enum PhaseLinkError {
     },
 }
 
+/// Typed failure when the inputs leave nothing to process (issue #294).
+#[derive(Debug, thiserror::Error)]
+pub enum CoverageError {
+    /// `cslc_file_list` was not empty, but every burst was excluded before
+    /// stitching, so the run has no phase-linked burst to continue from.
+    #[error("every burst excluded: {}", summarize_exclusions(.excluded, *.files))]
+    EveryBurstExcluded {
+        /// The exclusion record of each burst, in planner order.
+        excluded: Vec<ExcludedBurstProvenance>,
+        /// Input files across the excluded bursts.
+        files: usize,
+    },
+}
+
+/// `globally_all_nonfinite (2 bursts: A, B)`, one clause per reason, plus the
+/// input file count.
+fn summarize_exclusions(excluded: &[ExcludedBurstProvenance], files: usize) -> String {
+    let mut by_reason: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for burst in excluded {
+        by_reason
+            .entry(burst.reason.as_str())
+            .or_default()
+            .push(burst.burst_id.as_str());
+    }
+    let clauses: Vec<String> = by_reason
+        .iter()
+        .map(|(reason, ids)| format!("{reason} ({} burst(s): {})", ids.len(), ids.join(", ")))
+        .collect();
+    format!("{}; {files} input file(s)", clauses.join("; "))
+}
+
 /// Point estimator used for the emitted linear velocity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VelocityEstimator {
@@ -632,6 +663,30 @@ fn classify_burst_outcome(
     }))
 }
 
+/// The first linked burst's dates. With no linked burst, a run whose bursts
+/// were all excluded fails with [`CoverageError::EveryBurstExcluded`]; only a
+/// truly empty input list reports `cslc_file_list is empty`.
+fn first_burst_days(
+    bursts: &[BurstLink],
+    excluded_bursts: &[ExcludedBurstProvenance],
+    groups: &BTreeMap<String, Vec<usize>>,
+) -> Result<Vec<f64>> {
+    if let Some(first) = bursts.first() {
+        return Ok(first.days.clone());
+    }
+    anyhow::ensure!(!excluded_bursts.is_empty(), "cslc_file_list is empty");
+    let files = excluded_bursts
+        .iter()
+        .filter_map(|burst| groups.get(&burst.burst_id))
+        .map(Vec::len)
+        .sum();
+    Err(CoverageError::EveryBurstExcluded {
+        excluded: excluded_bursts.to_vec(),
+        files,
+    }
+    .into())
+}
+
 /// Shared downstream tail: stitch bursts → ifg network → SNAPHU unwrap → SBAS
 /// inversion → atmospheric corrections → reference → velocity → write COGs.
 /// Identical for a full run and an incremental update — both feed it the same
@@ -646,10 +701,7 @@ fn finish_displacement(
     covariance_replay: Option<ProductionCovarianceReplayContext>,
 ) -> Result<DisplacementOutput> {
     let groups = workflow_groups(cfg)?;
-    let days = bursts
-        .first()
-        .map(|b| b.days.clone())
-        .context("cslc_file_list is empty")?;
+    let days = first_burst_days(&bursts, excluded_bursts, &groups)?;
     if output_policy == DisplacementOutputPolicy::Full {
         write_burst_ps_products(cfg, &groups, &bursts)?;
     }

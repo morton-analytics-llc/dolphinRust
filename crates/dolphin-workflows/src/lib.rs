@@ -55,8 +55,8 @@ pub use cslc_covariance_source::{
 };
 pub use displacement::{
     run_displacement, run_displacement_resumable, run_displacement_with_output_policy,
-    update_displacement, DisplacementOutput, DisplacementOutputPolicy, DisplacementState,
-    VelocityEstimator,
+    update_displacement, CoverageError, DisplacementOutput, DisplacementOutputPolicy,
+    DisplacementState, VelocityEstimator,
 };
 pub use fixed_cube::{write_fixed_cube_bundle, FixedCubeReceipt};
 pub use pairs::{

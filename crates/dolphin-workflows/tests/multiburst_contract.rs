@@ -442,3 +442,50 @@ fn one_globally_nonfinite_burst_is_excluded_not_fatal() {
     );
     assert_eq!(excluded.reason, "globally_all_nonfinite");
 }
+
+/// #294: when every burst is non-finite everywhere, the run fails with the typed
+/// `CoverageError::EveryBurstExcluded` naming the reason, the bursts and the
+/// input file count, not the empty-input message.
+#[test]
+fn every_burst_globally_nonfinite_is_a_typed_coverage_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "dolphin_multiburst_all_nonfinite_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = write_all_nonfinite_burst(&dir, 1, 0);
+    files.extend(write_all_nonfinite_burst(&dir, 2, COL_OFF_IW2));
+    let mut cfg = DisplacementWorkflow {
+        cslc_file_list: files,
+        work_directory: dir.join("work"),
+        ..Default::default()
+    };
+    cfg.input_options.input_type = InputType::OperaCslc;
+    cfg.input_options.subdataset = Some("/data/VV".into());
+    cfg.input_options.wavelength = Some(0.055_465_76);
+    cfg.phase_linking.half_window = HalfWindow { y: 2, x: 2 };
+    cfg.output_options.strides = Strides { y: 1, x: 1 };
+    cfg.interferogram_network.reference_idx = Some(0);
+
+    let Err(error) = run_displacement(&cfg) else {
+        panic!("no burst has a finite pixel; the run must fail");
+    };
+    std::fs::remove_dir_all(&dir).unwrap();
+    let Some(dolphin_workflows::CoverageError::EveryBurstExcluded { excluded, files }) =
+        error.downcast_ref::<dolphin_workflows::CoverageError>()
+    else {
+        panic!("expected CoverageError::EveryBurstExcluded, got {error:#}");
+    };
+    assert_eq!(*files, 2 * N);
+    assert_eq!(excluded.len(), 2);
+    assert!(excluded
+        .iter()
+        .all(|b| b.reason == "globally_all_nonfinite"));
+    let message = format!("{error:#}");
+    assert!(
+        message.starts_with("every burst excluded: globally_all_nonfinite (2 burst(s): ")
+            && message.contains(&format!("{} input file(s)", 2 * N))
+            && !message.contains("cslc_file_list is empty"),
+        "{message}"
+    );
+}
