@@ -72,5 +72,9 @@ path = "examples/unwrap_bench.rs"
 name = "ref_idx_parity"
 path = "examples/ref_idx_parity.rs"
 
+[[example]]
+name = "scattering_products"
+path = "examples/scattering_products.rs"
+
 [lints]
 workspace = true
