@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use dolphin_core::config::{
     ConfigFieldDisposition, CorrectionOptions, DisplacementWorkflow, EmpiricalSourceFactorOptions,
-    InputOptions, InterferogramNetwork, OutputOptions, PhaseLinkingOptions, PolarimetryOptions,
-    PreprocessOptions, PsOptions, ReferenceSelectionMethod, SnaphuOptions, TimeseriesOptions,
-    TophuOptions, UnwrapMethod, UnwrapOptions, WorkerSettings, CONFIG_BEHAVIOR_CONTRACTS,
-    CONFIG_FIELD_DISPOSITIONS,
+    InputOptions, InputType, InterferogramNetwork, OutputOptions, PhaseLinkingOptions,
+    PolarimetryOptions, PreprocessOptions, PsOptions, ReferenceSelectionMethod, SnaphuOptions,
+    TimeseriesOptions, TophuOptions, UnwrapMethod, UnwrapOptions, WorkerSettings,
+    CONFIG_BEHAVIOR_CONTRACTS, CONFIG_FIELD_DISPOSITIONS,
 };
 use dolphin_core::CoreError;
 
@@ -1005,17 +1005,33 @@ fn outside_static_fraction_must_be_a_fraction() {
     }
 }
 
-/// `timeseries_options.estimate_dem_error` (#143) needs Sentinel-1 CSLC
-/// orbits (in-house or OPERA) and a wavelength to scale the baseline
-/// sensitivity into phase.
+/// `timeseries_options.estimate_dem_error` (#143) needs inputs that carry
+/// orbits (Sentinel-1 CSLC, in-house or OPERA, or NISAR GSLC, #303) and a
+/// wavelength to scale the baseline sensitivity into phase.
 #[test]
-fn dem_error_requires_wavelength_and_s1_inputs() {
+fn dem_error_requires_wavelength_and_orbit_inputs() {
     let mut config = DisplacementWorkflow::default();
     config.timeseries_options.estimate_dem_error = true;
     let error = config.validate_supported_options().unwrap_err().to_string();
     assert!(error.contains("estimate_dem_error"), "{error}");
     config.input_options.wavelength = Some(0.055);
     config.validate_supported_options().unwrap();
+    for nisar in [InputType::L1Nisar, InputType::NisarGslc] {
+        let mut config = DisplacementWorkflow::default();
+        config.timeseries_options.estimate_dem_error = true;
+        config.input_options.wavelength = Some(0.238);
+        config.input_options.input_type = nisar;
+        let error = config
+            .validate_supported_options()
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_none_or(|e| !e.contains("estimate_dem_error")),
+            "{nisar:?}: {error:?}"
+        );
+    }
 }
 
 /// #160: the native unwrapper has one cost model, so `cost: defo` on native is a

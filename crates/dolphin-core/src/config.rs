@@ -1947,12 +1947,15 @@ impl DisplacementWorkflow {
                     .into(),
             ));
         }
+        // The DEM-error sensitivity reads each file's orbit: the S1 CSLC
+        // `/metadata/orbit` or the NISAR GSLC `/science/LSAR/GSLC/metadata/orbit`.
         if self.timeseries_options.estimate_dem_error
             && (self.input_options.wavelength.is_none()
-                || !self.input_options.input_type.is_s1_cslc())
+                || !(self.input_options.input_type.is_s1_cslc()
+                    || self.input_options.input_type.is_nisar()))
         {
             return Err(CoreError::InvalidConfig(
-                "timeseries_options.estimate_dem_error requires Sentinel-1 CSLC inputs (l1_cslc or opera_cslc, for orbits) and input_options.wavelength".into(),
+                "timeseries_options.estimate_dem_error requires CSLC inputs that carry orbits (l1_cslc, opera_cslc, l1_nisar or nisar_gslc) and input_options.wavelength".into(),
             ));
         }
         if let Some(split) = &self.correction_options.split_spectrum_ionosphere {
