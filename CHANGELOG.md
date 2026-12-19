@@ -54,8 +54,9 @@ All notable changes to dolphinRust are documented here. The format follows
   (issue #296). `projection` now carries `grid_mapping_name`, `spatial_ref` and `crs_wkt` (WKT
   from GDAL) beside `epsg_code`; every raster on the grid names it in `grid_mapping`; the x/y
   coordinate vectors carry `standard_name`/`units`/`long_name` and are HDF5 dimension scales
-  attached to the raster axes, as OPERA CSLC-S1 and NISAR GSLC write them. GDAL's netCDF driver
-  (`gdalinfo NETCDF:"<file>":/data/VV`), xarray and MintPy now read the CRS and geotransform.
+  attached to the raster axes, as OPERA CSLC-S1 and NISAR GSLC write them. GDAL's netCDF driver,
+  xarray and MintPy now read the CRS and geotransform. Complex layers such as `/data/VV` need
+  netCDF-C 4.9.3 or later; older stacks read them from the real-valued layers on the grid.
   Metadata only; pixel values are unchanged. The `H5DS` attributes are written with the core
   HDF5 library, so no `hdf5_hl` link is needed.
 - **DEM error and its one-sigma in `DisplacementOutput`** (eo#1113). With
