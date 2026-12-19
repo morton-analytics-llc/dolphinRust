@@ -51,7 +51,7 @@ use crate::nisar_h5::{read_reference_amplitude, write_nisar, Coregistration, Nis
 use crate::nisar_tec::{tec_corrections, TecCorrections};
 use crate::offsets::estimate_shift;
 use crate::orbit::{duration_from_seconds, seconds_since, Orbit, Vec3};
-use crate::rslc::{AsfClient, Attitude, GranuleRecord, NisarFrame, Rslc};
+use crate::rslc::{side_band_polarizations, AsfClient, Attitude, GranuleRecord, NisarFrame, Rslc};
 use crate::stack::StackOutput;
 use crate::static_layers::{static_layers, write_static, RadarGeometry, StaticIdentity};
 
@@ -83,7 +83,9 @@ pub struct NisarStackRequest {
     pub bounds: [f64; 4],
     /// Bands, e.g. `['A', 'B']`.
     pub frequencies: Vec<char>,
-    /// Polarisations, e.g. `["HH"]`.
+    /// Polarisations of the first band, e.g. `["HH"]`, first one first (it
+    /// drives coregistration). Every other band is geocoded in those of them
+    /// that all its frames carry, which must include the first.
     pub polarizations: Vec<String>,
     /// Ancillary cache (TEC files).
     pub cache_dir: PathBuf,
@@ -581,8 +583,8 @@ fn geocode_pass(
     Ok((mosaic, windows))
 }
 
-/// Geocoded bands, each with its frequency.
-type Bands = Vec<(char, GeocodedBand)>;
+/// Geocoded bands, each with its frequency and polarisations.
+type Bands = Vec<(char, Vec<String>, GeocodedBand)>;
 
 /// Every requested band of `pass`, mosaicked on its grid, and the frames'
 /// RSLC windows of the first band.
@@ -601,10 +603,26 @@ fn geocode_bands(
             request.bounds,
             pass.rslcs[0].band(frequency)?.range_bandwidth,
         )?;
+        let polarizations = if bands.is_empty() {
+            request.polarizations.clone()
+        } else {
+            let carried = pass
+                .rslcs
+                .iter()
+                .map(|rslc| Ok(rslc.band(frequency)?.polarizations.as_slice()))
+                .collect::<Result<Vec<_>>>()?;
+            side_band_polarizations(&request.polarizations, &carried).ok_or_else(|| {
+                L1Error::Product(format!(
+                    "frequency {frequency} of {} lacks {:?}",
+                    pass.rslcs[0].granule_id,
+                    request.polarizations.first()
+                ))
+            })?
+        };
         let (mosaic, frame_windows) = geocode_pass(
             pass,
             frequency,
-            &request.polarizations,
+            &polarizations,
             dem,
             &grid,
             tec_file,
@@ -613,7 +631,7 @@ fn geocode_bands(
         if bands.is_empty() {
             windows = frame_windows;
         }
-        bands.push((frequency, mosaic));
+        bands.push((frequency, polarizations, mosaic));
     }
     Ok((bands, windows))
 }
@@ -753,7 +771,7 @@ fn process_date(
         .as_ref()
         .map_or_else(RadarOffset::default, |c| c.offset);
     let (bands, windows) = geocode_bands(request, &pass, dem, tec_file.as_deref(), offset)?;
-    let (first_frequency, first) = bands
+    let (first_frequency, _, first) = bands
         .first()
         .ok_or_else(|| L1Error::Product("no frequencies requested".into()))?;
     write_static_once(
@@ -778,7 +796,6 @@ fn process_date(
         &part,
         lead,
         &bands,
-        &request.polarizations,
         &cube,
         &NisarProvenance {
             frames: &pass.frames,

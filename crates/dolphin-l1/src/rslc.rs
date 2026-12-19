@@ -182,13 +182,40 @@ fn mode_polarizations(name: &str, frequency: char) -> Option<&'static [&'static 
     })
 }
 
-/// Whether the granule can carry every requested polarisation on every
-/// requested frequency, by its mode token ([`mode_polarizations`]).
+/// Whether the granule can serve a request, by its mode token
+/// ([`mode_polarizations`]): the first requested frequency carries every
+/// requested polarisation, and every other frequency the first one. A side
+/// band is geocoded in the requested polarisations it carries
+/// ([`side_band_polarizations`]), so a quad-pol frequency A (`QPDH`) stages
+/// beside its dual-pol frequency B.
 fn carries(name: &str, frequencies: &[char], polarizations: &[String]) -> bool {
-    frequencies.iter().all(|&f| {
-        mode_polarizations(name, f)
-            .is_none_or(|pols| polarizations.iter().all(|p| pols.contains(&p.as_str())))
+    let Some(first) = polarizations.first() else {
+        return false;
+    };
+    frequencies.iter().enumerate().all(|(i, &f)| {
+        mode_polarizations(name, f).is_none_or(|pols| {
+            if i == 0 {
+                polarizations.iter().all(|p| pols.contains(&p.as_str()))
+            } else {
+                pols.contains(&first.as_str())
+            }
+        })
     })
+}
+
+/// The requested `polarizations`, in request order, that every one of
+/// `carried` (each frame's list for a side band) holds. `None` when one of
+/// them lacks the first requested polarisation.
+pub(crate) fn side_band_polarizations(
+    polarizations: &[String],
+    carried: &[&[String]],
+) -> Option<Vec<String>> {
+    let kept: Vec<String> = polarizations
+        .iter()
+        .filter(|p| carried.iter().all(|c| c.contains(p)))
+        .cloned()
+        .collect();
+    (kept.first() == polarizations.first() && !kept.is_empty()).then_some(kept)
 }
 
 /// One granule per acquisition: the highest-ranked version
@@ -957,6 +984,26 @@ mod tests {
         assert!(carries(dual, &['A'], &co_cross));
         assert!(carries(quad, &['A', 'B'], &co_cross));
         assert!(!carries(quad, &['B'], &all));
+        // Quad-pol on A with the split-spectrum side band B: B needs only HH.
+        assert!(carries(quad, &['A', 'B'], &all));
+        assert!(!carries(dual, &['A', 'B'], &all));
+        let vv_only = "NISAR_L1_PR_RSLC_034_018_A_023_2005_QPSV_A_20261025T103236_20261025T103239_P05036_N_P_J_001";
+        assert!(!carries(vv_only, &['A', 'B'], &all));
+    }
+
+    #[test]
+    fn side_band_keeps_the_requested_polarisations_every_frame_carries() {
+        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let all = s(&["HH", "HV", "VH", "VV"]);
+        let dual = s(&["HH", "HV"]);
+        let co = s(&["HH"]);
+        assert_eq!(side_band_polarizations(&all, &[&dual]), Some(dual.clone()));
+        assert_eq!(
+            side_band_polarizations(&all, &[&dual, &co]),
+            Some(co.clone())
+        );
+        assert_eq!(side_band_polarizations(&dual, &[&all]), Some(dual.clone()));
+        assert_eq!(side_band_polarizations(&all, &[&s(&["VV", "VH"])]), None);
     }
 
     #[test]
