@@ -362,7 +362,8 @@ fn write_coregistration(processing: &hdf5::Group, record: &Coregistration) -> Re
     )
 }
 
-/// Write one date: `bands` pairs each geocoded band with its frequency;
+/// Write one date: `bands` pairs each geocoded band with its frequency and
+/// polarisations;
 /// `rslc` is the lead frame, whose band parameters every frame shares.
 ///
 /// # Errors
@@ -370,18 +371,17 @@ fn write_coregistration(processing: &hdf5::Group, record: &Coregistration) -> Re
 pub fn write_nisar(
     path: &Path,
     rslc: &Rslc,
-    bands: &[(char, GeocodedBand)],
-    polarizations: &[String],
+    bands: &[(char, Vec<String>, GeocodedBand)],
     cube: &LosCube,
     provenance: &NisarProvenance,
 ) -> Result<()> {
     let file = hdf5::File::create(path)?;
-    let frequencies: Vec<String> = bands.iter().map(|(f, _)| f.to_string()).collect();
+    let frequencies: Vec<String> = bands.iter().map(|(f, _, _)| f.to_string()).collect();
     let lsar = file.create_group("science")?.create_group("LSAR")?;
     write_identification(&lsar, rslc, provenance, &frequencies)?;
     let product = lsar.create_group("GSLC")?;
     let grids = product.create_group("grids")?;
-    for (frequency, geocoded) in bands {
+    for (frequency, polarizations, geocoded) in bands {
         write_band(&grids, geocoded, rslc, *frequency, polarizations)?;
     }
     let metadata = product.create_group("metadata")?;
