@@ -14,8 +14,9 @@ All notable changes to dolphinRust are documented here. The format follows
   negative for positive Doppler and the FM-rate mismatch enters with the opposite sign to the
   bistatic delay; burst-overlap targets, imaged twice with opposite Doppler, agree only with the
   corrected range sign. It now returns `slant_range = tropo − doppler` and `azimuth_time = fm −
-  bistatic`; term sizes are unchanged. Absolute pixel placement moves by up to about ±1.6 m in
-  range at burst edges and up to about 1 m along track; interferometric phase between dates is
+  bistatic`; term sizes are unchanged. Absolute pixel placement moves by up to about 0.9 m in
+  slant range at burst edges (twice the term; the two views of a burst-overlap target, offset in
+  opposite directions, disagreed by about 1.6 m) and up to about 1 m along track; interferometric phase between dates is
   barely affected, since the geometry repeats. `doppler_and_fm_rate_terms_carry_etad_sign` pins
   both signs on a synthetic burst.
 - **A run whose bursts are all excluded fails with a typed error that names them** (issue #294).
