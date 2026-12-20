@@ -18,9 +18,15 @@
 //! - static troposphere: 2.3 m zenith delay, scale height 6 km, mapped by
 //!   `1/cos(incidence)`.
 //!
-//! Azimuth corrections are subtracted from the zero-Doppler time and range
-//! corrections added to the slant range before the SLC is sampled, matching
-//! COMPASS's `az_lut = −(bistatic + fm)` / `rg_lut = doppler + tropo`.
+//! Each correction is measured minus geometric and is added to the
+//! zero-Doppler time or slant range before the SLC is sampled, in the sign of
+//! ESA's ETAD layers (ETAD-DLR-PS-0002 §7.1: delays are subtracted from the
+//! annotated times): `azimuth = fm − bistatic`, `range = −doppler + tropo`.
+//! A Doppler-shifted chirp compresses at an earlier range time, and a target
+//! focused with the annotated `k_a` lands `f_dc (1/k_true − 1/k_a)` late.
+//! (COMPASS's `rg_lut = doppler + tropo` and `az_lut = −(bistatic + fm)`
+//! carry the opposite sign for the Doppler and FM-rate terms; burst-overlap
+//! targets, seen twice with opposite Doppler, agree only with ETAD's.)
 //! Ionosphere and solid-earth tides are date-varying phase screens handled by
 //! `dolphin-corrections` downstream, so they are not applied here.
 
@@ -219,7 +225,8 @@ impl TimingCorrections {
         self.bistatic_offset + range / SPEED_OF_LIGHT
     }
 
-    /// Azimuth FM-rate mismatch (s) for a target imaged at `t` / `range`.
+    /// Azimuth FM-rate mismatch (s) for a target imaged at `t` / `range`:
+    /// `f_dc (1/k_true − 1/k_a)`, the measured minus geometric azimuth time.
     pub fn fm_rate_mismatch(
         &self,
         t: f64,
@@ -248,7 +255,9 @@ impl TimingCorrections {
         (t - self.first_line_time) / self.azimuth_time_interval
     }
 
-    /// Doppler-induced slant-range shift (m) at `t` / `range`.
+    /// Doppler-induced slant-range shift magnitude `f_dc / K_r · c/2` (m) at
+    /// `t` / `range`; the measured range is this much *shorter* than the
+    /// geometric one, so [`Self::at`] applies it negated.
     pub fn doppler_range_shift(&self, t: f64, range: f64) -> f64 {
         self.carrier.total_doppler(self.line(t), range) / self.range_chirp_rate * SPEED_OF_LIGHT
             / 2.0
@@ -265,13 +274,166 @@ impl TimingCorrections {
         height: f64,
         incidence: f64,
     ) -> Correction {
-        let azimuth =
-            self.bistatic_delay(range) + self.fm_rate_mismatch(t, range, target, platform);
         let troposphere =
             STATIC_ZENITH_DELAY / incidence.cos() * (-height / STATIC_SCALE_HEIGHT).exp();
         Correction {
-            azimuth_time: -azimuth,
-            slant_range: self.doppler_range_shift(t, range) + troposphere,
+            azimuth_time: self.fm_rate_mismatch(t, range, target, platform)
+                - self.bistatic_delay(range),
+            slant_range: troposphere - self.doppler_range_shift(t, range),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Duration, Utc};
+
+    const RADIUS: f64 = 7.07e6;
+    const OMEGA: f64 = 1.06e-3;
+    /// Target offset from the platform: radially down and across track (m).
+    const DOWN: f64 = 6.0e5;
+    const ACROSS: f64 = 5.0e5;
+    const GEOMETRIC_DOPPLER: f64 = -20.0;
+    const ANNOTATED_FM_RATE: f64 = -2380.0;
+
+    fn platform(t: f64) -> PlatformState {
+        let (s, c) = (OMEGA * t).sin_cos();
+        PlatformState {
+            position: [RADIUS * c, RADIUS * s, 0.0],
+            velocity: [-RADIUS * OMEGA * s, RADIUS * OMEGA * c, 0.0],
+            acceleration: [
+                -RADIUS * OMEGA * OMEGA * c,
+                -RADIUS * OMEGA * OMEGA * s,
+                0.0,
+            ],
+        }
+    }
+
+    /// The target whose zero-Doppler time is `t`.
+    fn target(t: f64) -> Vec3 {
+        let (s, c) = (OMEGA * t).sin_cos();
+        [(RADIUS - DOWN) * c, (RADIUS - DOWN) * s, -ACROSS]
+    }
+
+    fn constant(epoch: DateTime<Utc>, seconds: f64, value: f64) -> RangePolynomial {
+        RangePolynomial {
+            azimuth_time: epoch + Duration::milliseconds((seconds * 1e3) as i64),
+            t0: 5.0e-3,
+            coefficients: vec![value, 0.0, 0.0],
+        }
+    }
+
+    fn synthetic_burst(epoch: DateTime<Utc>) -> (S1Burst, Orbit) {
+        let times: Vec<f64> = (0..13).map(|i| f64::from(i) * 10.0).collect();
+        let orbit = Orbit {
+            reference_epoch: epoch,
+            positions: times.iter().map(|&t| platform(t).position).collect(),
+            velocities: times.iter().map(|&t| platform(t).velocity).collect(),
+            times,
+            orbit_type: "test".into(),
+        };
+        let burst = S1Burst {
+            mission: "S1A".into(),
+            swath: "IW2".into(),
+            polarization: "VV".into(),
+            ipf_version: "3.71".into(),
+            absolute_orbit: 1,
+            pass_direction: "Ascending".into(),
+            sensing_start: epoch + Duration::seconds(50),
+            azimuth_time_interval: 2.055_556e-3,
+            lines: 1500,
+            samples: 20_000,
+            slant_range_time: 5.15e-3,
+            range_sampling_rate: 64.345_238e6,
+            radar_frequency: 5.405e9,
+            azimuth_steering_rate: 1.590_368_784_f64.to_radians(),
+            prf_raw: 1_717.128_973,
+            rank: 9,
+            range_chirp_rate: 1.078_230_321e12,
+            range_bandwidth: 42.8e6,
+            range_window_type: "Hamming".into(),
+            range_window_coefficient: 0.75,
+            iw2_mid_range: 8.5e5,
+            first_valid_line: 0,
+            last_valid_line: 1499,
+            first_valid_sample: 0,
+            last_valid_sample: 19_999,
+            doppler_centroids: vec![
+                constant(epoch, 49.0, GEOMETRIC_DOPPLER),
+                constant(epoch, 55.0, GEOMETRIC_DOPPLER),
+            ],
+            azimuth_fm_rates: vec![
+                constant(epoch, 49.0, ANNOTATED_FM_RATE),
+                constant(epoch, 55.0, ANNOTATED_FM_RATE),
+            ],
+            measurement: "unused.tiff".into(),
+            annotation: "unused.xml".into(),
+            beta_nought: None,
+            radiometry: None,
+        };
+        (burst, orbit)
+    }
+
+    /// Both Doppler-dependent terms carry ETAD's sign (measured minus
+    /// geometric, ETAD-DLR-PS-0002 §7.1), checked at the start and end of a
+    /// burst where the steering Doppler has opposite signs:
+    /// range = tropo − f_dc,total / K_r · c/2 and
+    /// azimuth = f_dc,total (1/k_true − 1/k_a) − bistatic.
+    #[test]
+    fn doppler_and_fm_rate_terms_carry_etad_sign() {
+        let epoch = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let (burst, orbit) = synthetic_burst(epoch);
+        let corrections = TimingCorrections::new(&burst, &orbit).unwrap();
+        let t_start = orbit.seconds(burst.sensing_start);
+        let t_mid = t_start + 0.5 * (burst.lines - 1) as f64 * burst.azimuth_time_interval;
+        let speed = RADIUS * OMEGA;
+        let ks = 2.0 * speed / SPEED_OF_LIGHT * burst.radar_frequency * burst.azimuth_steering_rate;
+        let kt = ANNOTATED_FM_RATE * ks / (ANNOTATED_FM_RATE - ks);
+        let (height, incidence): (f64, f64) = (100.0, 0.6);
+        let troposphere =
+            STATIC_ZENITH_DELAY / incidence.cos() * (-height / STATIC_SCALE_HEIGHT).exp();
+
+        let mut range_shifts = Vec::new();
+        for line in [150.0, 1350.0] {
+            let t = t_start + line * burst.azimuth_time_interval;
+            let (state, point) = (platform(t), target(t));
+            let range = norm(sub(state.position, point));
+            let correction = corrections.at(t, range, point, &state, height, incidence);
+
+            let total_doppler = corrections.carrier().total_doppler(line, range);
+            let expected_range = -total_doppler / burst.range_chirp_rate * SPEED_OF_LIGHT / 2.0;
+            let range_shift = correction.slant_range - troposphere;
+            assert!(
+                (range_shift - expected_range).abs() < 1e-9,
+                "{range_shift} {expected_range}"
+            );
+            assert!(range_shift.signum() == -total_doppler.signum() && range_shift.abs() > 0.05);
+            range_shifts.push(range_shift);
+
+            let ka_true = -2.0 * burst.radar_frequency / (SPEED_OF_LIGHT * range)
+                * RADIUS
+                * OMEGA
+                * OMEGA
+                * (RADIUS - DOWN);
+            let f_total = GEOMETRIC_DOPPLER + kt * (t - t_mid);
+            let fm = f_total * (1.0 / ka_true - 1.0 / ANNOTATED_FM_RATE);
+            let bistatic = burst.iw2_mid_range / SPEED_OF_LIGHT
+                - f64::from(burst.rank) / burst.prf_raw
+                + range / SPEED_OF_LIGHT;
+            let expected_azimuth = fm - bistatic;
+            assert!(fm.abs() > 1e-5 && bistatic > 0.0);
+            assert!(
+                (correction.azimuth_time - expected_azimuth).abs() < 1e-9,
+                "{} {expected_azimuth}",
+                correction.azimuth_time
+            );
+        }
+        // Burst start (negative steering Doppler) moves the target to longer
+        // range, burst end to shorter.
+        assert!(
+            range_shifts[0] > 0.0 && range_shifts[1] < 0.0,
+            "{range_shifts:?}"
+        );
     }
 }
