@@ -7,6 +7,18 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **Sentinel-1 TOPS geolocation applies the Doppler range shift and the azimuth FM-rate mismatch
+  in ETAD's sign** (issue #313). `TimingCorrections::at` returned `slant_range = +doppler + tropo`
+  and `azimuth_time = −(bistatic + fm)`, the signs of COMPASS's correction LUTs. Both fields are
+  measured minus geometric, and in that convention (ETAD-DLR-PS-0002 §7.1) the Doppler term is
+  negative for positive Doppler and the FM-rate mismatch enters with the opposite sign to the
+  bistatic delay; burst-overlap targets, imaged twice with opposite Doppler, agree only with the
+  corrected range sign. It now returns `slant_range = tropo − doppler` and `azimuth_time = fm −
+  bistatic`; term sizes are unchanged. Absolute pixel placement moves by up to about 0.9 m in
+  slant range at burst edges (twice the term; the two views of a burst-overlap target, offset in
+  opposite directions, disagreed by about 1.6 m) and up to about 1 m along track; interferometric phase between dates is
+  barely affected, since the geometry repeats. `doppler_and_fm_rate_terms_carry_etad_sign` pins
+  both signs on a synthetic burst.
 - **A run whose bursts are all excluded fails with a typed error that names them** (issue #294).
   When every burst was dropped as `globally_all_nonfinite` (no finite pixel in the processing
   window), `run_displacement` reported `cslc_file_list is empty`, which points at the stack
