@@ -137,7 +137,9 @@ impl CmrEntry {
 }
 
 /// The RSLC granule-name fields that rank versions of one acquisition:
-/// `(acquisition start token, version rank)`. Names end
+/// `(acquisition, version rank)`, the acquisition being the imaging mode
+/// ([`rslc_mode`]) and the start token: JPL's mixed-mode granule of a frame
+/// can start in the same second as a single-mode one. Names end
 /// `<CRID>_<accuracy>_<coverage>_<source>_<counter>`; the rank orders
 /// orbit accuracy first (`P` precise > `M` medium > `N` near-real-time >
 /// `F` forecast), then the composite release id, then the product counter,
@@ -158,7 +160,25 @@ fn rslc_identity(name: &str) -> Option<(&str, (u8, u32, u32))> {
         .trim_start_matches(|c: char| c.is_ascii_alphabetic())
         .parse()
         .ok()?;
-    Some((fields.get(11)?, (accuracy, crid, counter)))
+    Some((name_fields(name, 8, 11)?, (accuracy, crid, counter)))
+}
+
+/// The span of `name` from underscore-separated field `first` to `last`.
+fn name_fields(name: &str, first: usize, last: usize) -> Option<&str> {
+    name.split('_').nth(last)?;
+    let mut cuts = name.match_indices('_').map(|(i, _)| i);
+    let start = match first {
+        0 => 0,
+        _ => cuts.nth(first - 1)? + 1,
+    };
+    let end = cuts.nth(last - first).unwrap_or(name.len());
+    name.get(start..end)
+}
+
+/// The imaging mode fields of an RSLC name (fields 8–10, e.g.
+/// `2005_DHDH_M`).
+pub(crate) fn rslc_mode(name: &str) -> Option<&str> {
+    name_fields(name, 8, 10)
 }
 
 /// Polarisations the granule's mode token (field 9, e.g. `QPDH`: frequency A
@@ -967,7 +987,27 @@ mod tests {
     #[test]
     fn rslc_identity_reads_start_and_version_rank() {
         let name = "NISAR_L1_PR_RSLC_031_005_A_020_4005_DHDH_A_20260906T125217_20260906T125252_P05023_N_F_J_002";
-        assert_eq!(rslc_identity(name), Some(("20260906T125217", (2, 5023, 2))));
+        assert_eq!(
+            rslc_identity(name),
+            Some(("4005_DHDH_A_20260906T125217", (2, 5023, 2)))
+        );
+        assert_eq!(rslc_mode(name), Some("4005_DHDH_A"));
+    }
+
+    /// JPL writes a mixed-mode (`M`) granule for the whole frame beside the
+    /// single-mode granules of one pass, and one of those can start in the
+    /// same second (T148 frame 025, 2026-12-09). They are different
+    /// acquisitions, so both are kept whatever their ranks.
+    #[test]
+    fn most_refined_keeps_granules_of_different_modes_with_one_start() {
+        let mixed = "NISAR_L1_PR_RSLC_041_148_A_025_2005_DHDH_M_20261209T105837_20261209T105912_P05036_N_F_J_001";
+        let quad = "NISAR_L1_PR_RSLC_041_148_A_025_2005_QPDH_A_20261209T105837_20261209T105848_P05036_N_P_J_001";
+        for order in [[quad, mixed], [mixed, quad]] {
+            let kept = most_refined(order.iter().map(|n| record(n)).collect());
+            let mut names: Vec<&str> = kept.iter().map(|r| r.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, [mixed, quad]);
+        }
     }
 
     /// Per acquisition the most refined version wins: orbit accuracy first

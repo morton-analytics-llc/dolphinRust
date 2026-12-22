@@ -51,6 +51,9 @@ pub struct NisarProvenance<'a> {
     pub granule_id: &'a str,
     /// RSLC granules that contributed, in mosaic order.
     pub granules: &'a [String],
+    /// Imaging mode of the granules (`2005_DHDH_M`), when their names
+    /// carry one.
+    pub imaging_mode: Option<&'a str>,
     /// TEC ancillary used, when the ionosphere was applied.
     pub tec_file: Option<&'a str>,
     /// Zero-Doppler time of the last line of the last frame.
@@ -295,6 +298,9 @@ fn write_processing(metadata: &hdf5::Group, provenance: &NisarProvenance) -> Res
     let processing = metadata.create_group("processingInformation")?;
     let inputs = processing.create_group("inputs")?;
     put_strings(&inputs, "l1SlcGranules", provenance.granules)?;
+    if let Some(mode) = provenance.imaging_mode {
+        put_str(&inputs, "l1SlcImagingMode", mode)?;
+    }
     put_str(&inputs, "demSource", DEM_SOURCE)?;
     if let Some(tec) = provenance.tec_file {
         put_strings(&inputs, "tecFiles", &[tec.to_string()])?;
