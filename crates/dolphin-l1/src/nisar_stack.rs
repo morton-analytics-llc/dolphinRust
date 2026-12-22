@@ -26,6 +26,13 @@
 //! extended by the others' state vectors after checking they agree with it.
 //! `l1SlcGranules` lists the contributing granules in that order.
 //!
+//! **Imaging modes.** Granules of one pass in different imaging modes
+//! (e.g. `2005_QPDH_A` beside JPL's whole-frame mixed-mode `2005_DHDH_M`)
+//! differ in line spacing or band and do not mosaic. The date is formed from
+//! the mode whose granules alone image every 40 m lattice cell the date's
+//! granules image, the first in sensing order on a tie; when no mode does,
+//! the date fails. `l1SlcImagingMode` records the mode used.
+//!
 //! **Residual coregistration.** With a reference date's file in the request,
 //! each other date's geometric frequency-A amplitude is correlated with the
 //! reference's ([`crate::offsets`]), the shift becomes one azimuth-time and
@@ -45,13 +52,15 @@ use crate::cslc_h5::time_string;
 use crate::geometry::{norm, sub};
 use crate::grid::{GeoGrid, Projection};
 use crate::nisar_geocode::{
-    geocode_band, images_grid, los_cube, sampling_jacobian, GeocodedBand, RadarOffset, MASK_FILL,
+    geocode_band, imaged_cells, los_cube, sampling_jacobian, GeocodedBand, RadarOffset, MASK_FILL,
 };
 use crate::nisar_h5::{read_reference_amplitude, write_nisar, Coregistration, NisarProvenance};
 use crate::nisar_tec::{tec_corrections, TecCorrections};
 use crate::offsets::estimate_shift;
 use crate::orbit::{duration_from_seconds, seconds_since, Orbit, Vec3};
-use crate::rslc::{side_band_polarizations, AsfClient, Attitude, GranuleRecord, NisarFrame, Rslc};
+use crate::rslc::{
+    rslc_mode, side_band_polarizations, AsfClient, Attitude, GranuleRecord, NisarFrame, Rslc,
+};
 use crate::stack::StackOutput;
 use crate::static_layers::{static_layers, write_static, RadarGeometry, StaticIdentity};
 
@@ -502,8 +511,37 @@ fn fill(mosaic: &mut GeocodedBand, next: &GeocodedBand) {
     }
 }
 
+/// The first mode, in order of appearance, whose granules alone image every
+/// cell that any granule images: the mode a date mixing modes, which do not
+/// mosaic, is formed from. `None` when each mode misses cells another images.
+fn covering_mode<K: PartialEq>(granules: &[(K, Vec<bool>)]) -> Option<&K> {
+    let imaged_by = |mode: Option<&K>, cell: usize| {
+        granules
+            .iter()
+            .filter(|(key, _)| mode.is_none_or(|m| key == m))
+            .any(|(_, cells)| cells.get(cell).copied().unwrap_or(false))
+    };
+    let cell_count = granules.iter().map(|(_, cells)| cells.len()).max()?;
+    granules.iter().map(|(key, _)| key).find(|&mode| {
+        (0..cell_count).all(|cell| !imaged_by(None, cell) || imaged_by(Some(mode), cell))
+    })
+}
+
+/// What two frames must share to mosaic: the line spacing and every
+/// requested band's centre frequency and bandwidth.
+fn mosaic_key(rslc: &Rslc, frequencies: &[char]) -> Result<Vec<f64>> {
+    let mut key = vec![rslc.line_spacing];
+    for &frequency in frequencies {
+        let band = rslc.band(frequency)?;
+        key.extend([band.center_frequency, band.range_bandwidth]);
+    }
+    Ok(key)
+}
+
 /// The frames of all `rslcs` (with their `frames`) whose frequency A images
-/// the grid, as a [`Pass`].
+/// the grid, as a [`Pass`]. When those frames mix imaging modes, which do
+/// not mosaic, the pass is formed from the mode whose frames image every
+/// cell the date images ([`covering_mode`]) and the others are dropped.
 fn imaging_pass(
     request: &NisarStackRequest,
     entries: Vec<(NisarFrame, Rslc)>,
@@ -512,43 +550,46 @@ fn imaging_pass(
     // Whether frequency A images the grid at all, decided on the 40 m
     // lattice before the TEC download and any pixel read (#982).
     let coarse = lattice_grid(request.epsg, request.bounds, LATTICE, LATTICE)?;
-    let mut granules = Vec::with_capacity(entries.len());
-    let (mut frames, mut rslcs) = (Vec::new(), Vec::new());
+    let granules: Vec<String> = entries.iter().map(|(_, r)| r.granule_id.clone()).collect();
+    let mut imaging = Vec::with_capacity(entries.len());
+    let mut footprints = Vec::with_capacity(entries.len());
     for (frame, rslc) in entries {
-        granules.push(rslc.granule_id.clone());
-        if images_grid(&rslc, rslc.band('A')?, dem, &coarse)? {
-            frames.push(frame);
-            rslcs.push(rslc);
-        } else {
+        let cells = imaged_cells(&rslc, rslc.band('A')?, dem, &coarse)?;
+        if !cells.contains(&true) {
             tracing::info!(granule = %rslc.granule_id, "frame does not image the grid");
+            continue;
         }
+        footprints.push((mosaic_key(&rslc, &request.frequencies)?, cells));
+        imaging.push((frame, rslc));
     }
-    if rslcs.is_empty() {
+    if imaging.is_empty() {
         return Err(L1Error::NotImaged(format!(
             "{} frequencyA has no valid sample under the requested grid",
             granules.join(", ")
         )));
     }
-    let lead = &rslcs[0];
-    for rslc in &rslcs[1..] {
-        let same_band = |f: char| -> Result<bool> {
-            let (a, b) = (lead.band(f)?, rslc.band(f)?);
-            Ok(a.center_frequency == b.center_frequency && a.range_bandwidth == b.range_bandwidth)
-        };
-        let same = rslc.line_spacing == lead.line_spacing
-            && request
-                .frequencies
-                .iter()
-                .map(|&f| same_band(f))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .all(|s| s);
-        if !same {
-            return Err(L1Error::Product(format!(
-                "{} and {} differ in line spacing or band centre/bandwidth; they do not mosaic",
-                lead.granule_id, rslc.granule_id
-            )));
-        }
+    let Some(mode) = covering_mode(&footprints) else {
+        let differing = footprints
+            .iter()
+            .position(|(key, _)| *key != footprints[0].0)
+            .unwrap_or(0);
+        return Err(L1Error::Product(format!(
+            "{} and {} differ in line spacing or band centre/bandwidth; they do not mosaic",
+            imaging[0].1.granule_id, imaging[differing].1.granule_id
+        )));
+    };
+    let (kept, dropped): (Vec<_>, Vec<_>) = imaging
+        .into_iter()
+        .zip(&footprints)
+        .partition(|(_, (key, _))| key == mode);
+    let (frames, rslcs): (Vec<NisarFrame>, Vec<Rslc>) =
+        kept.into_iter().map(|(entry, _)| entry).unzip();
+    if !dropped.is_empty() {
+        tracing::info!(
+            mode = rslc_mode(&rslcs[0].granule_id),
+            dropped = ?dropped.iter().map(|((_, r), _)| r.granule_id.as_str()).collect::<Vec<_>>(),
+            "date mixes imaging modes; formed from the mode that covers the grid"
+        );
     }
     Pass::new(frames, rslcs)
 }
@@ -801,6 +842,7 @@ fn process_date(
             frames: &pass.frames,
             granule_id: &stem,
             granules: &granules,
+            imaging_mode: rslc_mode(&lead.granule_id),
             tec_file: tec_name.as_deref(),
             zero_doppler_end: pass.sensing_stop(),
             orbit: &pass.orbit,
@@ -1044,6 +1086,53 @@ mod tests {
 
     /// A pixel keeps the first frame's finite value; the second frame fills
     /// only pixels the first left empty.
+    /// Cells of a 1×8 lattice from a string: `#` imaged, `.` not.
+    fn cells(footprint: &str) -> Vec<bool> {
+        footprint.chars().map(|c| c == '#').collect()
+    }
+
+    /// The covering-mode rule on analytic footprints: a mode is taken when
+    /// its granules hold every cell the date images; ties go to the mode
+    /// first in sensing order; a split coverage has no covering mode.
+    #[test]
+    fn a_date_is_formed_from_the_mode_that_covers_the_imaged_cells() {
+        // T148 frame 025, 2026-12-09: the single-mode granules image none of
+        // the site, the mixed-mode granule part of it.
+        let duluth = [
+            ("2005_QPDH_A", cells("........")),
+            ("2005_DHDH_M", cells("..####..")),
+            ("4005_DHDH_A", cells("........")),
+        ];
+        assert_eq!(covering_mode(&duluth), Some(&"2005_DHDH_M"));
+        // The earlier mode images a subset of the later one's cells.
+        let nested = [
+            ("2005_QPDH_A", cells("..##....")),
+            ("2005_DHDH_M", cells(".######.")),
+        ];
+        assert_eq!(covering_mode(&nested), Some(&"2005_DHDH_M"));
+        // Both modes image the same cells: the first in sensing order.
+        let equal = [
+            ("2005_QPDH_A", cells("..####..")),
+            ("2005_DHDH_M", cells("..####..")),
+        ];
+        assert_eq!(covering_mode(&equal), Some(&"2005_QPDH_A"));
+        // Two frames of one mode cover together what the other mode images.
+        let frames = [
+            ("4005_DHDH_A", cells("####....")),
+            ("2005_QPDH_A", cells("..####..")),
+            ("4005_DHDH_A", cells("....####")),
+        ];
+        assert_eq!(covering_mode(&frames), Some(&"4005_DHDH_A"));
+        // Each mode images cells the other does not: neither covers.
+        let split = [
+            ("2005_QPDH_A", cells("####....")),
+            ("4005_DHDH_A", cells("...#####")),
+        ];
+        assert_eq!(covering_mode(&split), None);
+        let one = [("2005_QPDH_A", cells("..##...."))];
+        assert_eq!(covering_mode(&one), Some(&"2005_QPDH_A"));
+    }
+
     #[test]
     fn mosaic_fills_only_empty_pixels() {
         let grid = band_grid(32611, [0.0, 0.0, 40.0, 40.0], 5e6).unwrap();

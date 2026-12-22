@@ -373,6 +373,15 @@ pub fn geocode_band(
 /// # Errors
 /// Projection failures.
 pub fn images_grid(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> Result<bool> {
+    Ok(imaged_cells(rslc, band, dem, grid)?.contains(&true))
+}
+
+/// The per-cell test of [`images_grid`], row-major over `grid`: whether
+/// each cell counts as imaged by `band` of `rslc`.
+///
+/// # Errors
+/// Projection failures.
+pub fn imaged_cells(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> Result<Vec<bool>> {
     let locator = Locator::new(rslc, band, dem, None, RadarOffset::default());
     let (node_rows, node_cols) = (grid.rows + 1, grid.cols + 1);
     let mut lon = Vec::with_capacity(node_rows * node_cols);
@@ -393,36 +402,50 @@ pub fn images_grid(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> R
                 .map(|at| (at.line, at.sample))
         })
         .collect();
-    Ok((0..grid.rows * grid.cols).into_par_iter().any(|k| {
-        let (r, c) = (k / grid.cols, k % grid.cols);
-        let mut extent = EMPTY_EXTENT;
-        for node in [
-            r * node_cols + c,
-            r * node_cols + c + 1,
-            (r + 1) * node_cols + c,
-            (r + 1) * node_cols + c + 1,
-        ] {
-            if let Some((line, sample)) = corners[node] {
-                extent = [
-                    extent[0].min(line),
-                    extent[1].max(line),
-                    extent[2].min(sample),
-                    extent[3].max(sample),
-                ];
-            }
-        }
-        extent[0] <= extent[1]
-            && band.any_valid(
-                (
-                    (extent[0].floor() as i64).saturating_sub(FOOTPRINT_PAD),
-                    (extent[1].ceil() as i64).saturating_add(FOOTPRINT_PAD),
-                ),
-                (
-                    (extent[2].floor() as i64).saturating_sub(FOOTPRINT_PAD),
-                    (extent[3].ceil() as i64).saturating_add(FOOTPRINT_PAD),
-                ),
-            )
-    }))
+    Ok((0..grid.rows * grid.cols)
+        .into_par_iter()
+        .map(|k| cell_imaged(band, &corners, node_cols, (k / grid.cols, k % grid.cols)))
+        .collect())
+}
+
+/// Whether the grid cell `(r, c)` counts as imaged: a valid sample of
+/// `band` lies in the radar box of its located corners (`corners`, row-major
+/// over the `node_cols`-wide node lattice) grown by [`FOOTPRINT_PAD`].
+fn cell_imaged(
+    band: &RslcBand,
+    corners: &[Option<(f64, f64)>],
+    node_cols: usize,
+    (r, c): (usize, usize),
+) -> bool {
+    let nodes = [
+        r * node_cols + c,
+        r * node_cols + c + 1,
+        (r + 1) * node_cols + c,
+        (r + 1) * node_cols + c + 1,
+    ];
+    let extent =
+        nodes
+            .iter()
+            .filter_map(|&node| corners[node])
+            .fold(EMPTY_EXTENT, |e, (line, sample)| {
+                [
+                    e[0].min(line),
+                    e[1].max(line),
+                    e[2].min(sample),
+                    e[3].max(sample),
+                ]
+            });
+    extent[0] <= extent[1]
+        && band.any_valid(
+            (
+                (extent[0].floor() as i64).saturating_sub(FOOTPRINT_PAD),
+                (extent[1].ceil() as i64).saturating_add(FOOTPRINT_PAD),
+            ),
+            (
+                (extent[2].floor() as i64).saturating_sub(FOOTPRINT_PAD),
+                (extent[3].ceil() as i64).saturating_add(FOOTPRINT_PAD),
+            ),
+        )
 }
 
 /// The sampling Jacobian at pixel `(row, col)` of `grid`: azimuth time (s)
