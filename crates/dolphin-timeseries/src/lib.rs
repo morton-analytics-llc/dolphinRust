@@ -16,6 +16,7 @@ pub mod reference;
 pub mod spatial_covariance;
 pub mod temporal_covariance;
 mod temporal_covariance_batch;
+pub mod temporal_smoothness;
 pub mod velocity_model;
 
 pub use cycle_steps::{
@@ -78,6 +79,7 @@ pub use temporal_covariance_batch::{
     TemporalFactorScalarBatchMetrics, TemporalFactorScalarBatchReport, TemporalFactorScalarPair,
     TEMPORAL_FACTOR_SCALAR_MAX_WORKER_SCRATCH_BYTES,
 };
+pub use temporal_smoothness::{invert_stack_smoothed, TemporalSmoothness, TemporalSmoothnessError};
 pub use velocity_model::{
     estimate_velocity_with_model, RelaxationTerm, VelocityModel, VelocityModelOutput,
 };
