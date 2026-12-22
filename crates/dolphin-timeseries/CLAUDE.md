@@ -39,6 +39,12 @@
   the linear fit has exactly one implementation (`inversion.rs`), the parity-critical one, and
   this module must never become a second one that drifts. Step epochs, relaxation onsets, and
   time constants are inputs, never detected or fitted.
+- **Temporal-smoothness gap bridging (`temporal_smoothness.rs`, issue #111)** — NSBAS idea
+  (López-Quiroz 2009): `min ‖√W(Aφ−Δφ)‖² + γ²‖Dp‖²`, `D` the second divided difference on
+  uneven acquisition times over `p = [0, φ]`. `D` annihilates linear series, so a linear
+  signal is unbiased for any `γ`; the penalty fixes offsets the network leaves free.
+  `γ = 0` *is* `invert_stack`. Not LiCSBAS's line-fit constraint. Array API only, not wired
+  into the workflow; small `γ` (relative to data precision, in time-unit²) is ill-conditioned.
 
 ## Scope note
 In scope. GroundPulse is adopting the Python dolphin, so dolphinRust replaces *dolphin's*
