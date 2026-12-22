@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use dolphin_core::config::DisplacementWorkflow;
-use dolphin_core::Strides;
+use dolphin_core::{StridedBlockManager, Strides};
 use dolphin_io::write_raster;
 use dolphin_unwrap::snaphu_available;
 use dolphin_workflows::{
@@ -15,7 +15,7 @@ use dolphin_workflows::{
     VelocityEstimator,
 };
 use gdal::{Dataset, Metadata};
-use ndarray::{Array2, Array3};
+use ndarray::{Array, Array2, Array3, Dimension};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/fixtures")
@@ -66,6 +66,67 @@ fn georeferenced_config(label: &str) -> DisplacementWorkflow {
         })
         .collect();
     cfg
+}
+
+/// dolphin's phase-linking nodata border on the `(rows, cols)` output grid:
+/// `round(half_window / strides)` output cells on every image edge
+/// (`io/_blocks.py:StridedBlockManager`), `true` on the border.
+fn nodata_border(cfg: &DisplacementWorkflow, (rows, cols): (usize, usize)) -> Array2<bool> {
+    let strides = cfg.output_options.strides;
+    let native = (rows * strides.y, cols * strides.x);
+    let (margin_y, margin_x) =
+        StridedBlockManager::new(native, native, strides, cfg.phase_linking.half_window)
+            .output_margin();
+    Array2::from_shape_fn((rows, cols), |(row, col)| {
+        row < margin_y || row >= rows - margin_y || col < margin_x || col >= cols - margin_x
+    })
+}
+
+/// Every `(rows, cols)` cell of `layer` (any leading band axes) that lies on the
+/// nodata border is NaN, and every interior cell satisfies `interior`.
+fn assert_border_nan_interior<D: Dimension>(
+    layer: &Array<f64, D>,
+    border: &Array2<bool>,
+    interior: impl Fn(f64) -> bool,
+    what: &str,
+) {
+    assert!(border.iter().any(|&on| on), "{what}: fixture has no border");
+    assert!(
+        border.iter().any(|&on| !on),
+        "{what}: fixture has no interior"
+    );
+    let cells = border.len();
+    for (index, value) in layer.iter().enumerate() {
+        let on_border = border.as_slice().unwrap()[index % cells];
+        match on_border {
+            true => assert!(value.is_nan(), "{what}: border cell {index} is {value}"),
+            false => assert!(interior(*value), "{what}: interior cell {index} is {value}"),
+        }
+    }
+}
+
+/// Same shape and the same value in every cell, with NaN equal to NaN: a NaN
+/// nodata cell must stay nodata, and a finite cell must stay bit-identical.
+fn assert_same_cells<D: Dimension>(left: &Array<f64, D>, right: &Array<f64, D>, what: &str) {
+    assert_eq!(left.shape(), right.shape(), "{what}: shape");
+    let mismatches = left
+        .iter()
+        .zip(right.iter())
+        .filter(|(a, b)| a != b && !(a.is_nan() && b.is_nan()))
+        .count();
+    assert_eq!(mismatches, 0, "{what}: cells differ");
+}
+
+fn assert_same_optional_cells<D: Dimension>(
+    left: Option<&Array<f64, D>>,
+    right: Option<&Array<f64, D>>,
+    what: &str,
+) {
+    match (left, right) {
+        (None, None) => {}
+        (Some(left), Some(right)) => assert_same_cells(left, right, what),
+        _ => panic!("{what}: presence changed with output policy"),
+    }
 }
 
 #[test]
@@ -210,7 +271,13 @@ fn distinct_phase_linking_coherence_raster_is_written_when_enabled() {
         .phase_linking_coherence
         .expect("calc_average_coh enabled");
     assert_eq!(coherence.dim(), out.temporal_coherence.dim());
-    assert!(coherence.iter().all(|v| (0.0..=1.0).contains(v)));
+    let border = nodata_border(&cfg, coherence.dim());
+    assert_border_nan_interior(
+        &coherence,
+        &border,
+        |v| (0.0..=1.0).contains(&v),
+        "phase_linking_coherence",
+    );
     assert!(cfg
         .work_directory
         .join("phase_linking_coherence.tif")
@@ -250,35 +317,48 @@ fn groundpulse_output_policy_preserves_arrays_and_emits_only_coherence() {
         run_displacement_with_output_policy(&groundpulse, DisplacementOutputPolicy::GroundPulse)
             .unwrap();
 
-    assert_eq!(full_output.displacement, groundpulse_output.displacement);
-    assert_eq!(full_output.velocity, groundpulse_output.velocity);
+    assert_same_cells(
+        &full_output.displacement,
+        &groundpulse_output.displacement,
+        "displacement",
+    );
+    assert_same_cells(
+        &full_output.velocity,
+        &groundpulse_output.velocity,
+        "velocity",
+    );
     assert_eq!(
         full_output.velocity_estimator,
         groundpulse_output.velocity_estimator
     );
-    assert_eq!(
-        full_output.velocity_mm_yr,
-        groundpulse_output.velocity_mm_yr
+    assert_same_cells(
+        &full_output.velocity_mm_yr,
+        &groundpulse_output.velocity_mm_yr,
+        "velocity_mm_yr",
     );
-    assert_eq!(
-        full_output.velocity_sigma,
-        groundpulse_output.velocity_sigma
+    assert_same_optional_cells(
+        full_output.velocity_sigma.as_ref(),
+        groundpulse_output.velocity_sigma.as_ref(),
+        "velocity_sigma",
     );
     assert_eq!(
         full_output.velocity_diagnostics,
         groundpulse_output.velocity_diagnostics
     );
-    assert_eq!(
-        full_output.displacement_variance,
-        groundpulse_output.displacement_variance
+    assert_same_optional_cells(
+        full_output.displacement_variance.as_ref(),
+        groundpulse_output.displacement_variance.as_ref(),
+        "displacement_variance",
     );
-    assert_eq!(
-        full_output.network_misclosure_rms,
-        groundpulse_output.network_misclosure_rms
+    assert_same_optional_cells(
+        full_output.network_misclosure_rms.as_ref(),
+        groundpulse_output.network_misclosure_rms.as_ref(),
+        "network_misclosure_rms",
     );
-    assert_eq!(
-        full_output.timeseries_residual_rms,
-        groundpulse_output.timeseries_residual_rms
+    assert_same_optional_cells(
+        full_output.timeseries_residual_rms.as_ref(),
+        groundpulse_output.timeseries_residual_rms.as_ref(),
+        "timeseries_residual_rms",
     );
     assert_eq!(
         full_output.interferogram_pairs,
@@ -288,17 +368,27 @@ fn groundpulse_output_policy_preserves_arrays_and_emits_only_coherence() {
         full_output.unwrap_connected_components,
         groundpulse_output.unwrap_connected_components
     );
-    assert_eq!(
-        full_output.temporal_coherence,
-        groundpulse_output.temporal_coherence
+    assert_same_cells(
+        &full_output.temporal_coherence,
+        &groundpulse_output.temporal_coherence,
+        "temporal_coherence",
     );
-    assert_eq!(
-        full_output.phase_linking_coherence,
-        groundpulse_output.phase_linking_coherence
+    assert_same_optional_cells(
+        full_output.phase_linking_coherence.as_ref(),
+        groundpulse_output.phase_linking_coherence.as_ref(),
+        "phase_linking_coherence",
     );
     assert_eq!(full_output.validity_mask, groundpulse_output.validity_mask);
-    assert_eq!(full_output.crlb_sigma, groundpulse_output.crlb_sigma);
-    assert_eq!(full_output.closure_phase, groundpulse_output.closure_phase);
+    assert_same_optional_cells(
+        full_output.crlb_sigma.as_ref(),
+        groundpulse_output.crlb_sigma.as_ref(),
+        "crlb_sigma",
+    );
+    assert_same_optional_cells(
+        full_output.closure_phase.as_ref(),
+        groundpulse_output.closure_phase.as_ref(),
+        "closure_phase",
+    );
     assert_eq!(
         full_output.acquisition_days,
         groundpulse_output.acquisition_days
@@ -309,17 +399,20 @@ fn groundpulse_output_policy_preserves_arrays_and_emits_only_coherence() {
         full_output.reference_point,
         groundpulse_output.reference_point
     );
-    assert_eq!(
-        full_output.ionosphere_delay,
-        groundpulse_output.ionosphere_delay
+    assert_same_optional_cells(
+        full_output.ionosphere_delay.as_ref(),
+        groundpulse_output.ionosphere_delay.as_ref(),
+        "ionosphere_delay",
     );
-    assert_eq!(
-        full_output.troposphere_delay,
-        groundpulse_output.troposphere_delay
+    assert_same_optional_cells(
+        full_output.troposphere_delay.as_ref(),
+        groundpulse_output.troposphere_delay.as_ref(),
+        "troposphere_delay",
     );
-    assert_eq!(
-        full_output.solid_earth_tide_delay,
-        groundpulse_output.solid_earth_tide_delay
+    assert_same_optional_cells(
+        full_output.solid_earth_tide_delay.as_ref(),
+        groundpulse_output.solid_earth_tide_delay.as_ref(),
+        "solid_earth_tide_delay",
     );
     match (&full_output.los_geometry, &groundpulse_output.los_geometry) {
         (None, None) => {}
@@ -523,14 +616,18 @@ fn phase_bias_correction_runs_end_to_end() {
     cfg.phase_linking.correct_phase_bias = true;
     cfg.work_directory = std::env::temp_dir().join("dolphinrust_phasebias_e2e");
     let out = run_displacement(&cfg).unwrap();
-    assert!(
-        out.displacement.iter().all(|v| v.is_finite()),
-        "phase-bias-corrected displacement must be finite"
-    );
     let (rows, cols) = out.temporal_coherence.dim();
     assert_eq!(
         (out.displacement.dim().1, out.displacement.dim().2),
         (rows, cols)
+    );
+    // Phase-bias-corrected displacement must be finite inside dolphin's
+    // phase-linking nodata border and nodata (NaN) on it.
+    assert_border_nan_interior(
+        &out.displacement,
+        &nodata_border(&cfg, (rows, cols)),
+        f64::is_finite,
+        "phase-bias-corrected displacement",
     );
 }
 
