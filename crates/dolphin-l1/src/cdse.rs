@@ -380,16 +380,23 @@ impl CdseClient {
 
     /// Download one burst and unpack its one-burst SAFE under `dest_dir`.
     /// Returns the `.SAFE` directory. An existing unpacked burst is reused.
+    ///
+    /// The zip is unpacked into a sibling `.unpacking` directory that is
+    /// renamed into place, and the zip is removed only after that rename. A
+    /// zip still on disk therefore means the unpack was never confirmed: the
+    /// directory beside it is discarded and the (complete) zip unpacked again.
     pub fn download_burst(&mut self, record: &BurstRecord, dest_dir: &Path) -> Result<PathBuf> {
         let unpack_dir = dest_dir.join(&record.name);
-        if let Some(safe) = find_safe_dir(&unpack_dir)? {
-            return Ok(safe);
-        }
-        std::fs::create_dir_all(dest_dir)?;
         let zip_path = dest_dir.join(format!("{}.zip", record.name));
-        let url = format!("{CATALOGUE_URL}/Bursts({})/$value", record.id);
-        self.download_authorized(&url, Method::Post, &zip_path)?;
-        unzip(&zip_path, &unpack_dir)?;
+        if !zip_path.is_file() {
+            if let Some(safe) = find_safe_dir(&unpack_dir)? {
+                return Ok(safe);
+            }
+            std::fs::create_dir_all(dest_dir)?;
+            let url = format!("{CATALOGUE_URL}/Bursts({})/$value", record.id);
+            self.download_authorized(&url, Method::Post, &zip_path)?;
+        }
+        unpack_into_place(&zip_path, &unpack_dir)?;
         std::fs::remove_file(&zip_path)?;
         find_safe_dir(&unpack_dir)?
             .ok_or_else(|| L1Error::Product(format!("{} unpacked without a .SAFE", record.name)))
@@ -737,6 +744,30 @@ fn unzip(zip_path: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Unpack `zip_path` into a sibling `.unpacking` directory, then rename it to
+/// `dest`, replacing whatever `dest` held. A zip that fails to unpack is
+/// removed so the next call downloads it again.
+fn unpack_into_place(zip_path: &Path, dest: &Path) -> Result<()> {
+    let mut staging = dest.as_os_str().to_owned();
+    staging.push(".unpacking");
+    let staging = PathBuf::from(staging);
+    remove_dir_if_present(&staging)?;
+    if let Err(error) = unzip(zip_path, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_file(zip_path);
+        return Err(error);
+    }
+    remove_dir_if_present(dest)?;
+    Ok(std::fs::rename(&staging, dest)?)
+}
+
+fn remove_dir_if_present(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 fn extract_member_with_suffix(zip_path: &Path, suffix: &str, dest: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(File::open(zip_path)?)?;
     let name = archive
@@ -851,6 +882,65 @@ mod tests {
             orbit_direction: "ASCENDING".into(),
         };
         assert_eq!(record.mission(), "S1C");
+    }
+
+    /// A run stopped inside `unzip` leaves the downloaded zip and a `.SAFE`
+    /// with a short measurement TIFF (#315). The next call must return the
+    /// complete SAFE, not the truncated one.
+    #[test]
+    fn partly_unpacked_burst_is_unpacked_again() {
+        let name = "S1A-SLC-20230110T133459-213486-IW2-VV-367066";
+        let safe = "S1A_IW_SLC__1SDV_20230110T133458_20230110T133525_046712_0599B3_1A2B.SAFE";
+        let tiff = vec![7u8; 4096];
+        let dest_dir = std::env::temp_dir().join(format!("dolphin-cdse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest_dir);
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let mut zip =
+            zip::ZipWriter::new(File::create(dest_dir.join(format!("{name}.zip"))).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(format!("{safe}/manifest.safe"), stored)
+            .unwrap();
+        zip.write_all(b"<manifest/>").unwrap();
+        zip.start_file(format!("{safe}/measurement/iw2-vv.tiff"), stored)
+            .unwrap();
+        zip.write_all(&tiff).unwrap();
+        zip.finish().unwrap();
+
+        let partial = dest_dir.join(name).join(safe);
+        std::fs::create_dir_all(partial.join("measurement")).unwrap();
+        std::fs::write(partial.join("manifest.safe"), b"<manifest/>").unwrap();
+        std::fs::write(partial.join("measurement/iw2-vv.tiff"), &tiff[..1000]).unwrap();
+
+        let record = BurstRecord {
+            id: "burst-uuid".into(),
+            name: name.into(),
+            parent_product_name: safe.into(),
+            parent_product_id: "parent-uuid".into(),
+            parent_origin: None,
+            burst_id: 213_486,
+            relative_orbit_number: 100,
+            swath_identifier: "IW2".into(),
+            polarisation_channels: "VV".into(),
+            azimuth_time: "2023-01-10T13:34:59Z".parse().unwrap(),
+            byte_offset: 0,
+            orbit_direction: "ASCENDING".into(),
+        };
+        let mut client = CdseClient {
+            http: Client::new(),
+            username: String::new(),
+            password: String::new(),
+            token: None,
+            retry_step: Duration::ZERO,
+        };
+        let unpacked = client.download_burst(&record, &dest_dir).unwrap();
+
+        let measured = std::fs::read(unpacked.join("measurement/iw2-vv.tiff")).unwrap();
+        assert_eq!(measured.len(), tiff.len());
+        assert!(!dest_dir.join(format!("{name}.zip")).exists());
+        assert_eq!(client.download_burst(&record, &dest_dir).unwrap(), unpacked);
+        std::fs::remove_dir_all(&dest_dir).unwrap();
     }
 
     #[test]
