@@ -6,7 +6,15 @@
 //! Each ministack compresses to one SLC, carried forward as the leading
 //! element(s) of later ministacks (up to `max_num_compressed`). The
 //! [`CompressedSlcPlan`] sets the reference-index convention.
+//!
+//! [`adaptive_segments`] is a data-driven alternative to the fixed size: it
+//! partitions the dates from a temporal coherence matrix (issue #108), and
+//! [`MiniStackPlanner::plan_segments`] plans the resulting variable sizes.
 #![warn(missing_docs)]
+
+mod adaptive;
+
+pub use adaptive::{adaptive_segments, otsu_threshold, SegmentLimits};
 
 use dolphin_core::config::CompressedSlcPlan;
 
@@ -137,10 +145,48 @@ impl MiniStackPlanner {
         {
             return Err("'last_per_ministack' cannot be used for multiple ministacks");
         }
-        let ministacks = (0..self.num_slc)
+        let segments = (0..self.num_slc)
             .step_by(ministack_size)
+            .map(|start| ministack_size.min(self.num_slc - start));
+        self.plan_from_segments(segments, batch_offset)
+    }
+
+    /// Plan ministacks of the given real-SLC counts, in date order — the
+    /// variable-size alternative to [`Self::plan`], e.g. for the
+    /// [`adaptive_segments`] partition (issue #108). Uniform segments
+    /// reproduce `plan` exactly.
+    ///
+    /// # Errors
+    /// Returns `Err` if a segment is empty, the segments do not sum to
+    /// `num_slc`, or `LastPerMinistack` would span more than one ministack.
+    pub fn plan_segments(&self, segments: &[usize]) -> Result<Vec<MiniStack>, &'static str> {
+        if segments.contains(&0) {
+            return Err("cannot create an empty ministack");
+        }
+        if segments.iter().sum::<usize>() != self.num_slc || segments.is_empty() {
+            return Err("ministack segments must tile the stack exactly");
+        }
+        if self.compressed_slc_plan == CompressedSlcPlan::LastPerMinistack && segments.len() > 1 {
+            return Err("'last_per_ministack' cannot be used for multiple ministacks");
+        }
+        self.plan_from_segments(segments.iter().copied(), 0)
+    }
+
+    /// Lay `segments` end to end as ministacks, the first carrying
+    /// `batch_offset` prior batches, and validate every reference index.
+    fn plan_from_segments(
+        &self,
+        segments: impl Iterator<Item = usize>,
+        batch_offset: usize,
+    ) -> Result<Vec<MiniStack>, &'static str> {
+        let starts = segments.scan(0, |next_start, num_real| {
+            let start = *next_start;
+            *next_start += num_real;
+            Some((start, num_real))
+        });
+        let ministacks = starts
             .enumerate()
-            .map(|(batch, start)| self.batch(batch + batch_offset, start, ministack_size))
+            .map(|(batch, (start, num_real))| self.batch(batch + batch_offset, start, num_real))
             .collect::<Vec<_>>();
         for ministack in &ministacks {
             ministack.resolved_output_reference_idx()?;
@@ -149,10 +195,9 @@ impl MiniStackPlanner {
         Ok(ministacks)
     }
 
-    /// Build the `batch`-th ministack starting at real-SLC index `start`.
-    /// `batch` equals the number of compressed SLCs produced so far.
-    fn batch(&self, batch: usize, start: usize, ministack_size: usize) -> MiniStack {
-        let num_real = ministack_size.min(self.num_slc - start);
+    /// Build the `batch`-th ministack of `num_real` SLCs starting at real-SLC
+    /// index `start`. `batch` equals the number of compressed SLCs produced so far.
+    fn batch(&self, batch: usize, start: usize, num_real: usize) -> MiniStack {
         let num_compressed = batch.min(self.max_num_compressed);
         let (output_reference_idx, compressed_reference_idx) = self.references(num_compressed);
         MiniStack {

@@ -13,6 +13,7 @@ readme = "README.md"
 
 [dependencies]
 dolphin-core.workspace = true
+ndarray.workspace = true
 chrono.workspace = true
 
 [dev-dependencies]
