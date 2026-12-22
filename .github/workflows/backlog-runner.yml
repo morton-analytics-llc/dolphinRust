@@ -51,7 +51,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       issue: ${{ steps.pick.outputs.issue }}
-      behind: ${{ steps.pick.outputs.behind }}
     steps:
       - id: pick
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
@@ -83,15 +82,7 @@ jobs:
             });
             const names = item => new Set(item.labels.map(l => (typeof l === 'string' ? l : l.name)));
             const openPrs = open.filter(item => item.pull_request && names(item).has('automation-pr'));
-            if (openPrs.length) {
-              // A PR that fell behind main is brought up to date by the refresh
-              // job through the Claude App token so CI reruns.
-              for (const item of openPrs) {
-                const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: item.number });
-                if (pr.mergeable_state === 'behind') core.setOutput('behind', String(item.number));
-              }
-              return skip('an automation-pr is already open');
-            }
+            if (openPrs.length) return skip('an automation-pr is already open');
 
             const { data: checks } = await github.rest.checks.listForRef({
               owner, repo, ref: 'main', per_page: 100,
@@ -154,27 +145,6 @@ jobs:
             core.notice(`selected #${pick.number}: ${pick.title}`);
             core.setOutput('issue', String(pick.number));
 
-  refresh:
-    needs: select
-    if: needs.select.outputs.behind != ''
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: main
-      - uses: anthropics/claude-code-action@6c690188da61cf16ee7debb28383ba67f02abb4c
-        with:
-          # Auto-merge is performed by the Claude app, so the pull_request:closed
-          # run that starts the next issue has the bot as its actor.
-          allowed_bots: claude
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_args: |
-            --max-turns 3
-            --allowedTools "Bash(gh pr update-branch:*)"
-          prompt: |
-            Run exactly this command and nothing else, then stop: gh pr update-branch ${{ needs.select.outputs.behind }} --repo ${{ github.repository }}
-
   fix:
     needs: select
     if: needs.select.outputs.issue != ''
@@ -182,6 +152,11 @@ jobs:
     timeout-minutes: 240
     env:
       ISSUE: ${{ needs.select.outputs.issue }}
+      # The session ends when the agent ends its turn, and a background command dies with
+      # it (dolphinRust #316). Keep every command in the foreground, with time to finish.
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+      BASH_DEFAULT_TIMEOUT_MS: "3600000"
+      BASH_MAX_TIMEOUT_MS: "7200000"
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -219,6 +194,22 @@ jobs:
           allowed_bots: claude
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The runner's disk is discarded: refuse to end the turn on unpushed work.
+          settings: |
+            {
+              "hooks": {
+                "Stop": [
+                  {
+                    "hooks": [
+                      {
+                        "type": "command",
+                        "command": "cd \"$CLAUDE_PROJECT_DIR\" || exit 0; if [ -z \"$(git log --oneline --branches --not --remotes)\" ] && git diff --quiet HEAD; then exit 0; fi; echo 'Unpushed commits or uncommitted changes would be lost when this turn ends. Commit and push the branch and finish the PR steps, or discard the changes if you are opening no PR.' >&2; exit 2"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
           claude_args: |
             --max-turns 300
             --allowedTools "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,Skill,Task"
@@ -235,7 +226,7 @@ jobs:
             Rules that are not negotiable:
             1. Work only on that issue. Touch only the files the fix needs; note anything else you see wrong in the PR body instead of fixing it.
             2. Contract first: name the analytic fixture or pinned dolphin oracle and its tolerance, write the contract test, and run it red before writing production code; then make it green. Before opening the PR run `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo clippy --all-targets --workspace -- -D warnings`, and `cargo test --workspace -- --skip gpu_emi_deterministic_384` (also the `--no-default-features --features no-gpu` build for crates that have the feature), with unmasked exit codes.
-            3. Branch `automation/issue-${{ needs.select.outputs.issue }}`. Commit messages follow Conventional Commits. No authorship trailers or footers of any kind.
+            3. Branch `automation/issue-${{ needs.select.outputs.issue }}`. Commit messages follow Conventional Commits. No authorship trailers or footers of any kind. This is a headless run: ending your turn ends the session. Run every check in the foreground and push the branch as soon as the fix is committed, before the long test runs.
             4. Open exactly one PR with `gh pr create --label automation-pr` and a Conventional Commits title. The body carries: provenance (this workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}), `Closes #${{ needs.select.outputs.issue }}`, red-to-green evidence, the exact commands you ran and their results, numeric results against tolerances, every decision you made and why, risks, and every gate you could not run. Then run `gh pr merge --auto --squash --delete-branch` on it and remove `backlog-ready` from the issue.
             5. Never merge anything except by arming auto-merge on your own PR. Never bypass or disable a required check, push to main, tag, release, publish a crate, bump the GroundPulse submodule, change repository settings, touch labels on other issues, or touch secrets.
             6. Make the scientific, validation and API calls yourself. Pick the option best supported by the dolphin reference, the crate `CLAUDE.md` files, `VALIDATION.md` and the literature they cite, state the decision and the evidence in the PR body, and implement it. Stop only when the fix needs a credential, AWS, a hardware GPU to verify the claim, or a destructive action on data or history: then open no PR, comment on the issue with what you found and exactly what is needed, add `runner-parked` as your last action, and remove `backlog-ready`. Never add `deferred`, `needs-human-auth` or `blocked-on-infra`; only Ryan applies those.
