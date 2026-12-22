@@ -62,6 +62,15 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **COFI-PL covariance-fitting phase linking, a research estimator beside EVD/EMI** (issue
+  #106; Vu et al., arXiv:2403.08646; not in dolphin). `process_coherence_matrix_cofi` and
+  `refine_phase_cofi` in `dolphin-phaselink` fit `Ψ̃ ⊙ wwᴴ` to the coherence over unit-modulus
+  `w` with the least-squares (`M = −C ⊙ |C|`) or Kullback–Leibler (`M = Ψ̃⁻¹ ⊙ C`, `Ψ̃` as EMI's
+  `Γ`) criterion, by Majorization–Minimization `w ← exp(j∠((λ_max I − M)w))` from the EVD or EMI
+  phase. It is a library kernel only: the phase-linking config and the fused, sequential and
+  GPU paths still run EVD/EMI. `cofi_contract` pins exact recovery of `θ` from a zero-phase
+  start on `C = Ψ ⊙ θθᴴ` (KL objective equal to the Fiedler bound `n`) and torus stationarity
+  with no objective increase on sample coherences.
 - **CF-1.8 grid mapping and dimension scales in the CSLC, GSLC and static-layer HDF5 files**
   (issue #296). `projection` now carries `grid_mapping_name`, `spatial_ref` and `crs_wkt` (WKT
   from GDAL) beside `epsg_code`; every raster on the grid names it in `grid_mapping`; the x/y

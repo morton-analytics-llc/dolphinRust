@@ -4,6 +4,8 @@
 //! iteration) and EMI (regularized inverse iteration via Cholesky) estimators
 //! (`_core.py`, `_eigenvalues.py`), compressed-SLC generation (`_compress.py`),
 //! temporal coherence (`metrics.py`), CRLB (`crlb.py`), and closure phase.
+//! COFI-PL covariance-fitting phase linking (`cofi`) is a research estimator
+//! beyond dolphin.
 //!
 //! Design: JAX `vmap(vmap(f))` over the (rows, cols) pixel grid maps to a
 //! `rayon` parallel iterator where each closure solves one NxN complex matrix
@@ -11,6 +13,7 @@
 #![warn(missing_docs)]
 
 pub mod closure;
+pub mod cofi;
 pub mod covariance;
 pub mod crlb;
 pub mod engine;
@@ -28,6 +31,10 @@ pub mod source_model;
 pub mod spatial_covariance;
 
 pub use closure::estimate_closure_phases;
+pub use cofi::{
+    cofi_objective, process_coherence_matrix_cofi, refine_phase_cofi, CofiError, CofiEstimate,
+    CofiParams, CovarianceFit,
+};
 pub use covariance::{
     estimate_stack_covariance, normalize_numerator_jvp, rect_pixel_source_coherence_jvp,
     rect_source_values_coherence_jvp, replay_rect_pixel_covariance, replay_rect_source_values,

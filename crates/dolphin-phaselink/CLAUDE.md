@@ -21,6 +21,11 @@ optimize. All math in `Cf64`.
   `Γ ← (1−β)Γ + βI`, threshold near-zero entries, Cholesky-invert (no jitter; only the CRLB path adds one),
   inverse iteration (shift μ=0.99). **On singular `Γ⁻¹` (NaN), fall back to EVD** — this
   fallback is part of the algorithm, keep it.
+- **COFI-PL** (`cofi`, Vu et al. arXiv:2403.08646; **not in dolphin**, not wired into config):
+  `min wᴴMw` over unit-modulus `w`, `M = −C ⊙ |C|` (LS) or `Ψ̃⁻¹ ⊙ C` (KL, `Ψ̃` = EMI's `Γ`);
+  MM update `w ← exp(j∠((λ_max I − M)w))` from the EVD (LS) / EMI (KL) phase. Singular `Ψ̃` is
+  an error, no fallback. Validate analytically: `C = Ψ ⊙ θθᴴ` ⇒ optimum `θ` (KL objective = `n`,
+  Fiedler), plus torus stationarity `Im(w̄ᵢ(Mw)ᵢ) = 0`.
 - Eigensolvers: power / inverse iteration are dolphin's approach; we are free to use faer's
   direct dense eigensolvers if faster, as long as the result converges to the correct
   eigenvector. The N×N systems are small (N = ministack size).
