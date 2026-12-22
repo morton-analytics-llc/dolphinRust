@@ -549,7 +549,7 @@ fn quadratic_cross(
 }
 
 /// `Γ = |C|`, regularized `(1-β)Γ + βI` and thresholded below the zero cutoff.
-fn regularized_gamma(c: ArrayView2<Cf64>, beta: f64, zero_cut: f64) -> Mat<f64> {
+pub(crate) fn regularized_gamma(c: ArrayView2<Cf64>, beta: f64, zero_cut: f64) -> Mat<f64> {
     let n = c.nrows();
     Mat::from_fn(n, n, |i, j| {
         let mag = c[(i, j)].norm();
@@ -569,7 +569,7 @@ fn snap_zero(val: f64, cut: f64) -> f64 {
 
 /// Invert a real SPD matrix via Cholesky; `None` if not positive definite or
 /// the inverse is non-finite (dolphin's NaN-triggered EVD fallback).
-fn invert_spd(gamma: &Mat<f64>) -> Option<Mat<f64>> {
+pub(crate) fn invert_spd(gamma: &Mat<f64>) -> Option<Mat<f64>> {
     let n = gamma.nrows();
     let chol = gamma.cholesky(Side::Lower).ok()?;
     let inv = chol.solve(Mat::<f64>::identity(n, n));
@@ -592,6 +592,16 @@ fn hadamard(real: &Mat<f64>, c: ArrayView2<Cf64>) -> Mat<c64> {
         let z = c[(i, j)] * real[(i, j)];
         c64::new(z.re, z.im)
     })
+}
+
+/// Real eigenvalues of a Hermitian ndarray matrix (no eigenvectors).
+pub(crate) fn selfadjoint_eig_values(m: &Array2<Cf64>) -> Vec<f64> {
+    let n = m.nrows();
+    let faer_matrix = Mat::from_fn(n, n, |i, j| c64::new(m[(i, j)].re, m[(i, j)].im));
+    faer_matrix
+        .selfadjoint_eigenvalues(Side::Lower)
+        .into_iter()
+        .collect()
 }
 
 /// Selfadjoint eigendecomposition: ascending real eigenvalues + eigenvectors.
