@@ -1,0 +1,40 @@
+{
+  "schema": "dolphinrust-benchmark-survey-recipe/1",
+  "cohort_id": "dwr_aqueduct_slfd",
+  "workbook": {
+    "title": "California Aqueduct Subsidence Study: Historic Survey Elevations in San Luis Field Division, in meters",
+    "dataset_url": "https://data.ca.gov/dataset/california-aqueduct-subsidence-study",
+    "url": "https://data.cnra.ca.gov/dataset/61723512-3b94-46c3-a8ae-fb6534211d90/resource/7acfb38e-1b90-4432-a16b-b83a0022346b/download/caaq-slfd_dosamingos-kettlemen-ngvd29.xlsx",
+    "sha256": "d9dc02ea652f61b7cb94ce7c3bf0c20be8574fb4e98ad4c0a39474ac8bb5ff31",
+    "retrieved": "2026-12-23",
+    "sheet": "SLFD-NGVD29",
+    "licence": "No restrictions on public use",
+    "units": "meters, NGVD29",
+    "survey_method": "Metadata sheet names only the DWR Division of Operations and Maintenance Precise Survey Unit; it does not state the method of the 2016-2025 epochs. The 2017 study report states the 2015 epoch was surveyed by GPS."
+  },
+  "max_epoch_window_days": 92,
+  "epoch_window_policy": "a month label spans that month, 'Spring' spans meteorological spring (Mar-May), and a year-only label spans the year and is refused. At the study's 0.19 mm/day peak rate, half of a 92-day window is about 9 mm of timing error.",
+  "epoch_windows": {
+    "Mar 2015": ["2015-03-01", "2015-03-31"],
+    "2016": ["2016-01-01", "2016-12-31"],
+    "2017": ["2017-01-01", "2017-12-31"],
+    "Spring 2018": ["2018-03-01", "2018-05-31"],
+    "Jan 2019": ["2019-01-01", "2019-01-31"],
+    "Aug 2020": ["2020-08-01", "2020-08-31"],
+    "Jan-Feb 2021": ["2021-01-01", "2021-02-28"],
+    "Jan-Feb 2022": ["2022-01-01", "2022-02-28"],
+    "Jan 2023": ["2023-01-01", "2023-01-31"],
+    "Jan 2024": ["2024-01-01", "2024-01-31"],
+    "Jan 2025": ["2025-01-01", "2025-01-31"]
+  },
+  "primary_window": 3,
+  "minimum_finite_fraction": 0.5,
+  "minimum_benchmarks": 10,
+  "thresholds": {
+    "version": "provisional-1",
+    "rmse_mm_max": 20.0,
+    "tls_slope_min": 0.85,
+    "tls_slope_max": 1.15,
+    "correlation_min": 0.9
+  }
+}
