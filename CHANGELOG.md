@@ -62,6 +62,18 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **Earthquake step dates from the USGS ComCat catalog, a research layer** (issue #268;
+  LiCSBAS v1.16/v1.17 earthquake offsets). `earthquake_steps` in `dolphin-timeseries` builds the
+  FDSN event query URL for an AOI bounding box and acquisition window, parses ComCat's GeoJSON,
+  and turns events at or above a caller-set magnitude and no deeper than a caller-set depth into
+  `velocity_step_dates` entries: one per inter-acquisition gap (two events in one gap would be
+  identical Heaviside columns), none outside the acquisition span (a constant column), each
+  dated by the largest event's UTC day clamped strictly inside its gap so a few seconds of orbit
+  jitter cannot move an acquisition across the step. On a noiseless 10-acquisition fixture with
+  three steps the selected dates recover the rate to 1.3e-12 mm/yr and each step to within 1.3e-13
+  (contract 1e-8); the raw event day for an event early on an acquisition day misassigns
+  that acquisition and misses the rate by 213 mm/yr. Library API only: no config field or workflow
+  stage calls it, and nothing fetches over the network.
 - **Gaussian-weighted multilook covariance with Kish's effective number of looks, a research
   layer** (issue #177; dolphin v0.42.8 PR #734). `gaussian_weights` in `dolphin-shp` returns
   dolphin's fixed `(win_h, win_w)` Gaussian window (`σ = half/2`, center zeroed, sum 1) and

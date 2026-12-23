@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 pub mod cycle_steps;
+pub mod earthquake_steps;
 pub mod integer_ambiguities;
 pub mod inversion;
 pub mod loop_closure;
