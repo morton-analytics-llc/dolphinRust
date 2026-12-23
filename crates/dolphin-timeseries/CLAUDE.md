@@ -39,6 +39,13 @@
   the linear fit has exactly one implementation (`inversion.rs`), the parity-critical one, and
   this module must never become a second one that drifts. Step epochs, relaxation onsets, and
   time constants are inputs, never detected or fitted.
+- **Earthquake step dates (`earthquake_steps.rs`, issue #268)** — sources step epochs from the
+  USGS ComCat catalog (LiCSBAS v1.16+), not from the data: query URL, GeoJSON parse, and a
+  magnitude/depth selection whose thresholds the caller sets. A step's date matters only through
+  the inter-acquisition gap it falls in (`t >= t_step`), so it emits one step per gap, drops
+  events outside the acquisition span, and clamps the date strictly inside the gap — the
+  workflow resolves dates to whole days from acquisition 0's calendar date, so a date equal to an
+  acquisition day sits on either side of it by orbit jitter. Library API only; no network.
 - **Temporal-smoothness gap bridging (`temporal_smoothness.rs`, issue #111)** — NSBAS idea
   (López-Quiroz 2009): `min ‖√W(Aφ−Δφ)‖² + γ²‖Dp‖²`, `D` the second divided difference on
   uneven acquisition times over `p = [0, φ]`. `D` annihilates linear series, so a linear

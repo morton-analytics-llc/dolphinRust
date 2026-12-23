@@ -799,6 +799,7 @@ dependencies = [
 name = "dolphin-timeseries"
 version = "1.6.0"
 dependencies = [
+ "chrono",
  "dolphin-core",
  "dolphin-io",
  "dolphin-phaselink",

@@ -12,6 +12,7 @@ homepage.workspace = true
 readme = "README.md"
 
 [dependencies]
+chrono.workspace = true
 dolphin-core.workspace = true
 ndarray.workspace = true
 faer.workspace = true
