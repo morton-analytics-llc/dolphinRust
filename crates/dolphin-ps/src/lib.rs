@@ -11,6 +11,10 @@ use dolphin_core::{Cf64, Strides};
 use ndarray::{s, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 use rayon::prelude::*;
 
+mod stamps;
+
+pub use stamps::{select_ps_stamps, weed_by_proximity, StampsOptions, StampsPsResult};
+
 /// Amplitude-dispersion outputs for a stack.
 pub struct PsResult {
     /// Mean amplitude per pixel (nodata = 0).
@@ -207,6 +211,8 @@ pub enum PsError {
     ShapeMismatch,
     /// A pixel was observed more often than `u32` can count.
     CountOverflow,
+    /// A selection option is out of range.
+    InvalidOption(&'static str),
 }
 
 impl std::fmt::Display for PsError {
@@ -214,6 +220,7 @@ impl std::fmt::Display for PsError {
         match self {
             Self::ShapeMismatch => f.write_str("amplitude statistics cover different grids"),
             Self::CountOverflow => f.write_str("amplitude sample count overflows u32"),
+            Self::InvalidOption(message) => write!(f, "invalid PS option: {message}"),
         }
     }
 }

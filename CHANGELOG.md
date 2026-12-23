@@ -62,6 +62,17 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **StaMPS-style iterative PS selection and proximity weeding, a research layer** (issue #148;
+  Hooper et al. 2004, 2007; not in dolphin). `select_ps_stamps` in `dolphin-ps` takes candidates
+  at a relaxed `D_A < 0.4`, estimates each candidate's temporal coherence `γ` from its
+  single-reference interferograms against the leave-one-out, `γ`-weighted window phasor sum of
+  the other candidates (the spatially correlated deformation and atmosphere), iterates until the
+  RMS change in `γ` is below 0.005, keeps `γ ≥` a caller threshold, and thins the result with
+  `weed_by_proximity` (most coherent first, Chebyshev radius 1 by default). It is a library
+  kernel only: `ps_options` and the pipelines still select PS by single-pass `D_A`, and the
+  look-angle (DEM-error) term of StaMPS's `γ` is not estimated. `stamps_contract` pins `γ = 1`
+  within 1e-9 for phase-stable candidates under an arbitrary common phase, `γ = 0` within 1e-9
+  for an amplitude-stable impostor that `D_A < 0.25` admits, and the weeding invariants.
 - **Estimator-agnostic heuristic phase-linking quality coefficients, a research quality layer**
   (issue #145; Heimpel, Hajnsek & Frey, arXiv:2510.24512v2; not in dolphin). `eigen_quality` in
   `dolphin-phaselink` returns the goodness-of-fit coefficient (the ED objective normalized by
