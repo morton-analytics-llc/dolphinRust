@@ -16,6 +16,9 @@ optimize. All math in `Cf64`.
   differs), **not** bit-exactly; but `fused==staged` and `tiled==whole` stay bit-identical
   because both share the one `sliding_row_numerators` and each window depends only on its
   own samples. Do **not** materialize an `nslc²·area` cube — per-row buffers only.
+  `estimate_stack_covariance_weighted` (research layer, #177) is the direct kernel with one
+  fixed float window `w` (`C_ij = Σw z_i z_j* / √(Σw|z_i|² Σw|z_j|²)`, samples scaled by `√w`,
+  dolphin v0.42.8 `coh_mat_single`); not wired into the fused/GPU engines.
 - **EVD:** largest eigenvector of `C ⊙ |C|` (power iteration).
 - **EMI (default):** smallest eigenvector of `Γ⁻¹ ⊙ C`, where `Γ = |C|`. Regularize
   `Γ ← (1−β)Γ + βI`, threshold near-zero entries, Cholesky-invert (no jitter; only the CRLB path adds one),
