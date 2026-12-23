@@ -62,6 +62,19 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **Geometry provenance records the caller-asserted DEM product identity** (issue #131, eo#483
+  Table 5). New `correction_options.dem_product` (`name`, and optionally `surface_model`
+  `dsm`/`dtm`, `vertical_accuracy {value_m, statistic: rmse|le90|le95}` and `validity_epoch`)
+  is copied verbatim into `GeometryProvenance` as `dem_product_name`, `dem_surface_model`,
+  `dem_vertical_accuracy_m`, `dem_vertical_accuracy_statistic` and `dem_validity_epoch`. None
+  of these can be read from a GeoTIFF's geotransform or CRS, so dolphinRust records what it is
+  told and infers nothing: each field's provenance names its config key with method
+  `caller-asserted`, and an unasserted attribute is absent with its own reason. The block
+  describes the correction DEM and is refused without `dem_file` or `nisar_ellipsoidal_dem_file`,
+  with a blank name or epoch, or with a non-finite or non-positive accuracy. Unset by default and
+  omitted from serialized configs while unset. Schema bumped to
+  `dolphinrust-geometry-provenance/8`, method version `8.0.0`; the fixed-cube semantic gate in
+  `temporal_covariance_product` pins the new pair.
 - **COFI-PL covariance-fitting phase linking, a research estimator beside EVD/EMI** (issue
   #106; Vu et al., arXiv:2403.08646; not in dolphin). `process_coherence_matrix_cofi` and
   `refine_phase_cofi` in `dolphin-phaselink` fit `Ψ̃ ⊙ wwᴴ` to the coherence over unit-modulus

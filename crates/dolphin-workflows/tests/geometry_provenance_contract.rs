@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dolphin_core::config::{
-    DisplacementWorkflow, InputType, PlateMotionModel, TroposphereEpoch, VelocityRelaxation,
+    DemAccuracyStatistic, DemProduct, DemSurfaceModel, DemVerticalAccuracy, DisplacementWorkflow,
+    InputType, PlateMotionModel, TroposphereEpoch, VelocityRelaxation,
 };
 use dolphin_corrections::geometry::resolve_los_geometry;
 use dolphin_corrections::LosGeometry;
@@ -163,7 +164,7 @@ fn real_metadata_sample_maps_to_exported_fields() {
     assert!(!absent_reason(&prov, "cslc_dem_source").is_empty());
     let decoded: GeometryProvenance =
         serde_json::from_str(&serde_json::to_string(&prov).unwrap()).unwrap();
-    assert_eq!(decoded.schema, "dolphinrust-geometry-provenance/7");
+    assert_eq!(decoded.schema, "dolphinrust-geometry-provenance/8");
     assert_eq!(decoded.orbit_ephemeris_class.as_deref(), Some("precise"));
     assert!(matches!(
         decoded.geometry_provenance.fields.get("orbit_ephemeris_class"),
@@ -235,7 +236,7 @@ fn coverage_v3_round_trips_without_identifiers() {
     let json = serde_json::to_string(&provenance).unwrap();
     let decoded: GeometryProvenance = serde_json::from_str(&json).unwrap();
 
-    assert_eq!(decoded.schema, "dolphinrust-geometry-provenance/7");
+    assert_eq!(decoded.schema, "dolphinrust-geometry-provenance/8");
     assert_eq!(decoded.input_coverage, Some(coverage));
     for forbidden in [
         "source_path",
@@ -1054,4 +1055,143 @@ fn write_static_identification(path: &Path, orbit_pass: &str, burst_id: &str) {
             .write_scalar(&ascii)
             .unwrap();
     }
+}
+
+/// Issue #131 / eo#483 Table 5: the caller's Copernicus GLO-30 assertion (DSM,
+/// < 4 m LE90 absolute vertical accuracy, TanDEM-X acquisitions Dec 2010 –
+/// Jan 2015, per the Copernicus DEM Product Handbook).
+fn glo30_product() -> DemProduct {
+    DemProduct {
+        name: "Copernicus GLO-30 DEM 2023_1".into(),
+        surface_model: Some(DemSurfaceModel::Dsm),
+        vertical_accuracy: Some(DemVerticalAccuracy {
+            value_m: 4.0,
+            statistic: DemAccuracyStatistic::Le90,
+        }),
+        validity_epoch: Some("2010-12/2015-01".into()),
+    }
+}
+
+const DEM_PRODUCT_FIELDS: [&str; 5] = [
+    "dem_product_name",
+    "dem_surface_model",
+    "dem_vertical_accuracy_m",
+    "dem_vertical_accuracy_statistic",
+    "dem_validity_epoch",
+];
+
+/// Issue #131: the asserted DEM product is recorded verbatim (exact equality —
+/// no arithmetic touches it), attributed to the config, never to the raster.
+#[test]
+fn asserted_dem_product_is_recorded_verbatim() {
+    let mut cfg = DisplacementWorkflow::default();
+    cfg.correction_options.dem_file = Some(PathBuf::from("/aux/glo30_dem.tif"));
+    cfg.correction_options.dem_product = Some(glo30_product());
+    let prov = assemble_geometry_provenance(&cfg, None);
+
+    assert_eq!(prov.schema, "dolphinrust-geometry-provenance/8");
+    assert_eq!(prov.method_version, "8.0.0");
+    assert_eq!(
+        prov.dem_product_name.as_deref(),
+        Some("Copernicus GLO-30 DEM 2023_1")
+    );
+    assert_eq!(prov.dem_surface_model.as_deref(), Some("dsm"));
+    assert_eq!(prov.dem_vertical_accuracy_m, Some(4.0));
+    assert_eq!(
+        prov.dem_vertical_accuracy_statistic.as_deref(),
+        Some("le90")
+    );
+    assert_eq!(prov.dem_validity_epoch.as_deref(), Some("2010-12/2015-01"));
+    for field in DEM_PRODUCT_FIELDS {
+        let Some(FieldProvenance::Sourced {
+            source_files,
+            source_keys,
+            method,
+            ..
+        }) = prov.geometry_provenance.fields.get(field)
+        else {
+            panic!("{field} not sourced");
+        };
+        assert_eq!(source_files, &["glo30_dem.tif".to_string()], "{field}");
+        assert!(
+            source_keys[0].starts_with("correction_options.dem_product."),
+            "{field}: {source_keys:?}"
+        );
+        assert!(method.contains("caller-asserted"), "{field}: {method}");
+    }
+    let decoded: GeometryProvenance =
+        serde_json::from_value(serde_json::to_value(&prov).unwrap()).unwrap();
+    assert_eq!(decoded.dem_vertical_accuracy_m, Some(4.0));
+    assert_eq!(decoded.dem_product_name, prov.dem_product_name);
+}
+
+/// Issue #131: no assertion means every product field is explicitly absent —
+/// never inferred from the raster or defaulted — and omitted from the JSON.
+#[test]
+fn unasserted_dem_product_is_absent_and_omitted() {
+    let mut cfg = DisplacementWorkflow::default();
+    cfg.correction_options.dem_file = Some(PathBuf::from("/aux/glo30_dem.tif"));
+    let prov = assemble_geometry_provenance(&cfg, None);
+    assert_eq!(prov.dem_product_name, None);
+    assert_eq!(prov.dem_surface_model, None);
+    assert_eq!(prov.dem_vertical_accuracy_m, None);
+    assert_eq!(prov.dem_vertical_accuracy_statistic, None);
+    assert_eq!(prov.dem_validity_epoch, None);
+    let value = serde_json::to_value(&prov).unwrap();
+    for field in DEM_PRODUCT_FIELDS {
+        assert!(
+            absent_reason(&prov, field).contains("correction_options.dem_product"),
+            "{field}"
+        );
+        assert!(!value.as_object().unwrap().contains_key(field), "{field}");
+    }
+}
+
+/// Issue #131: a name-only assertion records the name and marks each
+/// unasserted attribute absent under its own config key.
+#[test]
+fn partial_dem_product_marks_only_unasserted_fields_absent() {
+    let mut cfg = DisplacementWorkflow::default();
+    cfg.correction_options.nisar_ellipsoidal_dem_file = Some(PathBuf::from("/aux/nisar_dem.tif"));
+    cfg.correction_options.dem_product = Some(DemProduct {
+        surface_model: None,
+        vertical_accuracy: None,
+        validity_epoch: None,
+        ..glo30_product()
+    });
+    let prov = assemble_geometry_provenance(&cfg, None);
+    assert!(sourced(&prov, "dem_product_name"));
+    assert_eq!(
+        prov.dem_product_name.as_deref(),
+        Some("Copernicus GLO-30 DEM 2023_1")
+    );
+    assert!(absent_reason(&prov, "dem_surface_model").contains("surface_model"));
+    assert!(absent_reason(&prov, "dem_vertical_accuracy_m").contains("vertical_accuracy"));
+    assert!(absent_reason(&prov, "dem_vertical_accuracy_statistic").contains("vertical_accuracy"));
+    assert!(absent_reason(&prov, "dem_validity_epoch").contains("validity_epoch"));
+}
+
+/// Records written before issue #131 deserialize with the product fields absent.
+#[test]
+fn provenance_v7_without_dem_product_still_deserializes() {
+    let v7 = serde_json::json!({
+        "schema": "dolphinrust-geometry-provenance/7",
+        "method_version": "7.0.0",
+        "orbit_direction": null,
+        "incidence_angle_deg": null,
+        "incidence_angle_spread_deg": null,
+        "incidence_angle_min_deg": null,
+        "incidence_angle_max_deg": null,
+        "heading_deg": null,
+        "native_range_spacing_m": null,
+        "native_azimuth_spacing_m": null,
+        "acquisition_time_of_day_utc_s": null,
+        "phase_linking_coherence": null,
+        "phase_similarity": null,
+        "decomposition_geometry_complete": false,
+        "geometry_provenance": {"method_version": "7.0.0", "fields": {}}
+    });
+    let decoded: GeometryProvenance = serde_json::from_value(v7).unwrap();
+    assert_eq!(decoded.dem_product_name, None);
+    assert_eq!(decoded.dem_vertical_accuracy_m, None);
 }

@@ -2576,8 +2576,8 @@ fn validate_geometry_provenance(
         receipt.valid_pixels,
     )?;
     ensure!(
-        provenance.schema == "dolphinrust-geometry-provenance/7"
-            && provenance.method_version == "7.0.0"
+        provenance.schema == "dolphinrust-geometry-provenance/8"
+            && provenance.method_version == "8.0.0"
             && provenance.decomposition_geometry_complete
             && provenance
                 .orbit_direction
@@ -6484,8 +6484,8 @@ mod tests {
         )
         .unwrap();
         let valid_geometry_provenance = br#"{
-            "schema":"dolphinrust-geometry-provenance/7",
-            "method_version":"7.0.0",
+            "schema":"dolphinrust-geometry-provenance/8",
+            "method_version":"8.0.0",
             "orbit_direction":"ascending",
             "incidence_angle_deg":30.0,
             "incidence_angle_spread_deg":0.0,
@@ -6508,7 +6508,7 @@ mod tests {
                 "valid_fraction":1.0
             },
             "geometry_provenance":{
-                "method_version":"7.0.0",
+                "method_version":"8.0.0",
                 "fields":{
                     "orbit_direction":{
                         "status":"sourced",
@@ -6574,7 +6574,7 @@ mod tests {
         .is_err());
         std::fs::write(
             directory.join("geometry_provenance.json"),
-            br#"{"schema":"dolphinrust-geometry-provenance/7","decomposition_geometry_complete":false}"#,
+            br#"{"schema":"dolphinrust-geometry-provenance/8","decomposition_geometry_complete":false}"#,
         )
         .unwrap();
         assert!(

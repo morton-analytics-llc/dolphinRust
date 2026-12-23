@@ -19,8 +19,8 @@ Two surfaces, one type:
 
 ```json
 {
-  "schema": "dolphinrust-geometry-provenance/7",
-  "method_version": "7.0.0",
+  "schema": "dolphinrust-geometry-provenance/8",
+  "method_version": "8.0.0",
   "orbit_direction": "descending",
   "orbit_ephemeris_class": "precise",
   "incidence_angle_deg": 39.27,
@@ -36,6 +36,11 @@ Two surfaces, one type:
   "dem_grid_spacing_units": "degree",
   "dem_vertical_datum": "EGM96 height",
   "cslc_dem_source": "Copernicus DEM 30 m (WGS84 ellipsoid)",
+  "dem_product_name": "Copernicus GLO-30 DEM 2023_1",
+  "dem_surface_model": "dsm",
+  "dem_vertical_accuracy_m": 4.0,
+  "dem_vertical_accuracy_statistic": "le90",
+  "dem_validity_epoch": "2010-12/2015-01",
   "phase_linking_coherence": "phase_linking_coherence.tif",
   "decomposition_geometry_complete": true,
   "corrections_applied": ["solid_earth_tide"],
@@ -94,7 +99,14 @@ for NISAR GSLC input, and absent on the committed real T144 CI fixture, which ca
 `inputs` group at all — see the contract test file for the exact absence reasons. Records older
 than version 6 deserialize these two fields as `[]` and `""` respectively — a historical
 placeholder, not a reconstruction of what that old run actually did. Version 2 and 3 records
-remain valid and deserialize with newly added optional fields absent. Coverage contains only
+remain valid and deserialize with newly added optional fields absent. Version 8
+adds `dem_product_name`, `dem_surface_model` (`dsm`/`dtm`), `dem_vertical_accuracy_m` with
+`dem_vertical_accuracy_statistic` (`rmse`/`le90`/`le95`), and `dem_validity_epoch` (issue #131,
+eo#483 Table 5). No raster carries these, so they are the one caller-asserted exception to the
+read-from-metadata rule: copied verbatim from `correction_options.dem_product`, which describes
+the correction DEM and is refused unless `dem_file` or `nisar_ellipsoidal_dem_file` is set. Each
+sourced entry names its config key and method `caller-asserted …`; each unasserted attribute is
+absent under its own key, and the JSON omits it. Coverage contains only
 aggregate counts and stable zero-based burst ordinals. It must never contain source paths,
 object keys, AOI geometry, or acquisition identifiers.
 
