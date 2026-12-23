@@ -581,6 +581,73 @@ pub fn estimate_stack_covariance_direct(
     assemble(mats, (out_rows, out_cols, nslc))
 }
 
+/// Weighted direct covariance `C_ij = Σw z_i z_j* / √(Σw|z_i|² · Σw|z_j|²)`.
+///
+/// `weights` is one fixed `(win_h, win_w)` window applied at every output
+/// pixel (dolphin v0.42.8 `coh_mat_single` float path; Gaussian multilooking
+/// from `dolphin_shp::gaussian_weights`). Each sample is scaled by `√w` before
+/// the shared Hermitian product, so 0/1 weights reproduce the boolean-masked
+/// kernel. Research layer (#177): not wired into the fused or GPU engines.
+///
+/// # Errors
+/// Returns `Err` if a stride is zero, the window is larger than the stack, or
+/// `weights` is not `(win_h, win_w)` of finite non-negative values.
+pub fn estimate_stack_covariance_weighted(
+    stack: ArrayView3<Cf64>,
+    half: HalfWindow,
+    strides: Strides,
+    weights: ArrayView2<f64>,
+) -> Result<Array4<Cf64>, &'static str> {
+    if strides.y == 0 || strides.x == 0 {
+        return Err("covariance stride is zero");
+    }
+    let (nslc, rows, cols) = stack.dim();
+    let (win_h, win_w) = (2 * half.y + 1, 2 * half.x + 1);
+    if win_h > rows || win_w > cols {
+        return Err("covariance window larger than stack");
+    }
+    if weights.dim() != (win_h, win_w) {
+        return Err("covariance weights do not match the window");
+    }
+    if weights.iter().any(|&w| !w.is_finite() || w < 0.0) {
+        return Err("covariance weights must be finite and non-negative");
+    }
+    let amplitude_weights: Array1<f64> = weights.iter().map(|w| w.sqrt()).collect();
+    let (out_rows, out_cols) = strides.out_shape((rows, cols));
+
+    let mats: Vec<Array2<Cf64>> = (0..out_rows * out_cols)
+        .into_par_iter()
+        .map(|idx| {
+            let out = (idx / out_cols, idx % out_cols);
+            let r0 = window_origin_row(out.0, half, strides, rows);
+            let c0 = window_origin_col(out.1, half, strides, cols);
+            let window = stack.slice(s![.., r0..r0 + win_h, c0..c0 + win_w]);
+            weighted_coh_mat(window, nslc, &amplitude_weights)
+        })
+        .collect();
+
+    assemble(mats, (out_rows, out_cols, nslc))
+}
+
+/// Coherence matrix from a `(nslc, win_h, win_w)` window whose samples are
+/// scaled by the flattened `√w` amplitude weights.
+fn weighted_coh_mat(
+    window: ArrayView3<Cf64>,
+    nslc: usize,
+    amplitude_weights: &Array1<f64>,
+) -> Array2<Cf64> {
+    let nsamps = window.len() / nslc;
+    let mut weighted = window
+        .to_shape((nslc, nsamps))
+        .expect("contiguous window reshape")
+        .mapv(finite_or_zero);
+    weighted
+        .rows_mut()
+        .into_iter()
+        .for_each(|mut row| row.zip_mut_with(amplitude_weights, |z, &w| *z *= w));
+    normalize(hermitian_product(&weighted, nslc).view())
+}
+
 /// Row-separable box-sum covariance for the unmasked rectangular window.
 ///
 /// Parallel over output rows; each row task holds only per-row buffers

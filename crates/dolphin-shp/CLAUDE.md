@@ -19,6 +19,12 @@ neighbor mask consumed by dolphin-phaselink covariance estimation.
   (Imhof integral of `Σ(1 − cλᵢ)Eᵢ`), not the paper's bootstrap; the workflow uses α = 0.05.
   Output ⊆ GLRT mask; untestable pixels keep the GLRT decision. No seeding or mask-reversal
   heuristics (see `md/research/shp-complex-elliptical-2026-10.md`). Not a dolphin method.
+- **Gaussian multilook (`gaussian.rs`, research layer, issue #177):** dolphin v0.42.8 PR #734's
+  fixed window `exp(-r²/2σr² − c²/2σc²)`, `σ = half/2` (`0.5` for a zero half-width), center
+  zeroed, normalised to sum 1 — one `(win_h, win_w)` array, not broadcast per pixel. Quality is
+  Kish's ENL `(Σw)²/Σw²` (= the neighbor count for 0/1 weights). Consumed by
+  `dolphin_phaselink::covariance::estimate_stack_covariance_weighted`; not a `ShpMethod` and not
+  wired into the fused/GPU/source-replay engine, which carry boolean support.
 
 ## Contracts
 - Validate the mask against analytic distributions (known SHP / non-SHP pairs), with
@@ -27,3 +33,5 @@ neighbor mask consumed by dolphin-phaselink covariance estimation.
 - `tests/shape_contract.rs`: threshold vs. the closed-form exponential-sum tail (1e-8);
   Tyler fixed point, scale invariance, consistency; the #109 synthetic window (research
   coherence model `(1 − η∞)ζ^|i−j| + η∞`).
+- `tests/gaussian_contract.rs`: closed-form window and ENL (1e-15 / 1e-12); weighted coherence
+  equals the unmasked / boolean-masked direct kernel for 0/1 weights and `−4a` on a `±1` pattern.

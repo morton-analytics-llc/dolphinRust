@@ -62,6 +62,14 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **Gaussian-weighted multilook covariance with Kish's effective number of looks, a research
+  layer** (issue #177; dolphin v0.42.8 PR #734). `gaussian_weights` in `dolphin-shp` returns
+  dolphin's fixed `(win_h, win_w)` Gaussian window (`σ = half/2`, center zeroed, sum 1) and
+  `effective_number_of_looks` returns `(Σw)²/Σw²`, which is the neighbor count for a boolean
+  mask. `estimate_stack_covariance_weighted` in `dolphin-phaselink` forms
+  `Σw z_i z_j* / √(Σw|z_i|² Σw|z_j|²)` with that window. Library kernels only: there is no
+  `ShpMethod::Gaussian` and the fused/GPU engine still takes boolean SHP masks. Pinned by
+  closed-form window, ENL and weighted-coherence fixtures (`gaussian_contract.rs`).
 - **StaMPS-style iterative PS selection and proximity weeding, a research layer** (issue #148;
   Hooper et al. 2004, 2007; not in dolphin). `select_ps_stamps` in `dolphin-ps` takes candidates
   at a relaxed `D_A < 0.4`, estimates each candidate's temporal coherence `γ` from its
