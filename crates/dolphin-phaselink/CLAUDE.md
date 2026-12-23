@@ -21,6 +21,12 @@ optimize. All math in `Cf64`.
   `Γ ← (1−β)Γ + βI`, threshold near-zero entries, Cholesky-invert (no jitter; only the CRLB path adds one),
   inverse iteration (shift μ=0.99). **On singular `Γ⁻¹` (NaN), fall back to EVD** — this
   fallback is part of the algorithm, keep it.
+- **Heuristic quality** (`heuristic_quality`, Heimpel et al. arXiv:2510.24512v2; **not in
+  dolphin**, not wired into outputs): ED goodness of fit `F = (λ − f_min)/(f_max − f_min)` (EW:
+  `λ_max(Φ)`, bounds `1..N`; ML: `λ_max(−Γ⁻¹ ⊙ C)`, bounds `tr/N..−1`) rescaled above the
+  Table 3 sigmoid noise floor (fitted only for `4 ≤ N ≤ 100`, `9 ≤ W ≤ 7000`, ML `W ≥ 3N` —
+  outside is an error); ambiguity from the second eigenvalue; equal/coherence-weighted
+  triplet closure. No CW-ED: the paper's CW floor contradicts its own `λ_max(|T|)` bound.
 - **COFI-PL** (`cofi`, Vu et al. arXiv:2403.08646; **not in dolphin**, not wired into config):
   `min wᴴMw` over unit-modulus `w`, `M = −C ⊙ |C|` (LS) or `Ψ̃⁻¹ ⊙ C` (KL, `Ψ̃` = EMI's `Γ`);
   MM update `w ← exp(j∠((λ_max I − M)w))` from the EVD (LS) / EMI (KL) phase. Singular `Ψ̃` is

@@ -5,7 +5,7 @@
 //! (`_core.py`, `_eigenvalues.py`), compressed-SLC generation (`_compress.py`),
 //! temporal coherence (`metrics.py`), CRLB (`crlb.py`), and closure phase.
 //! COFI-PL covariance-fitting phase linking (`cofi`) is a research estimator
-//! beyond dolphin.
+//! beyond dolphin, as are the heuristic quality coefficients (`heuristic_quality`).
 //!
 //! Design: JAX `vmap(vmap(f))` over the (rows, cols) pixel grid maps to a
 //! `rayon` parallel iterator where each closure solves one NxN complex matrix
@@ -21,6 +21,7 @@ pub mod estimator;
 pub mod fused;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod heuristic_quality;
 pub mod interpolation;
 pub mod phasebias;
 pub mod polarimetric;
@@ -51,6 +52,10 @@ pub use fused::{
     all_non_finite_acquisition_indices, link_fused, link_fused_with_source_replay,
     AverageCoherenceAggregate, FixedBranchStatus, FusedEstimate, FusedParams, PhaseReplayGrid,
     SourceReplayEstimate,
+};
+pub use heuristic_quality::{
+    closure_phase_coefficient, eigen_quality, noise_floor, weighted_closure_phase_coefficient,
+    EigenWeighting, HeuristicQuality, HeuristicQualityError,
 };
 pub use interpolation::{interpolate, INTERPOLATION_ALPHA, INTERPOLATION_NUM_NEIGHBORS};
 pub use phasebias::{
