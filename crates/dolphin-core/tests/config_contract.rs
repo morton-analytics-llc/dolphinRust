@@ -5,7 +5,8 @@
 //! groups we don't model) must deserialize, and our own emit must round-trip.
 
 use dolphin_core::config::{
-    CompressedSlcPlan, DisplacementWorkflow, InputType, ShpMethod, TimeseriesMethod, UnwrapMethod,
+    CompressedSlcPlan, DemAccuracyStatistic, DemProduct, DemSurfaceModel, DemVerticalAccuracy,
+    DisplacementWorkflow, InputType, ShpMethod, TimeseriesMethod, UnwrapMethod,
 };
 
 #[test]
@@ -364,4 +365,77 @@ fn ps_options_are_opt_in_and_validated() {
         .unwrap_err()
         .to_string();
     assert!(message.contains("ps_options.enabled"), "{message}");
+}
+
+/// #131: `correction_options.dem_product` is the caller's assertion of the DEM
+/// product identity. It parses from snake_case YAML, round-trips, is omitted
+/// while unset, and is refused when blank, non-physical, or describing no DEM.
+#[test]
+fn dem_product_assertion_parses_and_is_validated() {
+    let bare = DisplacementWorkflow::default();
+    assert_eq!(bare.correction_options.dem_product, None);
+    assert!(!bare.to_yaml().unwrap().contains("dem_product"));
+
+    let yaml = r#"
+correction_options:
+  dem_file: /aux/glo30_dem.tif
+  dem_product:
+    name: Copernicus GLO-30 DEM 2023_1
+    surface_model: dsm
+    vertical_accuracy:
+      value_m: 4.0
+      statistic: le90
+    validity_epoch: 2010-12/2015-01
+"#;
+    let parsed = DisplacementWorkflow::from_yaml(yaml).unwrap();
+    let expected = DemProduct {
+        name: "Copernicus GLO-30 DEM 2023_1".into(),
+        surface_model: Some(DemSurfaceModel::Dsm),
+        vertical_accuracy: Some(DemVerticalAccuracy {
+            value_m: 4.0,
+            statistic: DemAccuracyStatistic::Le90,
+        }),
+        validity_epoch: Some("2010-12/2015-01".into()),
+    };
+    assert_eq!(
+        parsed.correction_options.dem_product,
+        Some(expected.clone())
+    );
+    parsed.validate_supported_options().unwrap();
+    let reparsed = DisplacementWorkflow::from_yaml(&parsed.to_yaml().unwrap()).unwrap();
+    assert_eq!(reparsed, parsed);
+
+    let three_dep_yaml = "correction_options:\n  dem_file: /aux/dem.tif\n  dem_product:\n    name: USGS 3DEP 1/3 arc-second\n    surface_model: dtm\n    vertical_accuracy: {value_m: 1.55, statistic: rmse}\n";
+    let three_dep = DisplacementWorkflow::from_yaml(three_dep_yaml).unwrap();
+    three_dep.validate_supported_options().unwrap();
+    assert!(DisplacementWorkflow::from_yaml(
+        "correction_options:\n  dem_product:\n    name: x\n    accuracy: 1.0\n"
+    )
+    .is_err());
+
+    let refused = |edit: fn(&mut DisplacementWorkflow)| {
+        let mut cfg = parsed.clone();
+        edit(&mut cfg);
+        cfg.validate_supported_options().unwrap_err().to_string()
+    };
+    assert!(refused(|cfg| cfg.correction_options.dem_file = None).contains("dem_file"));
+    assert!(refused(|cfg| {
+        cfg.correction_options.dem_product.as_mut().unwrap().name = "  ".into();
+    })
+    .contains("name"));
+    assert!(refused(|cfg| {
+        cfg.correction_options
+            .dem_product
+            .as_mut()
+            .unwrap()
+            .validity_epoch = Some(String::new());
+    })
+    .contains("validity_epoch"));
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut cfg = parsed.clone();
+        let product = cfg.correction_options.dem_product.as_mut().unwrap();
+        product.vertical_accuracy.as_mut().unwrap().value_m = bad;
+        let error = cfg.validate_supported_options().unwrap_err().to_string();
+        assert!(error.contains("value_m"), "{bad}: {error}");
+    }
 }

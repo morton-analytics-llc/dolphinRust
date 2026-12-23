@@ -5,7 +5,9 @@
 //! `geometry_provenance.json` beside the rasters. Absent provenance is explicit:
 //! a `null` scalar always pairs with an `absent` entry carrying the reason, and
 //! `decomposition_geometry_complete` is the fail-safe bit GroundPulse gates
-//! asc/desc decomposition on. Design + per-field sources:
+//! asc/desc decomposition on. The one exception is DEM product identity, which no
+//! raster carries: it is recorded verbatim from the caller's
+//! `correction_options.dem_product` assertion and labelled as such. Design + per-field sources:
 //! `md/design/geometry-provenance.md`.
 
 use std::collections::BTreeMap;
@@ -27,8 +29,8 @@ use crate::phase_steps::{CycleStepProvenance, JunctionProvenance};
 /// Artifact filename inside `work_directory`.
 pub const GEOMETRY_PROVENANCE_FILENAME: &str = "geometry_provenance.json";
 
-const SCHEMA: &str = "dolphinrust-geometry-provenance/7";
-const METHOD_VERSION: &str = "7.0.0";
+const SCHEMA: &str = "dolphinrust-geometry-provenance/8";
+const METHOD_VERSION: &str = "8.0.0";
 
 /// Stable `corrections_applied` names, in disclosure order (issue #130 / eo#483).
 const CORRECTION_SOLID_EARTH_TIDE: &str = "solid_earth_tide";
@@ -63,7 +65,7 @@ const WGS84_B_M: f64 = 6_356_752.314_245;
 /// always pairs with an `Absent` entry in `geometry_provenance.fields`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeometryProvenance {
-    /// Schema identifier (`dolphinrust-geometry-provenance/7`).
+    /// Schema identifier (`dolphinrust-geometry-provenance/8`).
     pub schema: String,
     /// Derivation method version.
     pub method_version: String,
@@ -125,6 +127,24 @@ pub struct GeometryProvenance {
     /// eo#483 Table 5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cslc_dem_source: Option<String>,
+    /// Dataset name of the correction DEM as asserted by the caller in
+    /// `correction_options.dem_product` (issue #131, eo#483 Table 5). Recorded
+    /// verbatim, never inferred from the raster; absent when not asserted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dem_product_name: Option<String>,
+    /// `dsm` or `dtm`, as asserted; see [`Self::dem_product_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dem_surface_model: Option<String>,
+    /// Stated vertical accuracy in metres, as asserted; read it with
+    /// [`Self::dem_vertical_accuracy_statistic`]. See [`Self::dem_product_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dem_vertical_accuracy_m: Option<f64>,
+    /// `rmse`, `le90` or `le95`: the statistic [`Self::dem_vertical_accuracy_m`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dem_vertical_accuracy_statistic: Option<String>,
+    /// Period the DEM heights represent, as asserted; see [`Self::dem_product_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dem_validity_epoch: Option<String>,
     /// Artifact key of the phase-linking coherence raster, relative to
     /// `work_directory`; absent when `calc_average_coh` is disabled.
     pub phase_linking_coherence: Option<String>,
@@ -363,6 +383,7 @@ pub fn assemble_geometry_provenance_with_coverage(
     let native_azimuth_spacing_m = azimuth_spacing(&cslc, &mut fields);
     let acquisition_time_of_day_utc_s = time_of_day(&cslc, &mut fields);
     let dem = dem_identity(cfg, &mut fields);
+    let dem_product = dem_product(cfg, &mut fields);
     let incidence = incidence(cfg, los, &cslc, &mut fields);
 
     for (field, prov) in &fields {
@@ -394,6 +415,11 @@ pub fn assemble_geometry_provenance_with_coverage(
         dem_grid_spacing_y: dem.grid_spacing_y,
         dem_grid_spacing_units: dem.grid_spacing_units,
         dem_vertical_datum: dem.vertical_datum,
+        dem_product_name: dem_product.name,
+        dem_surface_model: dem_product.surface_model,
+        dem_vertical_accuracy_m: dem_product.vertical_accuracy_m,
+        dem_vertical_accuracy_statistic: dem_product.vertical_accuracy_statistic,
+        dem_validity_epoch: dem_product.validity_epoch,
         phase_linking_coherence: cfg
             .phase_linking
             .calc_average_coh
@@ -742,6 +768,96 @@ fn cslc_dem_source(
         },
     );
     Some(first.to_string())
+}
+
+/// Fields recorded from the caller's `correction_options.dem_product`.
+const DEM_PRODUCT_FIELDS: [&str; 5] = [
+    "dem_product_name",
+    "dem_surface_model",
+    "dem_vertical_accuracy_m",
+    "dem_vertical_accuracy_statistic",
+    "dem_validity_epoch",
+];
+
+const DEM_PRODUCT_METHOD: &str =
+    "caller-asserted in correction_options.dem_product, recorded verbatim; not read from the raster";
+
+/// DEM product identity as asserted by the caller.
+#[derive(Default)]
+struct DemProductIdentity {
+    name: Option<String>,
+    surface_model: Option<String>,
+    vertical_accuracy_m: Option<f64>,
+    vertical_accuracy_statistic: Option<String>,
+    validity_epoch: Option<String>,
+}
+
+/// Record `correction_options.dem_product` verbatim, attributing each field
+/// to its config key and the DEM file it describes; every unasserted attribute
+/// is absent under its own key.
+fn dem_product(
+    cfg: &DisplacementWorkflow,
+    fields: &mut BTreeMap<String, FieldProvenance>,
+) -> DemProductIdentity {
+    let options = &cfg.correction_options;
+    let Some(product) = &options.dem_product else {
+        mark_absent::<()>(
+            fields,
+            &DEM_PRODUCT_FIELDS,
+            "correction_options.dem_product not supplied",
+        );
+        return DemProductIdentity::default();
+    };
+    let dem_files: Vec<String> = options
+        .dem_file
+        .as_ref()
+        .or(options.nisar_ellipsoidal_dem_file.as_ref())
+        .map(|path| granule_name(path))
+        .into_iter()
+        .collect();
+    let mut record = |field: &str, key: &str, asserted: bool| {
+        let provenance = if asserted {
+            sourced(
+                dem_files.clone(),
+                vec![format!("correction_options.dem_product.{key}")],
+                DEM_PRODUCT_METHOD,
+            )
+        } else {
+            FieldProvenance::Absent {
+                reason: format!("correction_options.dem_product.{key} not supplied"),
+            }
+        };
+        fields.insert(field.into(), provenance);
+    };
+    let accuracy = product.vertical_accuracy;
+    record("dem_product_name", "name", true);
+    record(
+        "dem_surface_model",
+        "surface_model",
+        product.surface_model.is_some(),
+    );
+    record(
+        "dem_vertical_accuracy_m",
+        "vertical_accuracy.value_m",
+        accuracy.is_some(),
+    );
+    record(
+        "dem_vertical_accuracy_statistic",
+        "vertical_accuracy.statistic",
+        accuracy.is_some(),
+    );
+    record(
+        "dem_validity_epoch",
+        "validity_epoch",
+        product.validity_epoch.is_some(),
+    );
+    DemProductIdentity {
+        name: Some(product.name.clone()),
+        surface_model: product.surface_model.map(|model| model.as_str().into()),
+        vertical_accuracy_m: accuracy.map(|accuracy| accuracy.value_m),
+        vertical_accuracy_statistic: accuracy.map(|accuracy| accuracy.statistic.as_str().into()),
+        validity_epoch: product.validity_epoch.clone(),
+    }
 }
 
 /// DEM identity read from the configured elevation raster itself.

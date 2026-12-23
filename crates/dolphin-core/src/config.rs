@@ -641,6 +641,11 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "CFG-CORRECTIONS",
         "correction_options.split_spectrum_ionosphere is set"
     ),
+    conditional!(
+        "correction_options.dem_product",
+        "CFG-CORRECTIONS",
+        "correction_options.dem_product is set"
+    ),
     consumed!("output_options.strides", "CFG-BOUNDS-CROP"),
     conditional!(
         "output_options.epsg",
@@ -1519,6 +1524,119 @@ pub struct CorrectionOptions {
     /// default**, and omitted from serialized configs while unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub split_spectrum_ionosphere: Option<SplitSpectrumIonosphere>,
+    /// The caller's assertion of which DEM product `dem_file` (or
+    /// `nisar_ellipsoidal_dem_file`) is — dataset, DSM vs. DTM, vertical
+    /// accuracy, validity epoch (issue #131, eo#483 Table 5). None of these are
+    /// recoverable from the raster's geotransform or CRS, so dolphinRust records
+    /// what it is told, verbatim, in `geometry_provenance.json` and infers
+    /// nothing. dolphinRust-only, **unset by default**, and omitted from
+    /// serialized configs while unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dem_product: Option<DemProduct>,
+}
+
+/// `correction_options.dem_product`: caller-asserted DEM product identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemProduct {
+    /// Dataset name and release, e.g. `Copernicus GLO-30 DEM 2023_1`.
+    pub name: String,
+    /// Whether heights are of the surface (DSM) or bare earth (DTM).
+    #[serde(default)]
+    pub surface_model: Option<DemSurfaceModel>,
+    /// The product's stated vertical accuracy.
+    #[serde(default)]
+    pub vertical_accuracy: Option<DemVerticalAccuracy>,
+    /// Period the heights represent, free text (an ISO 8601 interval such as
+    /// `2010-12/2015-01` is recommended).
+    #[serde(default)]
+    pub validity_epoch: Option<String>,
+}
+
+/// What a DEM's heights describe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DemSurfaceModel {
+    /// Digital surface model: top of canopy and buildings (e.g. Copernicus DEM).
+    Dsm,
+    /// Digital terrain model: bare earth (e.g. USGS 3DEP).
+    Dtm,
+}
+
+/// A stated DEM vertical accuracy. The statistic is required with the value:
+/// an RMSE and an LE90 of the same errors differ by a factor of about 1.64.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemVerticalAccuracy {
+    /// Accuracy in metres; finite and positive.
+    pub value_m: f64,
+    /// The statistic `value_m` is.
+    pub statistic: DemAccuracyStatistic,
+}
+
+/// Vertical-accuracy statistics DEM producers state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DemAccuracyStatistic {
+    /// Root-mean-square error (e.g. USGS 3DEP).
+    Rmse,
+    /// 90% linear error (e.g. Copernicus DEM).
+    Le90,
+    /// 95% linear error (ASPRS/NSSDA accuracy at 95% confidence).
+    Le95,
+}
+
+impl DemSurfaceModel {
+    /// The YAML/JSON name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dsm => "dsm",
+            Self::Dtm => "dtm",
+        }
+    }
+}
+
+impl DemAccuracyStatistic {
+    /// The YAML/JSON name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rmse => "rmse",
+            Self::Le90 => "le90",
+            Self::Le95 => "le95",
+        }
+    }
+}
+
+impl DemProduct {
+    /// Refuse an assertion that is blank or non-physical.
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "correction_options.dem_product.name must not be blank".into(),
+            ));
+        }
+        if self
+            .validity_epoch
+            .as_deref()
+            .is_some_and(|epoch| epoch.trim().is_empty())
+        {
+            return Err(CoreError::InvalidConfig(
+                "correction_options.dem_product.validity_epoch must not be blank when set".into(),
+            ));
+        }
+        match self.vertical_accuracy {
+            Some(accuracy) if !accuracy.value_m.is_finite() || accuracy.value_m <= 0.0 => {
+                Err(CoreError::InvalidConfig(format!(
+                    "correction_options.dem_product.vertical_accuracy.value_m must be finite \
+                     and positive, got {}",
+                    accuracy.value_m
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// `correction_options.split_spectrum_ionosphere` settings.
@@ -1549,6 +1667,7 @@ impl Default for CorrectionOptions {
             plate_motion_model: None,
             nonlinear_ramp: false,
             split_spectrum_ionosphere: None,
+            dem_product: None,
         }
     }
 }
@@ -1971,6 +2090,18 @@ impl DisplacementWorkflow {
                      positive lowpass_wavelength_m (got {lowpass})"
                 )));
             }
+        }
+        if let Some(product) = &self.correction_options.dem_product {
+            if self.correction_options.dem_file.is_none()
+                && self.correction_options.nisar_ellipsoidal_dem_file.is_none()
+            {
+                return Err(CoreError::InvalidConfig(
+                    "correction_options.dem_product describes the configured DEM; set \
+                     correction_options.dem_file or nisar_ellipsoidal_dem_file"
+                        .into(),
+                ));
+            }
+            product.validate()?;
         }
         if let Some(fraction) = self.correction_options.max_outside_static_fraction {
             if !(0.0..=1.0).contains(&fraction) {
