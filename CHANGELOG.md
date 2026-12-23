@@ -62,6 +62,19 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **Estimator-agnostic heuristic phase-linking quality coefficients, a research quality layer**
+  (issue #145; Heimpel, Hajnsek & Frey, arXiv:2510.24512v2; not in dolphin). `eigen_quality` in
+  `dolphin-phaselink` returns the goodness-of-fit coefficient (the ED objective normalized by
+  the Table 2 bounds and rescaled above the Table 3 white-noise floor) and the ambiguity
+  coefficient (primary against second eigenvalue, `μ = 1/3`) for equal-weighted ED and
+  ML-weighted ED (EMI, with EMI's regularized `Γ`); `closure_phase_coefficient` and
+  `weighted_closure_phase_coefficient` give the a priori triplet-closure coefficients. CW-ED
+  (CAESAR) is left out because the paper's published CW-ED noise floor only reproduces with
+  `f_max = N`, not its own Table 2 bound `λ_max(|T|)`; dolphin's EVD (`|T| ⊙ |T|` weights) has no
+  published floor. It is a library kernel only: no pipeline output carries these layers yet.
+  `heuristic_quality_contract` pins exact unit coefficients on consistent coherence, exact
+  `γ_A = 1` on a rank-one `Φ` and `γ_A = 0` on two identical incoherent blocks, hand-computed
+  closure triplets, and the published EW/ML noise floors against Monte Carlo white noise to 0.02.
 - **Geometry provenance records the caller-asserted DEM product identity** (issue #131, eo#483
   Table 5). New `correction_options.dem_product` (`name`, and optionally `surface_model`
   `dsm`/`dtm`, `vertical_accuracy {value_m, statistic: rmse|le90|le95}` and `validity_epoch`)
