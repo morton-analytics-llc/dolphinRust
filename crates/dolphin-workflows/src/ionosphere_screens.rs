@@ -23,9 +23,10 @@
 //! 4. Resample each date onto the output grid (bilinear) and convert to apparent LOS
 //!    metres, `−λ/4π · φ`, the unit [`dolphin_corrections::subtract_delay`] takes.
 //!
-//! A pixel whose per-date screen cannot be solved (the retained pairs no longer connect
-//! its dates) gets no ionospheric correction on that date; the count is logged and
-//! written to [`SUMMARY_FILENAME`]. The displacement there is kept, not blanked.
+//! When the retained pairs no longer connect every date, no date can be solved: the run is
+//! left uncorrected and [`split_spectrum_delay`] returns `None`, so its output says the
+//! ionosphere was not applied. Unsolved pixels are logged and counted in
+//! [`SUMMARY_FILENAME`]. The displacement is kept, not blanked.
 
 use std::path::{Path, PathBuf};
 
@@ -115,7 +116,8 @@ pub(crate) struct SplitSpectrumDelay {
 /// The per-date split-spectrum ionospheric delay on the output grid, apparent LOS
 /// metres `(n_dates, rows, cols)`, zero on date 0, and the rate σ its estimation error
 /// adds: each pair's σ (from [`crate::pairs`]) is propagated through the least-squares
-/// pair-to-date operator and the OLS rate over the post-gauge dates.
+/// pair-to-date operator and the OLS rate over the post-gauge dates. `None` when the pairs
+/// with an estimate do not connect every date.
 ///
 /// `date_files` and `acquisition_utc` are the run's acquisitions in date order,
 /// `pairs` its interferogram network, `geo`/`shape` its output grid and
@@ -135,7 +137,7 @@ pub(crate) fn split_spectrum_delay(
     geo: GeoInfo,
     shape: (usize, usize),
     wavelength_m: f64,
-) -> Result<SplitSpectrumDelay> {
+) -> Result<Option<SplitSpectrumDelay>> {
     ensure!(
         date_files.len() == acquisition_utc.len(),
         "split-spectrum ionosphere: {} files but {} acquisition times",
@@ -228,10 +230,10 @@ pub(crate) fn split_spectrum_delay(
             velocity_sigma_mm_yr_median: median(&mut finite_sigma),
         },
     )?;
-    Ok(SplitSpectrumDelay {
+    Ok(is_solved(&per_date).then_some(SplitSpectrumDelay {
         delay,
         velocity_sigma_rad_yr,
-    })
+    }))
 }
 
 /// Per pixel, the σ (rad/yr) the pair screens' errors (`sigmas`, independent across
@@ -426,6 +428,14 @@ fn invert_screens(
     Ok(per_date)
 }
 
+/// Whether every date has a solved pixel. Each used pair is filled over the whole grid, so
+/// the dates are solved everywhere or, when the used pairs leave one unconnected, nowhere.
+fn is_solved(per_date: &Array3<f64>) -> bool {
+    per_date
+        .outer_iter()
+        .all(|screen| screen.iter().any(|v| v.is_finite()))
+}
+
 /// Resample each date onto the output grid and convert phase (rad) to apparent LOS
 /// metres; unsolved pixels carry no correction.
 fn to_output_delay(
@@ -568,6 +578,18 @@ mod tests {
         screens[1].fill(f64::NAN);
         let per_date = invert_screens(&pairs, &screens, 3).unwrap();
         assert!((per_date[(2, 0, 0)] - 3.0).abs() < 1e-12);
+    }
+
+    /// With every pair of one date unestimated no date is solved, and the correction must
+    /// not be reported as applied.
+    #[test]
+    fn a_date_no_pair_reaches_leaves_the_run_unsolved() {
+        let pairs = [(0, 1), (0, 2), (1, 2)];
+        let mut screens = vec![Array2::from_elem((1, 1), 1.0); 3];
+        assert!(is_solved(&invert_screens(&pairs, &screens, 3).unwrap()));
+        screens[0].fill(f64::NAN);
+        screens[2].fill(f64::NAN);
+        assert!(!is_solved(&invert_screens(&pairs, &screens, 3).unwrap()));
     }
 
     /// Gaps take the normalized-convolution fill near data and the pair median beyond

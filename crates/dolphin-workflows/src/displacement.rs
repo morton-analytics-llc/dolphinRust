@@ -1493,8 +1493,10 @@ fn correct_and_reference(
             pairs,
             geo,
         )?;
-        corrections.ionosphere = Some(estimate.delay);
-        corrections.ionosphere_velocity_sigma = Some(estimate.velocity_sigma_rad_yr);
+        if let Some(estimate) = estimate {
+            corrections.ionosphere = Some(estimate.delay);
+            corrections.ionosphere_velocity_sigma = Some(estimate.velocity_sigma_rad_yr);
+        }
     }
     if cfg.correction_options.nonlinear_ramp {
         let (days, temporal_coherence) = ramp_fit.context(
@@ -1514,7 +1516,8 @@ fn correct_and_reference(
 
 /// Estimate the NISAR split-spectrum ionosphere on the run's network
 /// ([`crate::ionosphere_screens`]) and subtract it from the inverted series. Returns
-/// the per-date delay (apparent LOS metres) for output and the rate σ it adds.
+/// the per-date delay (apparent LOS metres) for output and the rate σ it adds, or `None`
+/// with the series untouched when the dates could not be solved.
 fn subtract_split_spectrum_ionosphere(
     cfg: &DisplacementWorkflow,
     split: &dolphin_core::config::SplitSpectrumIonosphere,
@@ -1523,7 +1526,7 @@ fn subtract_split_spectrum_ionosphere(
     acquisition_utc: &[chrono::DateTime<chrono::Utc>],
     pairs: &[(usize, usize)],
     geo: GeoInfo,
-) -> Result<crate::ionosphere_screens::SplitSpectrumDelay> {
+) -> Result<Option<crate::ionosphere_screens::SplitSpectrumDelay>> {
     let wavelength = cfg
         .input_options
         .wavelength
@@ -1552,7 +1555,9 @@ fn subtract_split_spectrum_ionosphere(
             wavelength,
         )
     })?;
-    dolphin_corrections::subtract_delay(displacement, delay.delay.view(), wavelength)?;
+    if let Some(delay) = &delay {
+        dolphin_corrections::subtract_delay(displacement, delay.delay.view(), wavelength)?;
+    }
     Ok(delay)
 }
 
