@@ -13,6 +13,8 @@
 //!   `C` is the fraction of a downslope movement the line of sight sees
 //!   (negative: downslope motion moves away from the sensor).
 
+use std::collections::HashMap;
+
 use ndarray::Array2;
 
 /// Ground step over which heights are differenced for slope (m): the GLO-30
@@ -210,40 +212,110 @@ fn fold_determinants(footprint: &Array2<Option<RadarFootprint>>) -> (Array2<f64>
     (det, scene_sign)
 }
 
-/// Passive shadow: per radar line, ordered by range, a look angle below the largest
-/// of any cell more than half a sample nearer.
-fn passive_shadow(footprint: &Array2<Option<RadarFootprint>>) -> Array2<bool> {
-    let (rows, cols) = footprint.dim();
-    let mut order: Vec<usize> = (0..rows * cols)
-        .filter(|&k| footprint[(k / cols, k % cols)].is_some())
-        .collect();
-    let key = |k: usize| {
-        footprint[(k / cols, k % cols)].map_or((0, 0.0), |f| (f.line.round() as i64, f.sample))
-    };
-    order.sort_by(|&a, &b| {
-        let (ka, kb) = (key(a), key(b));
-        ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
-    });
-    let mut passive = Array2::from_elem((rows, cols), false);
-    let mut current_line = i64::MIN;
-    let (mut max_look, mut max_sample) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for k in order {
-        let Some(f) = footprint[(k / cols, k % cols)] else {
-            continue;
-        };
-        let line = f.line.round() as i64;
-        if line != current_line {
-            current_line = line;
-            (max_look, max_sample) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        }
-        if f.look_angle < max_look && f.sample > max_sample + 0.5 {
-            passive[(k / cols, k % cols)] = true;
-        }
-        if f.look_angle > max_look {
-            (max_look, max_sample) = (f.look_angle, f.sample);
+/// The terrain along one integer radar line (a zero-Doppler profile), ordered by
+/// range: sample positions and the running maximum look angle up to each.
+#[derive(Default)]
+struct LineProfile {
+    samples: Vec<f64>,
+    horizon: Vec<f64>,
+}
+
+impl LineProfile {
+    /// Largest look angle of the profile strictly nearer than `sample`.
+    fn horizon_before(&self, sample: f64) -> f64 {
+        match self.samples.partition_point(|&s| s < sample) {
+            0 => f64::NEG_INFINITY,
+            n => self.horizon[n - 1],
         }
     }
-    passive
+}
+
+/// Points where the ground edge `a`-`b` crosses an integer radar line,
+/// interpolated linearly along the edge.
+fn line_crossings(a: RadarFootprint, b: RadarFootprint) -> impl Iterator<Item = RadarFootprint> {
+    let (low, high) = (a.line.min(b.line), a.line.max(b.line));
+    let span = b.line - a.line;
+    // A constant-line edge adds nothing: its cells on an integer line are added directly.
+    let crosses = span != 0.0 && span.is_finite();
+    (low.ceil() as i64..=high.floor() as i64)
+        .filter(move |_| crosses)
+        .map(move |line| {
+            let t = (line as f64 - a.line) / span;
+            RadarFootprint {
+                line: line as f64,
+                sample: a.sample + t * (b.sample - a.sample),
+                look_angle: a.look_angle + t * (b.look_angle - a.look_angle),
+            }
+        })
+}
+
+/// Zero-Doppler profiles at every integer radar line the footprint covers,
+/// traced through the ground grid: cells lying on a line, plus the crossings of
+/// each row and column edge with it.
+fn line_profiles(footprint: &Array2<Option<RadarFootprint>>) -> HashMap<i64, LineProfile> {
+    let (rows, cols) = footprint.dim();
+    let mut points: Vec<RadarFootprint> = footprint
+        .iter()
+        .flatten()
+        .filter(|f| f.line.fract() == 0.0)
+        .copied()
+        .collect();
+    for ((r, c), f) in footprint.indexed_iter() {
+        let Some(a) = *f else { continue };
+        let neighbours = [
+            (r + 1 < rows).then(|| (r + 1, c)),
+            (c + 1 < cols).then(|| (r, c + 1)),
+        ];
+        for b in neighbours
+            .into_iter()
+            .flatten()
+            .filter_map(|at| footprint[at])
+        {
+            points.extend(line_crossings(a, b));
+        }
+    }
+    points.sort_by(|a, b| {
+        a.line
+            .total_cmp(&b.line)
+            .then(a.sample.total_cmp(&b.sample))
+    });
+    let mut profiles: HashMap<i64, LineProfile> = HashMap::new();
+    for p in points {
+        let profile = profiles.entry(p.line as i64).or_default();
+        let running = profile
+            .horizon
+            .last()
+            .map_or(p.look_angle, |m| m.max(p.look_angle));
+        profile.samples.push(p.sample);
+        profile.horizon.push(running);
+    }
+    profiles
+}
+
+/// Passive shadow: a look angle below the largest of any terrain more than half
+/// a sample nearer on the same zero-Doppler profile. A cell between radar lines
+/// takes the two bracketing profiles' horizons, interpolated linearly in azimuth;
+/// with one of them missing (scene edge) it takes the other.
+fn passive_shadow(footprint: &Array2<Option<RadarFootprint>>) -> Array2<bool> {
+    let profiles = line_profiles(footprint);
+    let horizon =
+        |line: i64, sample: f64| profiles.get(&line).map(|p| p.horizon_before(sample - 0.5));
+    footprint.mapv(|f| {
+        let Some(f) = f else { return false };
+        let lower = f.line.floor();
+        let weight = f.line - lower;
+        let bracket = (
+            horizon(lower as i64, f.sample),
+            horizon(lower as i64 + 1, f.sample),
+        );
+        let blocking = match bracket {
+            (Some(near), _) if weight == 0.0 => near,
+            (Some(near), Some(far)) => (1.0 - weight) * near + weight * far,
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => f64::NEG_INFINITY,
+        };
+        f.look_angle < blocking
+    })
 }
 
 /// Area-projection layover/shadow mask and area normalization factor.
@@ -257,8 +329,8 @@ fn passive_shadow(footprint: &Array2<Option<RadarFootprint>>) -> Array2<bool> {
 ///   folds in range: it and every cell sharing a radar bin with a folded cell
 ///   are **layover**;
 /// - a cell facing away from the sensor (`n̂·ê ≤ 0`, active) or whose look
-///   angle is below that of a nearer cell on the same radar line (passive) is
-///   **shadow**.
+///   angle is below that of nearer terrain on the same zero-Doppler profile
+///   (passive) is **shadow**.
 pub fn area_projection(
     footprint: &Array2<Option<RadarFootprint>>,
     gradients: (&Array2<f64>, &Array2<f64>),
@@ -493,5 +565,159 @@ mod tests {
         // Ground just behind the ridge foot is passively shadowed.
         assert_ne!(out.mask[(row, 213)] & mask::SHADOW, 0);
         assert_eq!(out.mask[(row, 380)], mask::CLEAR);
+    }
+
+    /// Plane-wave scene on a north-up grid whose track is rotated by a
+    /// Sentinel-1-like heading, so ground cells land on fractional radar lines.
+    /// Height is a cross-track ridge (30° foreslope over 120 m, 70° back slope)
+    /// plus an along-track undulation (15 m amplitude, 280 m wavelength). The
+    /// undulation is constant along every zero-Doppler profile, so it casts no
+    /// shadow: the only true shadow is the ridge's, analytically
+    /// `x_top < x < x_top + H tan θ` across track.
+    struct RotatedRidge {
+        footprint: Array2<Option<RadarFootprint>>,
+        gradients: (Array2<f64>, Array2<f64>),
+        los: [Array2<f64>; 3],
+        /// Cross-track x (positive away from the sensor) and along-track y (m).
+        ground: Array2<(f64, f64)>,
+    }
+
+    const RIDGE_FOOT_M: f64 = 1000.0;
+    const RIDGE_TOP_M: f64 = 1120.0;
+    const RIDGE_THETA_DEG: f64 = 40.0;
+    const RIDGE_CELL_M: f64 = 5.0;
+    const RIDGE_HEADING_DEG: f64 = 12.0;
+    const RIDGE_SHAPE: (usize, usize) = (240, 400);
+    const RIDGE_AZIMUTH_M: f64 = 14.0;
+
+    /// Grid (east, north) of a cross-track, along-track point.
+    fn ridge_grid_position(x: f64, y: f64) -> (f64, f64) {
+        let heading = RIDGE_HEADING_DEG.to_radians();
+        (
+            x * heading.cos() + y * heading.sin(),
+            -x * heading.sin() + y * heading.cos(),
+        )
+    }
+
+    /// Whether the DEM holds the zero-Doppler profiles bracketing `(x, y)`
+    /// from `x_near` out to `x`: where a profile leaves the grid, the terrain
+    /// that would shadow a cell is missing and the truth is undefined.
+    fn ridge_profiles_on_grid(x_near: f64, x: f64, y: f64) -> bool {
+        let (rows, cols) = RIDGE_SHAPE;
+        let inside = |(east, north): (f64, f64)| {
+            (0.0..=(cols - 1) as f64 * RIDGE_CELL_M).contains(&east)
+                && (-((rows - 1) as f64) * RIDGE_CELL_M..=0.0).contains(&north)
+        };
+        [y - RIDGE_AZIMUTH_M, y + RIDGE_AZIMUTH_M]
+            .into_iter()
+            .flat_map(|y| [(x_near, y), (x, y)])
+            .all(|(x, y)| inside(ridge_grid_position(x, y)))
+    }
+
+    fn ridge_height() -> f64 {
+        (RIDGE_TOP_M - RIDGE_FOOT_M) * 30_f64.to_radians().tan()
+    }
+
+    fn ridge_profile(x: f64) -> f64 {
+        let rise = (x - RIDGE_FOOT_M) * 30_f64.to_radians().tan();
+        let fall = ridge_height() - (x - RIDGE_TOP_M) * 70_f64.to_radians().tan();
+        match x {
+            x if x < RIDGE_FOOT_M => 0.0,
+            x if x < RIDGE_TOP_M => rise,
+            _ => fall.max(0.0),
+        }
+    }
+
+    fn rotated_ridge() -> RotatedRidge {
+        let theta = RIDGE_THETA_DEG.to_radians();
+        let heading = RIDGE_HEADING_DEG.to_radians();
+        let ((rows, cols), dx, dy) = (RIDGE_SHAPE, RIDGE_CELL_M, -RIDGE_CELL_M);
+        let (range_m, azimuth_m) = (2.3, RIDGE_AZIMUTH_M);
+        let ground = |r: usize, c: usize| {
+            let (east, north) = (c as f64 * dx, r as f64 * dy);
+            (
+                east * heading.cos() - north * heading.sin(),
+                east * heading.sin() + north * heading.cos(),
+            )
+        };
+        let undulation = |y: f64| 15.0 * (std::f64::consts::TAU * y / 280.0).sin();
+        let heights = Array2::from_shape_fn((rows, cols), |(r, c)| {
+            let (x, y) = ground(r, c);
+            ridge_profile(x) + undulation(y)
+        });
+        let gradients = height_gradients(&heights, dx, dy);
+        let footprint = Array2::from_shape_fn((rows, cols), |(r, c)| {
+            let ((x, y), z) = (ground(r, c), heights[(r, c)]);
+            Some(RadarFootprint {
+                line: (y + 1500.0) / azimuth_m,
+                sample: (x * theta.sin() - z * theta.cos()) / range_m,
+                look_angle: (x * theta.cos() + z * theta.sin()) * 1e-6,
+            })
+        });
+        let los = [
+            Array2::from_elem((rows, cols), -theta.sin() * heading.cos()),
+            Array2::from_elem((rows, cols), theta.sin() * heading.sin()),
+            Array2::from_elem((rows, cols), theta.cos()),
+        ];
+        RotatedRidge {
+            footprint,
+            gradients,
+            los,
+            ground: Array2::from_shape_fn((rows, cols), |(r, c)| ground(r, c)),
+        }
+    }
+
+    /// Issue #292: the passive-shadow test must compare cells along true
+    /// zero-Doppler profiles. Grouping by rounded radar line mixes azimuths
+    /// half a line apart, so the undulation reads as scattered false shadow.
+    /// Contract: outside one-cell bands at the analytic shadow edges (and the
+    /// slope half-baseline around the ridge top, where the smoothed gradient
+    /// blurs the active test), and over cells whose bracketing profiles the DEM
+    /// holds back to the ridge, the shadow bit equals the analytic shadow
+    /// exactly: no false positives, no misses.
+    #[test]
+    fn passive_shadow_follows_true_azimuth_profiles() {
+        let scene = rotated_ridge();
+        let theta = RIDGE_THETA_DEG.to_radians();
+        let shadow_end = RIDGE_TOP_M + ridge_height() * theta.tan();
+        let out = area_projection(
+            &scene.footprint,
+            (&scene.gradients.0, &scene.gradients.1),
+            [&scene.los[0], &scene.los[1], &scene.los[2]],
+            RIDGE_CELL_M,
+            -RIDGE_CELL_M,
+            RadarSpacing {
+                range_m: 2.3,
+                azimuth_ground_m: 14.0,
+                bin_ground_m: 30.0,
+            },
+        );
+        let near_edge = |x: f64| {
+            (x - RIDGE_TOP_M).abs() < 0.5 * SLOPE_BASELINE_M
+                || (x - shadow_end).abs() < RIDGE_CELL_M
+        };
+        let x_near = |x: f64| x.min(RIDGE_TOP_M) - SLOPE_BASELINE_M;
+        let (mut false_positives, mut misses) = (0usize, 0usize);
+        let (mut scored, mut shadowed) = (0usize, 0usize);
+        for (at, &(x, y)) in scene.ground.indexed_iter() {
+            if near_edge(x) || !ridge_profiles_on_grid(x_near(x), x, y) {
+                continue;
+            }
+            let truth = x > RIDGE_TOP_M && x < shadow_end;
+            scored += 1;
+            shadowed += usize::from(truth);
+            let flagged = out.mask[at] & mask::SHADOW != 0;
+            false_positives += usize::from(flagged && !truth);
+            misses += usize::from(truth && !flagged);
+        }
+        assert!(
+            scored > 80_000 && shadowed > 1_000,
+            "{scored} scored, {shadowed} shadowed"
+        );
+        assert_eq!(
+            (false_positives, misses),
+            (0, 0),
+            "false positives / misses over {scored} cells"
+        );
     }
 }

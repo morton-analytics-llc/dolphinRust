@@ -7,6 +7,17 @@ All notable changes to dolphinRust are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **The area-projection mask's passive shadow follows true zero-Doppler profiles** (issue #292).
+  `dolphin_l1::terrain::passive_shadow` grouped ground cells by *rounded* radar line, so cells
+  up to a line apart in azimuth were compared as if on one profile, and ordinary along-track
+  relief read as scattered single-cell shadow (eo#1037: 7% / 22% of cells on real Lolo bursts
+  against 0.02% / 0.2% for the profile mask). It now traces the profile at every integer radar
+  line through the ground grid (cells on the line plus row/column edge crossings, interpolated
+  linearly), keeps the running maximum look angle along range, and tests each cell against
+  the two bracketing profiles' horizons interpolated linearly in azimuth. On a rotated-heading
+  ridge plus 15 m along-track undulation, false shadow drops from 9406 of 86271 scored cells
+  to 0 with no misses (`passive_shadow_follows_true_azimuth_profiles`). Only
+  `layover_shadow_mask_area` changes; the production profile mask is untouched.
 - **Sentinel-1 TOPS geolocation applies the Doppler range shift and the azimuth FM-rate mismatch
   in ETAD's sign** (issue #313). `TimingCorrections::at` returned `slant_range = +doppler + tropo`
   and `azimuth_time = −(bistatic + fm)`, the signs of COMPASS's correction LUTs. Both fields are
