@@ -20,8 +20,11 @@
 //!      region-adjacency graph — optimal on the acyclic region backbone, and the
 //!      strongest seams win on the rare cyclic inconsistency.
 //!
-//! Regions in disconnected coherent groups (separated by low-coherence moats)
-//! seed independently, mirroring SNAPHU's independent per-component offsets.
+//! Seam reliability is *net* agreement — votes for the consensus offset minus
+//! votes against it — so a split seam cannot outrank a shorter unanimous one.
+//! Regions no seam reaches (cut off by low-coherence moats) are tied to their
+//! own tile's largest region at difference 0, below every voted seam, so they
+//! keep the gauge their tile solve integrated them with instead of offset 0.
 //! Verified seam-robust across tile counts 2..=8 (odd and even) in
 //! `examples/seam_sweep.rs` and the tiling contract.
 
@@ -263,7 +266,7 @@ fn neighbors(i: usize, j: usize, rows: usize, cols: usize) -> impl Iterator<Item
 }
 
 /// One reliable inter-region adjacency: the canonical region pair, the
-/// consensus integer offset `o[lo] - o[hi]`, and its accumulated reliability.
+/// consensus integer offset `o[lo] - o[hi]`, and its net reliability.
 struct Seam {
     lo: u32,
     hi: u32,
@@ -280,8 +283,27 @@ fn reconcile(
     reg: &Regions,
     tiles: &[Tile],
 ) -> Vec<i64> {
-    let seams = collect_seams(psi, corr, own, &reg.label, tiles);
+    let mut seams = collect_seams(psi, corr, own, &reg.label, tiles);
+    seams.extend(tile_gauge_seams(own.n_tiles, reg));
     spanning_offsets(reg.sizes.len(), &seams)
+}
+
+/// Fallback links tying every region to its tile's anchor (largest) region
+/// with difference 0 — one tile solve integrates its regions consistently —
+/// at a weight below any voted seam, so they only join trees no seam reaches.
+/// A region with no seam link thus follows its tile instead of rooting at 0.
+fn tile_gauge_seams(n_tiles: usize, reg: &Regions) -> Vec<Seam> {
+    let anchors = tile_anchors(n_tiles, reg);
+    (1..reg.sizes.len() as u32)
+        .map(|region| (region, anchors[reg.tile_of[region as usize] as usize]))
+        .filter(|&(region, anchor)| region != anchor)
+        .map(|(region, anchor)| Seam {
+            lo: region.min(anchor),
+            hi: region.max(anchor),
+            diff: 0,
+            weight: f64::NEG_INFINITY,
+        })
+        .collect()
 }
 
 /// Per-region-pair vote tally: `votes[(lo, hi)][d]` = coherence weight backing
@@ -290,7 +312,8 @@ type Votes = std::collections::HashMap<(u32, u32), std::collections::HashMap<i64
 
 /// Tally, per adjacent region pair, the coherence-weighted vote for the integer
 /// offset that reconciles the two tiles' values across the seam, then reduce each
-/// pair to its consensus difference and total reliability.
+/// pair to its consensus difference and net reliability (votes for it minus
+/// votes against it).
 fn collect_seams(
     psi: &Array2<f64>,
     corr: ArrayView2<f32>,
@@ -346,15 +369,18 @@ fn collect_seams(
     votes
         .into_iter()
         .map(|((lo, hi), tally)| {
-            let (diff, _) = tally
+            let (diff, support) = tally
                 .iter()
                 .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(a.0)))
                 .unwrap();
+            // Net agreement: votes against the chosen offset count against the
+            // seam, so a split seam cannot outrank a shorter unanimous one.
+            let total: f64 = tally.values().sum();
             Seam {
                 lo,
                 hi,
                 diff: *diff,
-                weight: tally.values().sum(),
+                weight: 2.0 * support - total,
             }
         })
         .collect()
@@ -369,8 +395,9 @@ fn wrap_to_pi(x: f64) -> f64 {
 /// from each tree root (offset 0). Returns `offset[region]`, index 0 unused.
 fn spanning_offsets(n_regions: usize, seams: &[Seam]) -> Vec<i64> {
     let mut order: Vec<usize> = (0..seams.len()).collect();
-    // `(lo, hi)` is unique per seam (one `Seam` per `votes` key), so weight
-    // then endpoints is already a total order.
+    // `(lo, hi)` is unique among voted seams (one per `votes` key) and among
+    // tile-gauge seams (one per region), and only gauge seams weigh -inf, so
+    // weight then endpoints is already a total order.
     order.sort_by(|&a, &b| {
         seams[b]
             .weight
@@ -479,17 +506,26 @@ fn compose(own: &Ownership, reg: &Regions, offset: &[i64]) -> Array2<f64> {
 /// Each tile's representative offset: that of its largest reliable region (0 if
 /// the tile has none), so masked pixels stay continuous with their tile.
 fn tile_offsets(n_tiles: usize, reg: &Regions, offset: &[i64]) -> Vec<i64> {
+    tile_anchors(n_tiles, reg)
+        .into_iter()
+        .map(|anchor| offset[anchor as usize])
+        .collect()
+}
+
+/// Each tile's anchor: its largest reliable region, the lowest label on a size
+/// tie (`0` if the tile has none).
+fn tile_anchors(n_tiles: usize, reg: &Regions) -> Vec<u32> {
     let mut best = vec![0usize; n_tiles]; // largest region size seen per tile
-    let mut off = vec![0i64; n_tiles];
-    let regions = reg.sizes.iter().zip(&reg.tile_of).zip(offset).skip(1);
-    for ((&size, &tile), &o) in regions {
+    let mut anchor = vec![0u32; n_tiles];
+    let regions = reg.sizes.iter().zip(&reg.tile_of).enumerate().skip(1);
+    for (region, (&size, &tile)) in regions {
         let t = tile as usize;
         if size > best[t] {
             best[t] = size;
-            off[t] = o;
+            anchor[t] = region as u32;
         }
     }
-    off
+    anchor
 }
 
 #[cfg(test)]
@@ -600,7 +636,7 @@ mod tests {
             seams[0].diff, 0,
             "tied vote {{0: 1.0, 1: 1.0}} must deterministically pick diff 0"
         );
-        assert_eq!(seams[0].weight, 2.0);
+        assert_eq!(seams[0].weight, 0.0, "a tied seam has no net agreement");
     }
 
     #[test]
@@ -650,6 +686,89 @@ mod tests {
             spanning_offsets(4, &seams),
             spanning_offsets(4, &reversed),
             "equal-reliability seam cycles must not depend on HashMap iteration order"
+        );
+    }
+
+    #[test]
+    fn split_seam_does_not_outrank_unanimous_seams() {
+        // Region 1 (row 0) meets region 2 (rows 1.., cols < 80) over 80 pixel
+        // pairs split 42 for diff 1 against 38 for diff 0; region 3 (rows 1..,
+        // cols >= 80) meets both unanimously for diff 0 over 30 pairs each.
+        // Net agreement leaves the 42–38 seam at 4, so the unanimous path sets
+        // all three offsets equal; counting every vote let the split seam win
+        // and put region 2 a cycle off.
+        let (rows, cols) = (31, 110);
+        let label = Array2::from_shape_fn((rows, cols), |(row, col)| match (row, col) {
+            (0, _) => 1u32,
+            (_, col) if col < 80 => 2,
+            _ => 3,
+        });
+        let val = Array2::from_shape_fn(
+            (rows, cols),
+            |(row, col)| {
+                if row == 1 && col < 42 {
+                    TAU
+                } else {
+                    0.0
+                }
+            },
+        );
+        let own = Ownership {
+            owner: Array2::<u32>::zeros((rows, cols)),
+            val,
+            n_tiles: 1,
+        };
+        let psi = Array2::<f64>::zeros((rows, cols));
+        let corr = Array2::<f32>::from_elem((rows, cols), 1.0);
+
+        let seams = collect_seams(&psi, corr.view(), &own, &label, &[]);
+        let split = seams.iter().find(|s| (s.lo, s.hi) == (1, 2)).unwrap();
+        assert_eq!(split.diff, 1);
+        assert_eq!(split.weight, 4.0, "42–38 seam must weigh its net agreement");
+
+        let offsets = spanning_offsets(4, &seams);
+        assert_eq!(
+            (offsets[1], offsets[2], offsets[3]),
+            (0, 0, 0),
+            "split seam outranked the unanimous seams: {offsets:?}"
+        );
+    }
+
+    #[test]
+    fn region_without_seam_link_follows_its_shifted_tile() {
+        // Tile 1 carries a +3-cycle gauge. Its region 2 is reconciled across
+        // the seam to tile 0; region 3, cut off by a masked column, has no seam
+        // link and must take tile 1's correction too, not the default 0.
+        let truth = Array2::<f64>::zeros((2, 5));
+        let gauge = 3.0;
+        let tiles = vec![
+            Tile {
+                win_r: (0, 2),
+                win_c: (0, 3),
+                core_r: (0, 2),
+                core_c: (0, 2),
+                unwrapped: Array2::zeros((2, 3)),
+            },
+            Tile {
+                win_r: (0, 2),
+                win_c: (1, 5),
+                core_r: (0, 2),
+                core_c: (2, 5),
+                unwrapped: Array2::from_elem((2, 4), gauge * TAU),
+            },
+        ];
+        let own = Ownership::build(2, 5, &tiles);
+        let reliable = Array2::from_shape_fn((2, 5), |(_, col)| col != 3);
+        let regions = segment_regions(&reliable, &own);
+        assert_eq!(regions.sizes.len(), 4, "expected three reliable regions");
+        let corr = Array2::<f32>::from_elem((2, 5), 1.0);
+
+        let offsets = reconcile(&truth, corr.view(), &own, &regions, &tiles);
+        let output = compose(&own, &regions, &offsets);
+
+        assert!(
+            output.iter().all(|v| v.abs() < 1e-12),
+            "unlinked region kept the tile gauge: {output:?}"
         );
     }
 }
