@@ -219,6 +219,102 @@ pub fn rdr2geo(
     secant(theta, theta + 1e-4, &height)
 }
 
+/// Range convergence of ISCE3's `topo` (m).
+const TOPO_THRESHOLD: f64 = 1e-8;
+/// ISCE3 `topo`: iterations, then iterations that average with the last.
+const TOPO_ITERATIONS: usize = 25;
+const TOPO_EXTRA_ITERATIONS: usize = 10;
+
+/// The ground points one zero-Doppler line images at `ranges` (increasing),
+/// right looking: ISCE3 `Topo` for a line. Each solve starts from the height
+/// of the point before it, or from `reference` after one that did not
+/// converge, which decides the surface found where terrain lays over.
+pub fn topo_row(
+    platform: &PlatformState,
+    ranges: &[f64],
+    height: impl Fn(f64, f64) -> f64,
+    reference: f64,
+) -> Result<Vec<GroundPoint>> {
+    let mut start = reference;
+    ranges
+        .iter()
+        .map(|&range| {
+            let (point, converged) = topo_point(platform, range, &height, start);
+            start = if converged { point.height } else { reference };
+            if point.ecef.iter().all(|v| v.is_finite()) {
+                Ok(point)
+            } else {
+                Err(L1Error::Geometry(format!(
+                    "slant range {range:.1} m does not reach the ground"
+                )))
+            }
+        })
+        .collect()
+}
+
+/// ISCE3 `geometry::detail::rdr2geo` at zero Doppler: the target height above
+/// the sphere through the sub-satellite point is iterated until the point on
+/// the surface lies at `range`.
+fn topo_point(
+    platform: &PlatformState,
+    range: f64,
+    height: &impl Fn(f64, f64) -> f64,
+    start: f64,
+) -> (GroundPoint, bool) {
+    let nadir = scale(unit(platform.position), -1.0);
+    let cross_track = unit(cross(nadir, platform.velocity));
+    let along_track = unit(cross(cross_track, nadir));
+    let heading = unit(platform.velocity);
+    let (n_dot_v, v_dot_t) = (dot(nadir, heading), dot(heading, along_track));
+    let distance = norm(platform.position);
+    let semi_minor = WGS84_A * (1.0 - WGS84_E2).sqrt();
+    let eta = 1.0
+        / norm([
+            platform.position[0] / WGS84_A,
+            platform.position[1] / WGS84_A,
+            platform.position[2] / semi_minor,
+        ]);
+    let radius = eta * distance;
+    let locate = |h: f64| {
+        let b = radius + h;
+        let cos_t = 0.5 * (distance / range + range / distance - (b / distance) * (b / range));
+        let sin_t = (1.0 - cos_t * cos_t).sqrt();
+        let gamma = range * cos_t;
+        let alpha = -gamma * n_dot_v / v_dot_t;
+        let beta = ((range * sin_t).powi(2) - alpha * alpha).sqrt();
+        let ecef: Vec3 = std::array::from_fn(|k| {
+            platform.position[k] + alpha * along_track[k] + beta * cross_track[k] + gamma * nadir[k]
+        });
+        let (lat, lon, height) = ecef_to_llh(ecef);
+        GroundPoint {
+            lat,
+            lon,
+            height,
+            ecef,
+            look_angle: cos_t.acos(),
+        }
+    };
+    let mut h = start;
+    let mut previous = [0.0; 3];
+    let mut converged = false;
+    for i in 0..TOPO_ITERATIONS + TOPO_EXTRA_ITERATIONS {
+        let point = locate(h);
+        let surface = height(point.lon.to_degrees(), point.lat.to_degrees());
+        let mut ecef = llh_to_ecef(point.lat, point.lon, surface);
+        h = norm(ecef) - radius;
+        if (range - norm(sub(platform.position, ecef))).abs() < TOPO_THRESHOLD {
+            converged = true;
+            break;
+        }
+        if i > TOPO_ITERATIONS {
+            ecef = std::array::from_fn(|k| 0.5 * (previous[k] + ecef[k]));
+            h = norm(ecef) - radius;
+        }
+        previous = ecef;
+    }
+    (locate(h), converged)
+}
+
 fn scale(a: Vec3, k: f64) -> Vec3 {
     [a[0] * k, a[1] * k, a[2] * k]
 }

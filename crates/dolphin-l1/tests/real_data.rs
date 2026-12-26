@@ -361,20 +361,13 @@ fn phase4_deramp_centres_azimuth_spectrum() {
     .unwrap();
     let carrier = TopsCarrier::new(&burst, &orbit).unwrap();
     let deramped = DerampedBurst::read(&burst, &carrier).unwrap();
-    let raw = burst
-        .read_window(
-            deramped.row0,
-            deramped.col0,
-            deramped.samples.nrows(),
-            deramped.samples.ncols(),
-        )
-        .unwrap();
-    let cols = 12_000 - deramped.col0..12_512 - deramped.col0;
+    let raw = burst.read_all().unwrap();
+    let cols = 12_000..12_512;
     let range = burst.starting_range() + 12_256.0 * burst.range_pixel_spacing();
     let geometric = burst.doppler().unwrap().eval_range(range);
     let dt = burst.azimuth_time_interval;
     let (mut worst, mut raw_min, mut raw_max) = (0.0_f64, f64::INFINITY, f64::NEG_INFINITY);
-    for start in (0..deramped.samples.nrows() - 65).step_by(64) {
+    for start in (burst.first_valid_line..burst.last_valid_line - 65).step_by(64) {
         let rows = start..start + 64;
         let f = lag_one_doppler(deramped.samples.view(), rows.clone(), cols.clone(), dt);
         let f_raw = lag_one_doppler(raw.view(), rows, cols.clone(), dt);

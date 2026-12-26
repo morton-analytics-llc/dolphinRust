@@ -26,7 +26,7 @@
 //!   255 are NaN, so the phase-linking path treats them as invalid.
 
 use chrono::{DateTime, Utc};
-use dolphin_corrections::solid_earth_tide::{tide_bodies, tide_displacement_enu_at, BodyPosition};
+use dolphin_corrections::solid_earth_tide::{tide_bodies, tide_displacement_enu_at, TideBodies};
 use ndarray::{Array2, Array3};
 use num_complex::Complex32;
 use rayon::prelude::*;
@@ -35,13 +35,11 @@ use crate::dem::Dem;
 use crate::error::{L1Error, Result};
 use crate::geometry::{dot, enu_basis, geo2rdr, llh_to_ecef, norm, sub};
 use crate::grid::{GeoGrid, Projection};
-use crate::interp::{SincKernel, SINC_BEFORE, SINC_TAPS};
+use crate::interp::{SincKernel, CHIP_HALF, SINC_TAPS};
 use crate::nisar_tec::TecCorrections;
 use crate::orbit::Orbit;
 use crate::rslc::{Rslc, RslcBand};
 
-/// ISCE3 `SINC_HALF`: the chip half-width used for the sub-swath check.
-const CHIP_HALF: i64 = 4;
 /// Mask value where nothing was geocoded.
 pub const MASK_FILL: u8 = 255;
 /// Lines and samples a [`images_grid`] footprint is grown by on each side:
@@ -91,7 +89,7 @@ struct Locator<'a> {
     band: &'a RslcBand,
     dem: &'a Dem,
     tec: Option<&'a TecCorrections>,
-    tide: [(BodyPosition, f64); 2],
+    tide: TideBodies,
     t_mid: f64,
     offset: RadarOffset,
 }
@@ -158,8 +156,9 @@ impl<'a> Locator<'a> {
     fn mask(&self, at: &Located) -> u8 {
         let (line, sample) = (at.line.floor() as i64, at.sample.floor() as i64);
         let centre = self.band.subswath(line, sample);
-        let corners_valid = [-CHIP_HALF, CHIP_HALF].iter().all(|&dl| {
-            [-CHIP_HALF, CHIP_HALF]
+        let half = CHIP_HALF as i64;
+        let corners_valid = [-half, half].iter().all(|&dl| {
+            [-half, half]
                 .iter()
                 .all(|&ds| self.band.subswath(line + dl, sample + ds) != 0)
         });
@@ -199,37 +198,6 @@ fn radar_window(extent: [f64; 4], rslc: &Rslc, band: &RslcBand) -> Option<[usize
     let (row0, rows) = clip(l0, l1, rslc.lines)?;
     let (col0, cols) = clip(s0, s1, band.samples)?;
     Some([row0, col0, rows, cols])
-}
-
-/// Demodulate, interpolate and remodulate one pixel from `data` (the RSLC
-/// window starting at `row0`, `col0`).
-fn sample_pixel(
-    data: &Array2<Complex32>,
-    (row0, col0): (usize, usize),
-    at: &Located,
-    doppler_step: f64,
-    kernel: &SincKernel,
-) -> Option<Complex32> {
-    let row = at.line - row0 as f64;
-    let col = at.sample - col0 as f64;
-    let (r_int, c_int) = (row.floor(), col.floor());
-    let (rows, cols) = data.dim();
-    let half = SINC_BEFORE as f64;
-    if r_int < half
-        || c_int < half
-        || r_int + (SINC_TAPS - SINC_BEFORE) as f64 > rows as f64
-        || c_int + (SINC_TAPS - SINC_BEFORE) as f64 > cols as f64
-    {
-        return None;
-    }
-    let (r0, c0) = (r_int as usize - SINC_BEFORE, c_int as usize - SINC_BEFORE);
-    let chip: [[Complex32; SINC_TAPS]; SINC_TAPS] = std::array::from_fn(|i| {
-        let demod = Complex32::from_polar(1.0, (-doppler_step * (i as f64 - half)) as f32);
-        std::array::from_fn(|j| data[[r0 + i, c0 + j]] * demod)
-    });
-    let (fr, fc) = (row - r_int, col - c_int);
-    let value = kernel.interpolate_chip(&chip, fr, fc);
-    Some(value * Complex32::from_polar(1.0, (doppler_step * fr) as f32))
 }
 
 fn wrap(phase: f64) -> f32 {
@@ -330,7 +298,12 @@ pub fn geocode_band(
                         let step = std::f64::consts::TAU
                             * band.doppler.eval(time, range)
                             * rslc.line_spacing;
-                        let value = sample_pixel(&data, (row0, col0), at, step, &kernel)?;
+                        let value = kernel.interpolate(
+                            data.view(),
+                            at.line - row0 as f64,
+                            at.sample - col0 as f64,
+                            step,
+                        )?;
                         Some(value * Complex32::from_polar(1.0, wrap(k * at.geometric_range)))
                     })
                     .map(|v| v.unwrap_or(nan))

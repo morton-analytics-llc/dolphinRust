@@ -9,6 +9,8 @@
 
 pub mod cdse;
 mod cf_grid;
+pub mod correction_grid;
+pub mod covariance;
 pub mod cslc_h5;
 pub mod dem;
 pub mod earthdata;

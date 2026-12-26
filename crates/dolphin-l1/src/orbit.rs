@@ -87,7 +87,9 @@ impl Orbit {
         Ok(orbit)
     }
 
-    /// Position, velocity and acceleration at `t` seconds since the epoch.
+    /// Position, velocity and acceleration at `t` seconds since the epoch, by
+    /// ISCE3's Hermite interpolation of four state vectors
+    /// (`interpolateOrbitHermite`).
     pub fn state(&self, t: f64) -> Result<PlatformState> {
         let last = self.times.len() - 1;
         if t < self.times[0] || t > self.times[last] {
@@ -96,46 +98,43 @@ impl Orbit {
                 self.times[0], self.times[last]
             )));
         }
-        let i = self.times.partition_point(|&x| x <= t).clamp(1, last) - 1;
-        let h = self.times[i + 1] - self.times[i];
-        let s = (t - self.times[i]) / h;
-        let (p0, p1) = (self.positions[i], self.positions[i + 1]);
-        let (v0, v1) = (self.velocities[i], self.velocities[i + 1]);
-        let basis = |b: [f64; 4], scale: f64| -> Vec3 {
-            std::array::from_fn(|k| {
-                (b[0] * p0[k] + b[1] * h * v0[k] + b[2] * p1[k] + b[3] * h * v1[k]) / scale
-            })
+        // Four vectors, two on each side where the span allows.
+        let first = self
+            .times
+            .partition_point(|&x| x <= t)
+            .saturating_sub(2)
+            .min(last - 3);
+        let nodes = &self.times[first..first + 4];
+        let mut state = PlatformState {
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            acceleration: [0.0; 3],
         };
-        let (s2, s3) = (s * s, s * s * s);
-        Ok(PlatformState {
-            position: basis(
-                [
-                    2.0 * s3 - 3.0 * s2 + 1.0,
-                    s3 - 2.0 * s2 + s,
-                    -2.0 * s3 + 3.0 * s2,
-                    s3 - s2,
-                ],
-                1.0,
-            ),
-            velocity: basis(
-                [
-                    6.0 * s2 - 6.0 * s,
-                    3.0 * s2 - 4.0 * s + 1.0,
-                    -6.0 * s2 + 6.0 * s,
-                    3.0 * s2 - 2.0 * s,
-                ],
-                h,
-            ),
-            acceleration: basis(
-                [
-                    12.0 * s - 6.0,
-                    6.0 * s - 4.0,
-                    -12.0 * s + 6.0,
-                    6.0 * s - 2.0,
-                ],
-                h * h,
-            ),
-        })
+        for i in 0..4 {
+            // Lagrange basis of node `i` and its derivatives, built up one
+            // factor at a time; `slope` is its derivative at the node.
+            let (mut l, mut dl, mut ddl, mut slope) = (1.0, 0.0, 0.0, 0.0);
+            for j in (0..4).filter(|&j| j != i) {
+                let width = 1.0 / (nodes[i] - nodes[j]);
+                let factor = (t - nodes[j]) * width;
+                ddl = ddl * factor + 2.0 * dl * width;
+                dl = dl * factor + l * width;
+                l *= factor;
+                slope += width;
+            }
+            let (h, dh, ddh) = (l * l, 2.0 * l * dl, 2.0 * (dl * dl + l * ddl));
+            let from_node = t - nodes[i];
+            let f = 1.0 - 2.0 * slope * from_node;
+            let (p, v) = (self.positions[first + i], self.velocities[first + i]);
+            for k in 0..3 {
+                let value = p[k] * f + v[k] * from_node;
+                let rate = v[k] - 2.0 * slope * p[k];
+                state.position[k] += h * value;
+                state.velocity[k] += dh * value + h * rate;
+                state.acceleration[k] += ddh * value + 2.0 * dh * rate;
+            }
+        }
+        Ok(state)
     }
 
     /// Seconds since this orbit's epoch for an absolute time.
@@ -197,8 +196,8 @@ mod tests {
     use super::*;
 
     /// A circular orbit sampled every 10 s: Hermite interpolation midway
-    /// between vectors must reproduce position to < 1 mm, velocity to
-    /// < 0.1 mm/s and acceleration to < 0.1 % of ω²r.
+    /// between vectors must reproduce position to < 1 µm, velocity to
+    /// < 1 µm/s and acceleration to < 1 µm/s².
     #[test]
     fn hermite_reproduces_circular_orbit() {
         let r = 7.07e6;
@@ -223,9 +222,9 @@ mod tests {
         let state = orbit.state(t).unwrap();
         let (p, v, a) = truth(t);
         let err = |x: Vec3, y: Vec3| (0..3).map(|k| (x[k] - y[k]).powi(2)).sum::<f64>().sqrt();
-        assert!(err(state.position, p) < 1e-3, "{}", err(state.position, p));
-        assert!(err(state.velocity, v) < 1e-4, "{}", err(state.velocity, v));
-        assert!(err(state.acceleration, a) < 1e-3 * r * omega * omega);
+        assert!(err(state.position, p) < 1e-6, "{}", err(state.position, p));
+        assert!(err(state.velocity, v) < 1e-6, "{}", err(state.velocity, v));
+        assert!(err(state.acceleration, a) < 1e-6);
         assert!(orbit.state(200.0).is_err());
     }
 

@@ -230,6 +230,16 @@ impl S1Burst {
         SPEED_OF_LIGHT / (2.0 * self.range_sampling_rate)
     }
 
+    /// Whether fractional `line`, `sample` lie in the valid window. COMPASS
+    /// slices the radar grid as `[first_valid_line:last_valid_line]`, which
+    /// leaves the last valid line and sample out (`s1_geocode_slc.py`), and
+    /// ISCE3's `RadarGridParameters::contains` allows half a pixel around it.
+    pub fn images(&self, line: f64, sample: f64) -> bool {
+        (self.first_valid_line as f64 - 0.5..=self.last_valid_line as f64 - 0.5).contains(&line)
+            && (self.first_valid_sample as f64 - 0.5..=self.last_valid_sample as f64 - 0.5)
+                .contains(&sample)
+    }
+
     /// Slant range of the first sample (m).
     pub fn starting_range(&self) -> f64 {
         self.slant_range_time * SPEED_OF_LIGHT / 2.0
