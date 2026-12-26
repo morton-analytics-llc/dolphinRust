@@ -25,6 +25,16 @@ neighbor mask consumed by dolphin-phaselink covariance estimation.
   Kish's ENL `(Σw)²/Σw²` (= the neighbor count for 0/1 weights). Consumed by
   `dolphin_phaselink::covariance::estimate_stack_covariance_weighted`; not a `ShpMethod` and not
   wired into the fused/GPU/source-replay engine, which carry boolean support.
+- **Spatial phase coherence (`spatial_coherence.rs`, research layer, issue #269):** Heimpel,
+  Hajnsek & Frey (arXiv:2611.20125). Corrected SPC `Q = (N|Σū_p u_q|²/N² − 1)/(N − 1)` over unit
+  phasors (Eqs. 3–4; = mean cosine of interferometric phase differences, Eq. 5). NSPC: mean `√Q⁺`
+  over valid direct neighbors, `0` if none (Eq. 14). PCI ring: the 24 nearest offsets with
+  `|ρ_az(a)ρ_rg(r)| < ρ_min` in `‖d‖²_b = (d₁/b₁)² + (d₂/b₂)²`, `b = half + ½` (half the side
+  lengths), ties cut in point-symmetric pairs; caller supplies the predicted lag correlations.
+  `η̃` = ring mean `√Q⁺` (`NaN` without estimate); PCI `η` = mean of finite `η̃` over `5×5`.
+  ANS: `τ = 1 − clamp((η − η₀)/(1 − η₀), 0, 1)(1 − τ_min)` (`NaN` PCI → `τ = 1`); scaled window =
+  eligible pixels in the inscribed ellipse with `‖d‖_b ≤ τ` plus the `n_min` nearest (ties kept).
+  Not a `ShpMethod`; no mask threshold `h` or `η₀` calibration (both are per-sensor simulations).
 
 ## Contracts
 - Validate the mask against analytic distributions (known SHP / non-SHP pairs), with
@@ -35,3 +45,6 @@ neighbor mask consumed by dolphin-phaselink covariance estimation.
   coherence model `(1 − η∞)ζ^|i−j| + η∞`).
 - `tests/gaussian_contract.rs`: closed-form window and ENL (1e-15 / 1e-12); weighted coherence
   equals the unmasked / boolean-masked direct kernel for 0/1 weights and `−4a` on a `±1` pattern.
+- `tests/spatial_coherence_contract.rs`: closed-form SPC (`1`, `1/3`, `−1/3`, Eq. 5 identity),
+  NSPC/PCI by neighbor and ring-parity counts, ring tie cut, Eq. 17 scale and `n_min` support
+  from lattice-point counts (1e-12 / exact).
