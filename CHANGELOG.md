@@ -73,6 +73,15 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **Spatial phase coherence and adaptive neighborhood sizing kernels, a research layer** (issue
+  #269; Heimpel, Hajnsek & Frey, arXiv:2611.20125). `spatial_coherence` in `dolphin-shp` gives
+  the corrected spatial phase coherence `Q = (N·S − 1)/(N − 1)` of two pixels' unit-phasor series,
+  the neighborhood SPC mask statistic over the direct neighbors (Eq. 14), the phase coherence
+  indicator from a 24-pixel ring beyond the speckle correlation length averaged over `5×5`
+  (Eq. 15), and the PCI-scaled search window `τ = 1 − η′(1 − τ_min)` with its `n_min`-nearest
+  support (Eqs. 16–17). Library kernels only: no `ShpMethod`, no config field, and the
+  per-sensor mask threshold and null quantile are left to the caller. Pinned by closed-form SPC,
+  neighbor-count, ring-parity and lattice-point fixtures (`spatial_coherence_contract.rs`).
 - **Earthquake step dates from the USGS ComCat catalog, a research layer** (issue #268;
   LiCSBAS v1.16/v1.17 earthquake offsets). `earthquake_steps` in `dolphin-timeseries` builds the
   FDSN event query URL for an AOI bounding box and acquisition window, parses ComCat's GeoJSON,
