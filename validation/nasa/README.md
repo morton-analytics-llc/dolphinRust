@@ -171,10 +171,15 @@ The two 30 m grids are 10 m apart in x. Our run also fits the DEM error.
 ## Sentinel-1 rates against GNSS
 
 `ground_rates.py` applies the station and pair rules JPL validates DISP-S1 with.
-On the same strip six pairs of four stations pass (100% within 5 mm/yr, median
-0.6). **This is weak evidence**: JPL calls fewer than 20 pairs sparse, and these
-four stations lie together and move alike. The two stations with a different rate
-fail JPL's 10 mm scatter limit. Relative to HSMN, along the line of sight, mm/yr:
+Western Houston, burst T034-071054-IW2, 25 × 14 km, the same 91 dates, settings
+fixed before the run: **45 pairs of ten stations, 80% within 5 mm/yr (JPL asks for
+more than 68.3%), median 1.2 mm/yr**. The stations' own rates run from −12.4 to
++6.2 mm/yr. The nine pairs beyond 5 mm/yr are the nine that include ADKS, which
+rises 6 mm/yr where the radar and the stations around it do not.
+
+The first strip, further east, cannot settle it: its four usable stations lie
+together and move alike (six pairs, all within 5 mm/yr). Its other two fail JPL's
+10 mm scatter limit. Relative to HSMN, along the line of sight, mm/yr:
 
 | Station | GNSS | Published DISP-S1 | Ours |
 |---|---|---|---|
@@ -184,9 +189,8 @@ fail JPL's 10 mm scatter limit. Relative to HSMN, along the line of sight, mm/yr
 | CSTE | 0.0 | −1.9 | −1.7 |
 | SPBH | −0.5 | −2.1 | −1.9 |
 
-At TSFT 126 coherent pixels within about 200 m do not show the station's movement.
-The gap at NETP is unexplained; NASA's product has it too. A ground-truth verdict needs more
-stations with different rates than this strip holds.
+At TSFT 126 coherent pixels within about 200 m do not show the station's movement. The gap at
+NETP is unexplained; NASA's product has it too.
 
 ## Heights against lidar
 
