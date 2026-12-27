@@ -26,7 +26,7 @@
   "min_dates": 44,
   "wavelength_m": 0.05546576,
   "production_config": {
-    "comment": "eo crates/gp-dolphin/src/lib.rs displacement config for Sentinel-1: strides 3x6, ministack 15, half window 6x12 (OPERA DISP-S1), rect SHP, PS on at amplitude dispersion 0.25, network bandwidth 2, phase-bias correction off. Reference selection and loop-error masking run at dolphinRust's defaults, which follow dolphin (dolphin v0.42 timeseries.py:select_reference_point; no loop-error masking). Loop-error masking is a dolphinRust-only step measured by the loop_closure_qc_on arm: on the Lolo Creek fixture it raised the cycle-step fraction from 0.451 to 0.546, so it is off by default.",
+    "comment": "eo crates/gp-dolphin/src/lib.rs displacement config for Sentinel-1: strides 3x6, ministack 15, half window 6x12 (OPERA DISP-S1), rect SHP, PS on at amplitude dispersion 0.25, network bandwidth 2. Reference selection follows dolphin timeseries.py:select_reference_point.",
     "strides": {"y": 3, "x": 6},
     "ministack_size": 15,
     "half_window": {"y": 6, "x": 12},
@@ -35,10 +35,7 @@
   },
   "arms": {
     "production": {},
-    "loop_closure_qc_on": {"mask_unwrap_loop_errors": true},
-    "phase_bias_on": {"correct_phase_bias": true},
-    "polarimetric_vv_vh": {"channels": ["VH"]},
-    "acquisition_screen_on": {"screen_incoherent_acquisitions": true}
+    "polarimetric_vv_vh": {"channels": ["VH"]}
   },
   "thresholds": {
     "comment": "Fixed before the first run. valid_fraction_below_oracle: dolphinRust may keep at most 2 percentage points fewer valid velocity pixels than dolphin. temporal_coherence_below_oracle: mean temporal coherence over each engine's own valid pixels may be at most 0.02 lower. velocity_corr_min / velocity_scale_tolerance: the end-to-end tolerances validation/compare.py already uses (corr >= 0.95, |affine slope - 1| <= 0.02) on pixels both engines keep.",
@@ -56,9 +53,6 @@
   },
   "rust_only_steps": {
     "comment": "Steps dolphin does not have. Each is run on and off on the same stack; turning it on may remove at most 1% of the grid's pixels from the valid velocity set. A step that removes more is masking real signal and fails the gate.",
-    "loop_closure_qc": {"on": "loop_closure_qc_on", "off": "production", "max_removed_fraction": 0.01},
-    "phase_bias_correction": {"on": "phase_bias_on", "off": "production", "max_removed_fraction": 0.01},
-    "polarimetric_vv_vh": {"on": "polarimetric_vv_vh", "off": "production", "max_removed_fraction": 0.01},
-    "acquisition_screen": {"on": "acquisition_screen_on", "off": "production", "max_removed_fraction": 0.01}
+    "polarimetric_vv_vh": {"on": "polarimetric_vv_vh", "off": "production", "max_removed_fraction": 0.01}
   }
 }

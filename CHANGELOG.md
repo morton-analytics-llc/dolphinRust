@@ -6,6 +6,17 @@ All notable changes to dolphinRust are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+- **Steps dolphin and DISP-S1 do not have.** Acquisition screening
+  (`input_options.screen_incoherent_acquisitions`), ministack-junction and per-date cycle-step
+  detection (`timeseries_options.write_cycle_step_diagnostics`), loop-closure masking and
+  correction (`mask_unwrap_loop_errors`, `correct_unwrap_loop_errors`), the reference rules
+  `coherent_support` and `largest_component_centroid` (`reference_selection`,
+  `reference_coherence_floor`), phase-bias correction (`phase_linking.correct_phase_bias`), the
+  frame ramp (`correction_options.nonlinear_ramp`), COFI-PL, heuristic quality, integer
+  ambiguities, earthquake steps, temporal smoothness and the fixed-cube bundle. A config that
+  still sets one of these options loads, and the option does nothing.
+
 ### Fixed
 - **The area-projection mask's passive shadow follows true zero-Doppler profiles** (issue #292).
   `dolphin_l1::terrain::passive_shadow` grouped ground cells by *rounded* radar line, so cells

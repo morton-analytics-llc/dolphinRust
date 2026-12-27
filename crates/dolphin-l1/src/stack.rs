@@ -7,7 +7,7 @@
 //! layover/shadow) are written once from the first date. Every date is
 //! geocoded independently onto the same grid, as COMPASS does for OPERA
 //! CSLC-S1; precise orbits and the timing corrections coregister the dates
-//! (measured against OPERA on Houston: offsets below 1/16 pixel, per-date
+//! (measured against OPERA for one burst: offsets below 1/16 pixel, per-date
 //! correlation ≥ 0.99999), so no enhanced-spectral-diversity step is applied.
 //!
 //! **Live operation.** CDSE publishes a new IW SLC 2–21 h after acquisition

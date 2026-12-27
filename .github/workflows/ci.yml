@@ -98,9 +98,8 @@ jobs:
   # Real-data parity with the Python oracle on production-length Montana
   # Sentinel-1 stacks (validation/oracle_parity.json): stable Missoula and the
   # deforming Lolo Creek landslides; per stack: valid-pixel fraction,
-  # temporal coherence and velocity against dolphin, and every Rust-only step
-  # (loop-closure QC, phase-bias correction, the VV+VH polarimetric path)
-  # measured on vs off. Each fixture is a release asset (real CSLC crops, no
+  # temporal coherence and velocity against dolphin, and the Rust-only VV+VH
+  # polarimetric path measured on vs off. Each fixture is a release asset (real CSLC crops, no
   # synthetic data), checked against its sha256 before use.
   oracle-parity:
     needs: scope

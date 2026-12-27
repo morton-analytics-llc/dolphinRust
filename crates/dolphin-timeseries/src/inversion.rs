@@ -352,7 +352,7 @@ fn shrinkage(a: f64, kappa: f64) -> f64 {
 /// `dphi` is `(n_ifgs, rows, cols)`; returns `(n_dates, rows, cols)`. Port of
 /// dolphin `least_absolute_deviations` / `invert_stack_l1`.
 ///
-/// A non-finite interferogram (one the loop-closure QC blanked) is dropped
+/// A non-finite interferogram is dropped
 /// from that pixel's solve, as the L2 path does; the pixel is NaN only when the
 /// interferograms left no longer connect every date.
 #[must_use]

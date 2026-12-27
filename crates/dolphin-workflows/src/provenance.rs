@@ -24,7 +24,6 @@ use dolphin_io::{
 use serde::{Deserialize, Serialize};
 
 use crate::crop::ProcessingBoundsProvenance;
-use crate::phase_steps::{CycleStepProvenance, JunctionProvenance};
 
 /// Artifact filename inside `work_directory`.
 pub const GEOMETRY_PROVENANCE_FILENAME: &str = "geometry_provenance.json";
@@ -37,8 +36,6 @@ const CORRECTION_SOLID_EARTH_TIDE: &str = "solid_earth_tide";
 const CORRECTION_PLATE_MOTION: &str = "plate_motion";
 const CORRECTION_IONOSPHERE: &str = "ionosphere";
 const CORRECTION_TROPOSPHERE: &str = "troposphere";
-/// Per-date frame plane of the temporally detrended series (`correction_options.nonlinear_ramp`).
-const CORRECTION_NONLINEAR_RAMP: &str = "nonlinear_ramp";
 const CORRECTION_LAYOVER_SHADOW_MASK: &str = "layover_shadow_mask";
 /// NISAR GSLC `<frequency group>/mask` applied at publication (#210).
 const CORRECTION_NATIVE_QUALITY_MASK: &str = "native_quality_mask";
@@ -160,15 +157,6 @@ pub struct GeometryProvenance {
     /// Aggregate, identifier-free receipt for temporal input coverage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_coverage: Option<InputCoverageProvenance>,
-    /// Per-pixel step across each ministack boundary, summarized over the
-    /// analysis frame before the publication masks (E4, 2026-09-15). Absent
-    /// only for products assembled without an inverted series.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ministack_junctions: Option<JunctionProvenance>,
-    /// Per-date integer-cycle steps detected inside connected components on the
-    /// same raw series, summarized over the analysis frame (E4, 2026-09-15).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cycle_steps: Option<CycleStepProvenance>,
     /// Correction categories enabled on this run, in a fixed disclosure order;
     /// empty (never null) when none ran (issue #130 / eo#483 Table 5). Computed
     /// directly from `CorrectionOptions`, `layover_shadow_mask_files` and
@@ -196,35 +184,20 @@ pub struct GeometryProvenance {
 /// The final spatial reference and the rule that chose it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceSelectionProvenance {
-    /// Rule that produced the pixel: `configured` (`timeseries_options.reference_point`),
-    /// `largest_component_centroid`, or `coherent_support`. A `coherent_support`
-    /// run that fell back reports `largest_component_centroid` here.
+    /// Rule that produced the pixel: `configured` (`timeseries_options.reference_point`)
+    /// or `dolphin`.
     pub method: String,
     /// Versioned identity of `method`.
     pub method_version: String,
-    /// The rule the config asked for (`timeseries_options.reference_selection`);
-    /// `configured` when a fixed `reference_point` was set.
-    pub requested_method: String,
-    /// True when `coherent_support` found no candidate and the legacy rule chose.
-    pub fell_back: bool,
     /// Reference row on the output grid.
     pub row: usize,
     /// Reference column on the output grid.
     pub col: usize,
     /// Temporal coherence at the reference pixel.
     pub temporal_coherence: f64,
-    /// Coherence floor of the `coherent_support` candidate pool; absent for
-    /// the other rules.
+    /// Coherence candidates had to exceed; absent for a configured point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coherence_floor: Option<f64>,
-    /// Pixels in the `coherent_support` candidate pool (0 when it fell back);
-    /// absent for the other rules.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_pool_pixels: Option<usize>,
-    /// Pixels in the 8-connected candidate region the reference was drawn from;
-    /// absent unless `coherent_support` chose.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_region_pixels: Option<usize>,
 }
 
 /// Identifier-free coverage receipt for one displacement output.
@@ -434,8 +407,6 @@ pub fn assemble_geometry_provenance_with_coverage(
             && incidence_ok,
         processing_bounds,
         input_coverage,
-        ministack_junctions: None,
-        cycle_steps: None,
         corrections_applied: corrections_applied(cfg),
         time_function_model: time_function_model(cfg),
         reference_selection: None,
@@ -477,9 +448,6 @@ fn corrections_applied(cfg: &DisplacementWorkflow) -> Vec<String> {
     }
     if !corrections.troposphere_files.is_empty() || !corrections.troposphere_epochs.is_empty() {
         applied.push(CORRECTION_TROPOSPHERE.into());
-    }
-    if corrections.nonlinear_ramp {
-        applied.push(CORRECTION_NONLINEAR_RAMP.into());
     }
     // Native OPERA masks read the same STATIC `layover_shadow_mask` at
     // publication (#195); NISAR's native mask is the GSLC's own quality layer,

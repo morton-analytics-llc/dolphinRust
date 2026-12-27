@@ -13,8 +13,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use dolphin_core::config::{
-    ComputeBackend, DisplacementWorkflow, InputType, ReferenceSelectionMethod, TimeseriesMethod,
-    TimeseriesOptions, UnwrapMethod,
+    ComputeBackend, DisplacementWorkflow, InputType, TimeseriesMethod, UnwrapMethod,
 };
 use dolphin_core::{BlockIndices, Cf32, Cf64, HalfWindow, StridedBlockManager, Strides};
 use dolphin_io::{
@@ -22,41 +21,27 @@ use dolphin_io::{
     read_nisar_geotransform, read_nisar_window, write_raster, write_raster_with_metadata, GeoInfo,
 };
 use dolphin_phaselink::polarimetric::{PolarimetricMethod, PolarimetricParams};
-use dolphin_phaselink::{
-    all_non_finite_acquisition_indices, correct_phase_bias, estimate_bias_velocity, ComputeEngine,
-};
+use dolphin_phaselink::{all_non_finite_acquisition_indices, ComputeEngine};
 use dolphin_ps::PsResult;
 
 use dolphin_timeseries::{
-    build_network, check_correction_network, correct_loop_closure_errors,
-    estimate_velocity_with_diagnostics, estimate_velocity_with_model,
+    build_network, estimate_velocity_with_diagnostics, estimate_velocity_with_model,
     estimate_velocity_with_uncertainty, get_incidence_matrix, invert_stack, invert_stack_l1,
-    invert_stack_with_uncertainty, loop_closure_qc, mask_failed_loops, network_triplets,
-    reference_to_point, select_coherent_reference_point, select_dolphin_reference_point,
-    select_reference_point, L1Config, LoopClosureQc, NetworkConfig, PixelCorrection,
-    RelaxationTerm, VelocityCadenceStatus, VelocityModel, VelocityUncertaintyStatus,
-    COHERENT_SUPPORT_METHOD_VERSION, DEFAULT_CLOSURE_TOLERANCE_CYCLES, DOLPHIN_CANDIDATE_THRESHOLD,
-};
-use dolphin_timeseries::{
-    detect_cycle_steps_with_junctions, CycleStepDetection, DEFAULT_CYCLE_STEP_HALF_WINDOW,
-    DEFAULT_CYCLE_STEP_TOLERANCE_CYCLES, JUNCTION_SUPPORT_LOOK_RADII, MIN_CYCLE_STEP_NEIGHBOURS,
+    invert_stack_with_uncertainty, reference_to_point, select_dolphin_reference_point, L1Config,
+    NetworkConfig, RelaxationTerm, VelocityCadenceStatus, VelocityModel, VelocityUncertaintyStatus,
+    DOLPHIN_CANDIDATE_THRESHOLD,
 };
 use dolphin_unwrap::native::NativeConfig;
 use dolphin_unwrap::{CostMode, InitMethod, TophuConfig, UnwrapConfig, WhirlwindConfig};
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, ArrayViewMut2, Axis};
 use sha2::{Digest, Sha256};
 
-use crate::acquisition_screening::screen_inputs;
 use crate::burst::{
     burst_offset, frame_grid, resolve_layover_shadow_masks, workflow_groups, BurstGeo, FrameGrid,
 };
 use crate::corrections::{apply_corrections, apply_corrections_with_ownership, CorrectionLayers};
 use crate::crop::{plan_bounds, BoundedPlan, BurstWindow};
 use crate::dates::parse_date;
-use crate::phase_steps::{
-    junction_epochs, junction_steps, step_components, CycleStepProvenance, JunctionProvenance,
-    JunctionStep, MinistackReference,
-};
 use crate::provenance::{
     BurstCoverageProvenance, ExcludedBurstProvenance, GeometryProvenance, InputCoverageProvenance,
     ReferenceSelectionProvenance, INPUT_COVERAGE_POLICY_VERSION,
@@ -151,28 +136,6 @@ impl VelocityEstimator {
 pub struct PublicationQuality {
     /// Whether the published series carries a final spatial reference.
     pub spatial_reference: SpatialReferenceStatus,
-    /// disabled, unavailable_no_triangles, or evaluated.
-    pub closure_qc_status: &'static str,
-    /// Analysed pixels the closure QC left unjudged because a loop through them
-    /// fell in a component triple below `MIN_ROOT_PIXELS`; `None` unless it ran.
-    pub closure_unjudged_small_triple_pixels: Option<usize>,
-    /// Component triples, over every loop, too small to contribute a root;
-    /// `None` unless the closure QC ran.
-    pub closure_small_root_triples: Option<usize>,
-    /// Analysed pixels the integer-cycle correction repaired before the
-    /// closure QC; `None` unless the correction ran.
-    pub closure_corrected_pixels: Option<usize>,
-    /// Analysed pixels with a whole-cycle loop misclosure the correction left
-    /// alone because it was ambiguous, non-integer or inconsistent; `None`
-    /// unless the correction ran.
-    pub closure_uncorrected_pixels: Option<usize>,
-    /// Pixels corrected in each interferogram, indexed like
-    /// `interferogram_pairs`; `None` unless the correction ran.
-    pub closure_corrected_per_band: Option<Vec<usize>>,
-    /// Published pixels carrying at least one detected whole-cycle step
-    /// against their neighbours (E4); the per-pixel counts are
-    /// [`DisplacementOutput::cycle_step_flag`].
-    pub cycle_step_flagged_pixels: usize,
 }
 
 /// The final spatial reference of a published product.
@@ -267,12 +230,6 @@ pub struct DisplacementOutput {
     pub phase_similarity: Option<Array2<f64>>,
     /// Pixels with complete temporal input support after burst mosaicking and trim.
     pub validity_mask: Array2<bool>,
-    /// Number of dates at which the pixel's step differed from its connected
-    /// component's neighbourhood by a whole number of cycles, `(rows, cols)`;
-    /// `0` where none was detected or the pixel is unpublished. Detected on the
-    /// raw inverted series and never corrected: a mask or annotation input for
-    /// the host, written as `cycle_step_flag.tif`.
-    pub cycle_step_flag: Array2<u32>,
     /// Per-ministack marginal CRLB phase-estimate σ (radians), stitched as
     /// `(n_dates, rows, cols)`. Band 0 is a structural gauge zero and later
     /// ministacks use changing compressed references; cross-date covariance is
@@ -285,10 +242,6 @@ pub struct DisplacementOutput {
     pub closure_phase: Option<Array3<f64>>,
     /// Acquisition dates as decimal days from acquisition 0, length `n_dates`.
     pub acquisition_days: Vec<f64>,
-    /// Input files `input_options.screen_incoherent_acquisitions` dropped before
-    /// phase linking, in input order. Every per-date array above covers only the
-    /// remaining acquisitions. Empty when the screen is off or dropped nothing.
-    pub screened_acquisitions: Vec<PathBuf>,
     /// EPSG code of the output grid (`None` if neither the CSLC metadata nor the
     /// config supplied one).
     pub epsg: Option<u32>,
@@ -488,20 +441,6 @@ pub fn run_displacement_with_output_policy(
     let cfg = &with_product_wavelength(cfg)?;
     validate_config(cfg)?;
     require_raw_inputs(cfg)?;
-    validate_common_burst_dates(cfg, &workflow_groups(cfg)?)?;
-    let inputs = timed("acquisition_screening", || screen_inputs(cfg))?;
-    let mut output = run_screened_displacement(&inputs.config, output_policy)?;
-    output.screened_acquisitions = inputs.screened;
-    Ok(output)
-}
-
-/// [`run_displacement_with_output_policy`] on the acquisitions the screen kept.
-fn run_screened_displacement(
-    cfg: &DisplacementWorkflow,
-    output_policy: DisplacementOutputPolicy,
-) -> Result<DisplacementOutput> {
-    validate_config(cfg)?;
-    require_raw_inputs(cfg)?;
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
     let masks = resolve_layover_shadow_masks(
@@ -647,15 +586,12 @@ fn finish_displacement(
     })?;
     let mut validity_mask = stitched.validity_mask;
     let burst_coverage = stitched.coverage;
-    let mut pl = stitched.pl;
+    let pl = stitched.pl;
     for ((row, col), valid) in validity_mask.indexed_iter_mut() {
         *valid &= pl
             .slice(s![.., row, col])
             .iter()
             .all(|z| z.is_finite() && z.norm_sqr() > 0.0);
-    }
-    if cfg.phase_linking.correct_phase_bias {
-        apply_phase_bias(&mut pl, stitched.closure_phase.as_ref())?;
     }
     let phase_similarity = stitched.phase_similarity;
     let temporal_coherence = stitched.temp_coh;
@@ -683,9 +619,6 @@ fn finish_displacement(
     let pairs = timed("network", || network(cfg, &days));
     anyhow::ensure!(!pairs.is_empty(), "interferogram_network produced no pairs");
     ensure_connected_network(&pairs, &days)?;
-    if cfg.timeseries_options.correct_unwrap_loop_errors {
-        check_correction_network(&pairs)?;
-    }
     let configured_reference = checked_configured_analysis_reference(
         cfg.timeseries_options.reference_point,
         crop,
@@ -707,15 +640,13 @@ fn finish_displacement(
             epsg,
         )
     })?;
-    let (mut inversion, loop_closure, inversion_reference) = solve_time_series(
+    let (mut inversion, inversion_reference) = solve_time_series(
         cfg,
         unwrap.unwrapped,
-        unwrap.connected_components.view(),
         &pairs,
         stitched.crlb_sigma.as_ref(),
         |unwrapped| {
             final_spatial_reference(
-                cfg,
                 configured_reference,
                 temporal_coherence.view(),
                 validity_mask.view(),
@@ -724,17 +655,6 @@ fn finish_displacement(
             )
         },
     )?;
-    // Per-date step diagnostics belong here, on the raw inverted series: the
-    // corrections would smear an integer step and the spatial reference would
-    // add one pixel's own step to every other pixel's.
-    let phase_steps = timed("phase_steps", || {
-        phase_step_diagnostics(
-            cfg,
-            inversion.displacement.view(),
-            unwrap.connected_components.view(),
-            &pairs,
-        )
-    })?;
     // Atmospheric corrections subtract per-date delay from the inverted series
     // before the final spatial reference and velocity. Reference selection runs
     // on the corrected series so it cannot choose a high-coherence pixel whose
@@ -757,7 +677,6 @@ fn finish_displacement(
                     None,
                     stitched.ownership.as_ref().map(|owners| owners.view()),
                     validity_mask.view(),
-                    Some((&days, temporal_coherence.view())),
                 )
             },
             |displacement| {
@@ -769,7 +688,6 @@ fn finish_displacement(
                     return Ok(Some(selected));
                 }
                 final_spatial_reference(
-                    cfg,
                     configured_reference,
                     temporal_coherence.view(),
                     validity_mask.view(),
@@ -795,9 +713,6 @@ fn finish_displacement(
         velocity_estimator: fit.estimator,
         velocity_model,
         velocity_terms: fit.terms,
-        loop_closure,
-        junctions: phase_steps.junctions,
-        cycle_steps: phase_steps.cycle_steps,
         temporal_coherence,
         validity_mask,
         burst_coverage,
@@ -878,13 +793,9 @@ fn write_burst_ps_products(
 }
 
 /// The configured reference, checked against the corrected series, else the
-/// best displacement-valid pixel meeting the coherence threshold. Velocity
-/// uncertainty needs that datum, so its absence fails the run — unless no
-/// displacement-valid pixel is left at all (the loop-closure gate can mask a
-/// whole frame), in which case there is nothing to reference and the product
-/// goes on to publish as unavailable rather than die.
+/// pixel dolphin's rule picks. `None` when no pixel is valid on every date: there
+/// is nothing to reference and the product publishes as unavailable.
 fn final_spatial_reference(
-    cfg: &DisplacementWorkflow,
     configured_reference: Option<(usize, usize)>,
     temporal_coherence: ArrayView2<f64>,
     validity_mask: ArrayView2<bool>,
@@ -899,22 +810,12 @@ fn final_spatial_reference(
         return Ok(Some((point, ReferenceSelection::CONFIGURED)));
     }
     let selected = select_valid_reference_point(
-        &cfg.timeseries_options,
-        EdgeHalo::of(cfg, (0, 0), temporal_coherence.dim()),
         temporal_coherence,
         validity_mask,
         displacement,
         connected_components,
     );
-    if selected.is_none() && cfg.timeseries_options.write_velocity_uncertainty {
-        let referenceable = referenceable_pixel_count(Some(validity_mask), displacement);
-        anyhow::ensure!(
-            referenceable == 0,
-            "velocity uncertainty requires a displacement-valid final spatial reference meeting \
-             the coherence threshold ({referenceable} of {} analysed pixels are \
-             displacement-valid; none meets it)",
-            validity_mask.len()
-        );
+    if selected.is_none() {
         tracing::warn!(
             stage = "reference",
             analysed_pixels = validity_mask.len(),
@@ -969,7 +870,7 @@ fn correct_then_reference(
 /// Whether any `correction_options` term changes the series, so an uncorrected copy
 /// differs from the published one.
 fn corrections_change_series(options: &dolphin_core::config::CorrectionOptions) -> bool {
-    options.is_enabled() || options.nonlinear_ramp || options.split_spectrum_ionosphere.is_some()
+    options.is_enabled() || options.split_spectrum_ionosphere.is_some()
 }
 
 fn reference_pixel_is_valid(
@@ -990,10 +891,7 @@ fn reference_pixel_is_valid(
 struct ReferenceSelection {
     method: &'static str,
     method_version: &'static str,
-    fell_back: bool,
     coherence_floor: Option<f64>,
-    candidate_pool_pixels: Option<usize>,
-    candidate_region_pixels: Option<usize>,
 }
 
 /// A reference pixel with the rule that chose it.
@@ -1003,121 +901,32 @@ impl ReferenceSelection {
     const CONFIGURED: Self = Self {
         method: "configured",
         method_version: "configured/1",
-        fell_back: false,
         coherence_floor: None,
-        candidate_pool_pixels: None,
-        candidate_region_pixels: None,
     };
     const DOLPHIN: Self = Self {
         method: "dolphin",
         method_version: "dolphin-v0.42-select-reference-point/1",
-        fell_back: false,
         coherence_floor: Some(DOLPHIN_CANDIDATE_THRESHOLD),
-        candidate_pool_pixels: None,
-        candidate_region_pixels: None,
-    };
-    const LARGEST_COMPONENT_CENTROID: Self = Self {
-        method: "largest_component_centroid",
-        method_version: "largest-component-centroid/1",
-        fell_back: false,
-        coherence_floor: None,
-        candidate_pool_pixels: None,
-        candidate_region_pixels: None,
     };
 
     fn provenance(
         self,
-        cfg: &DisplacementWorkflow,
         (row, col): (usize, usize),
         temporal_coherence: f64,
     ) -> ReferenceSelectionProvenance {
-        let requested_method = match (
-            cfg.timeseries_options.reference_point,
-            cfg.timeseries_options.reference_selection,
-        ) {
-            (Some(_), _) => "configured",
-            (None, ReferenceSelectionMethod::LargestComponentCentroid) => {
-                "largest_component_centroid"
-            }
-            (None, ReferenceSelectionMethod::CoherentSupport) => "coherent_support",
-            (None, ReferenceSelectionMethod::Dolphin) => "dolphin",
-        };
         ReferenceSelectionProvenance {
             method: self.method.into(),
             method_version: self.method_version.into(),
-            requested_method: requested_method.into(),
-            fell_back: self.fell_back,
             row,
             col,
             temporal_coherence,
             coherence_floor: self.coherence_floor,
-            candidate_pool_pixels: self.candidate_pool_pixels,
-            candidate_region_pixels: self.candidate_region_pixels,
         }
     }
 }
 
-/// Output pixels near the processing-grid edge that `coherent_support` may not
-/// choose as the reference.
-///
-/// The grid edge is where the processing window was cut, not where the data end.
-/// Within `half_window / stride` output pixels of it the phase-linking window is
-/// clamped inward (`window_origin_row` / `window_origin_col` in
-/// dolphin-phaselink), so the pixel's coherence describes an off-centre
-/// neighbourhood, and the 3x3 support score that ranks candidates runs off the
-/// grid. OPERA DISP-S1 chooses its reference so that it is not "an outlier PS
-/// pixel at the frame boundary" (ATBD JPL D-108765 Rev A, section 2.13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EdgeHalo {
-    rows: usize,
-    cols: usize,
-    /// Position of the searched grid's (0, 0) in the processing grid.
-    origin: (usize, usize),
-    /// Processing-grid shape.
-    grid: (usize, usize),
-}
-
-impl EdgeHalo {
-    /// No exclusion.
-    #[cfg(test)]
-    const NONE: Self = Self {
-        rows: 0,
-        cols: 0,
-        origin: (0, 0),
-        grid: (usize::MAX, usize::MAX),
-    };
-
-    /// Halo of `cfg`'s phase-linking window on a search grid whose (0, 0) sits at
-    /// `origin` of the `grid`-shaped processing grid.
-    fn of(cfg: &DisplacementWorkflow, origin: (usize, usize), grid: (usize, usize)) -> Self {
-        let half = cfg.phase_linking.half_window;
-        let strides = cfg.output_options.strides;
-        Self {
-            rows: half.y.div_ceil(strides.y.max(1)),
-            cols: half.x.div_ceil(strides.x.max(1)),
-            origin,
-            grid,
-        }
-    }
-
-    fn excludes(&self, (r, c): (usize, usize)) -> bool {
-        let (r, c) = (r + self.origin.0, c + self.origin.1);
-        r < self.rows
-            || r + self.rows >= self.grid.0
-            || c < self.cols
-            || c + self.cols >= self.grid.1
-    }
-}
-
-/// Automatic reference among pixels valid on every date, by the configured
-/// rule. `coherent_support` also confines candidates to the largest joint unwrap
-/// component, as dolphin 0.42 `select_reference_point` restricts candidates to
-/// the largest region of its connected-component intersection; with no labelled
-/// pixel it proceeds without that restriction, as dolphin does. An empty
-/// candidate pool falls back to `largest_component_centroid`, recorded as such.
+/// dolphin's automatic reference among pixels valid on every date.
 fn select_valid_reference_point(
-    options: &TimeseriesOptions,
-    edge_halo: EdgeHalo,
     quality: ArrayView2<f64>,
     validity_mask: ArrayView2<bool>,
     displacement: ArrayView3<f64>,
@@ -1138,65 +947,20 @@ fn select_valid_reference_point(
             f64::NAN
         }
     });
-    let legacy = |selection: ReferenceSelection| {
-        select_reference_point(eligible_quality.view(), options.correlation_threshold)
-            .map(|point| (point, selection))
-    };
-    if options.reference_selection == ReferenceSelectionMethod::LargestComponentCentroid {
-        return legacy(ReferenceSelection::LARGEST_COMPONENT_CENTROID);
-    }
-    if options.reference_selection == ReferenceSelectionMethod::Dolphin {
-        // Candidates must be finite on every band: dolphin masks a pixel's
-        // output when any input is missing, and a reference there would leave
-        // the series unreferenced. Its conncomp intersection drops nodata
-        // (`.filled(0)`).
-        let in_conncomps = Array2::from_shape_fn(grid, |(row, col)| {
-            connected_components
-                .axis_iter(Axis(0))
-                .all(|labels| labels[(row, col)] > 0)
-        });
-        return select_dolphin_reference_point(
-            eligible_quality.view(),
-            DOLPHIN_CANDIDATE_THRESHOLD,
-            Some(in_conncomps.view()),
-        )
-        .map(|point| (point, ReferenceSelection::DOLPHIN));
-    }
-    let floor = options.reference_coherence_floor;
-    let labels = crate::crop::label_unwrap_components(connected_components, validity_mask);
-    let has_labels = labels.iter().any(|&label| label != 0);
-    let support_quality = Array2::from_shape_fn(grid, |point| {
-        if (has_labels && labels[point] != 1) || edge_halo.excludes(point) {
-            f64::NAN
-        } else {
-            eligible_quality[point]
-        }
+    // Candidates must be finite on every band: dolphin masks a pixel's output
+    // when any input is missing, and a reference there would leave the series
+    // unreferenced. Its conncomp intersection drops nodata (`.filled(0)`).
+    let in_conncomps = Array2::from_shape_fn(grid, |(row, col)| {
+        connected_components
+            .axis_iter(Axis(0))
+            .all(|labels| labels[(row, col)] > 0)
     });
-    if let Some(chosen) = select_coherent_reference_point(support_quality.view(), floor) {
-        return Some((
-            chosen.point,
-            ReferenceSelection {
-                method: "coherent_support",
-                method_version: COHERENT_SUPPORT_METHOD_VERSION,
-                fell_back: false,
-                coherence_floor: Some(floor),
-                candidate_pool_pixels: Some(chosen.pool_pixels),
-                candidate_region_pixels: Some(chosen.region_pixels),
-            },
-        ));
-    }
-    tracing::warn!(
-        stage = "reference",
-        coherence_floor = floor,
-        "no displacement-valid pixel in the largest unwrap component exceeds the reference \
-         coherence floor; falling back to largest_component_centroid"
-    );
-    legacy(ReferenceSelection {
-        fell_back: true,
-        coherence_floor: Some(floor),
-        candidate_pool_pixels: Some(0),
-        ..ReferenceSelection::LARGEST_COMPONENT_CENTROID
-    })
+    select_dolphin_reference_point(
+        eligible_quality.view(),
+        DOLPHIN_CANDIDATE_THRESHOLD,
+        Some(in_conncomps.view()),
+    )
+    .map(|point| (point, ReferenceSelection::DOLPHIN))
 }
 
 struct InversionProducts {
@@ -1276,10 +1040,6 @@ fn invert_time_series(
     Ok(products)
 }
 
-/// Pixels that fit the `correction_options.nonlinear_ramp` plane: valid and at
-/// least this temporally coherent (the floor measured on Houston, eo #582).
-const RAMP_FIT_COHERENCE_FLOOR: f64 = 0.7;
-
 #[allow(clippy::too_many_arguments)]
 fn correct_and_reference(
     cfg: &DisplacementWorkflow,
@@ -1290,7 +1050,6 @@ fn correct_and_reference(
     reference: Option<(usize, usize)>,
     ownership: Option<ArrayView3<'_, u32>>,
     support: ArrayView2<'_, bool>,
-    ramp_fit: Option<(&[f64], ArrayView2<'_, f64>)>,
 ) -> Result<CorrectionLayers> {
     let mut options = cfg.correction_options.clone();
     if !cfg.input_options.acquisition_metadata.is_empty() {
@@ -1365,16 +1124,6 @@ fn correct_and_reference(
             corrections.ionosphere = Some(estimate.delay);
             corrections.ionosphere_velocity_sigma = Some(estimate.velocity_sigma_rad_yr);
         }
-    }
-    if cfg.correction_options.nonlinear_ramp {
-        let (days, temporal_coherence) = ramp_fit.context(
-            "correction_options.nonlinear_ramp needs acquisition days and temporal coherence",
-        )?;
-        let fit = ndarray::Zip::from(support)
-            .and(temporal_coherence)
-            .map_collect(|&valid, &coherence| valid && coherence >= RAMP_FIT_COHERENCE_FLOOR);
-        dolphin_corrections::ramp::remove_nonlinear_ramp(displacement, days, fit.view())
-            .context("removing the time-varying frame ramp")?;
     }
     if let Some(point) = reference {
         reference_to_point(displacement, point);
@@ -1650,117 +1399,7 @@ fn scale_velocity_terms(terms: &VelocityTerms, phase_to_disp: f64) -> VelocityTe
     }
 }
 
-/// Loop-closure QC on the unwrapped network, then the SBAS solve. The QC runs
-/// first because a 2π unwrap error is a confident wrong number in the solve, and
-/// it is invisible to the wrapped closure-phase layer (#24).
-const JUNCTION_STEP_NOTE: &str = "Per-pixel phase step from the last date of one ministack to the \
-first of the next, on the inverted series before corrections and the spatial reference, minus \
-the median step of the pixels of its unwrap connected component within a neighbourhood three \
-look windows wide. Its fractional part is the wrapped linked-phase step; a whole number of \
-cycles is an integer-cycle disagreement with its surroundings. Diagnostic only.";
-
-const CYCLE_STEP_FLAG_NOTE: &str = "Number of dates at which the pixel's phase step into the date \
-differed from the median step of its unwrap connected component within a 5x5 neighbourhood by a \
-whole number of cycles (within 0.25 cycle), or, at the first date of each ministack after the \
-first, by more than half a cycle from the median of a neighbourhood three look windows wide, on \
-the inverted series before corrections and the spatial reference. 0 = none detected or \
-unpublished. Never corrected; a mask or annotation input.";
-
-const CYCLE_STEP_NOTE: &str =
-    "Detected whole-cycle step of the pixel into this acquisition against \
-the median step of its unwrap connected component within a 5x5 neighbourhood (at a ministack \
-junction: beyond half a cycle from the median of a neighbourhood three look windows wide), in \
-cycles; 0 = none detected or not judged. File index NN is the acquisition index the step lands on.";
-
-/// Per-date step diagnostics on the raw inverted series (E4, 2026-09-15).
-struct PhaseStepProducts {
-    junctions: Vec<JunctionStep>,
-    cycle_steps: CycleStepDetection,
-}
-
-/// The per-pixel step across every ministack boundary, and the per-date
-/// whole-cycle step detector, both on the raw inverted series (E4,
-/// 2026-09-15). The boundaries come from the same planner that sequenced
-/// phase linking, so they are the junctions the compressed-SLC chain actually
-/// crossed; a single ministack yields no junction entries.
-fn phase_step_diagnostics(
-    cfg: &DisplacementWorkflow,
-    series: ArrayView3<f64>,
-    connected_components: ArrayView3<u32>,
-    pairs: &[(usize, usize)],
-) -> Result<PhaseStepProducts> {
-    let n_dates = series.dim().0 + 1;
-    let plan = crate::sequential::planner_for(n_dates, &sequential_config(cfg))
-        .and_then(|planner| planner.plan(cfg.phase_linking.ministack_size))
-        .map_err(anyhow::Error::msg)?;
-    let epochs = junction_epochs(&plan);
-    let components = step_components(pairs, connected_components, series);
-    let mut junctions = junction_steps(
-        series,
-        components.view(),
-        &epochs,
-        junction_cycle_step_half_window(cfg),
-    );
-    for (junction, block) in junctions.iter_mut().zip(plan.iter().skip(1)) {
-        junction.summary.reference =
-            Some(MinistackReference::of(block).map_err(anyhow::Error::msg)?);
-    }
-    for junction in &junctions {
-        tracing::info!(
-            stage = "phase_steps",
-            epoch = junction.summary.epoch,
-            evaluable = junction.summary.evaluable_pixels,
-            over_half_cycle = junction.summary.fraction_over_half_cycle,
-            integer_cycle = junction.summary.fraction_integer_cycle,
-            linked_over_quarter = junction.summary.fraction_linked_over_quarter_cycle,
-            "ministack junction step"
-        );
-    }
-    let cycle_steps = detect_cycle_steps_with_junctions(
-        series,
-        components.view(),
-        DEFAULT_CYCLE_STEP_HALF_WINDOW,
-        DEFAULT_CYCLE_STEP_TOLERANCE_CYCLES,
-        &epochs,
-        junction_cycle_step_half_window(cfg),
-    );
-    let flagged_pixels = cycle_steps
-        .step_count
-        .iter()
-        .filter(|&&count| count > 0)
-        .count();
-    let worst = cycle_steps
-        .per_date
-        .iter()
-        .max_by(|a, b| a.flagged_fraction.total_cmp(&b.flagged_fraction));
-    tracing::info!(
-        stage = "phase_steps",
-        flagged_pixels,
-        worst_epoch = worst.map(|date| date.epoch),
-        worst_flagged_fraction = worst.map(|date| date.flagged_fraction),
-        "whole-cycle steps against the neighbourhood"
-    );
-    Ok(PhaseStepProducts {
-        junctions,
-        cycle_steps,
-    })
-}
-
-/// Junction-rule neighbourhood half-width in output pixels: three phase-linking
-/// look radii (half-window over stride, rounded up, on the wider axis), and no
-/// narrower than the plain rule. The compressed-SLC datum error at a junction is
-/// correlated over one look window, so the support must reach well past it.
-fn junction_cycle_step_half_window(cfg: &DisplacementWorkflow) -> usize {
-    let half = cfg.phase_linking.half_window;
-    let strides = cfg.output_options.strides;
-    let radius = half
-        .y
-        .div_ceil(strides.y.max(1))
-        .max(half.x.div_ceil(strides.x.max(1)));
-    (JUNCTION_SUPPORT_LOOK_RADII * radius).max(DEFAULT_CYCLE_STEP_HALF_WINDOW)
-}
-
-/// Loop-closure QC, then the inversion. For the L1 norm the unwrapped
+/// Network inversion. For the L1 norm the unwrapped
 /// interferograms are first referenced to the pixel `select_reference` picks on
 /// them, as dolphin v0.42 `timeseries.py:run` selects its reference before
 /// `invert_unw_network`, which subtracts the reference pixel's phase from every
@@ -1770,18 +1409,10 @@ fn junction_cycle_step_half_window(cfg: &DisplacementWorkflow) -> usize {
 fn solve_time_series(
     cfg: &DisplacementWorkflow,
     mut dphi_rad: Array3<f64>,
-    connected_components: ArrayView3<u32>,
     pairs: &[(usize, usize)],
     crlb_sigma: Option<&Array3<f64>>,
     select_reference: impl FnOnce(ArrayView3<f64>) -> Result<Option<SelectedReference>>,
-) -> Result<(
-    InversionProducts,
-    Option<LoopClosureQc>,
-    Option<SelectedReference>,
-)> {
-    let loop_closure = timed("loop_closure", || {
-        apply_loop_closure_qc(cfg, &mut dphi_rad, connected_components, pairs)
-    })?;
+) -> Result<(InversionProducts, Option<SelectedReference>)> {
     let inversion_reference = match cfg.timeseries_options.method {
         TimeseriesMethod::L1 => select_reference(dphi_rad.view())?,
         TimeseriesMethod::L2 => None,
@@ -1793,77 +1424,7 @@ fn solve_time_series(
     let inversion = timed("timeseries", || {
         invert_time_series(cfg, incidence.view(), dphi_rad.view(), crlb_sigma, pairs)
     })?;
-    Ok((inversion, loop_closure, inversion_reference))
-}
-
-/// Run the opt-in post-unwrap loop-closure QC and blank the failing pixels,
-/// after the opt-in integer-cycle correction (issue #142) when that is on.
-/// Returns the QC layers for output, or `None` when the gate is off or the
-/// network has no loops to close. The QC needs no spatial reference: each
-/// loop's shared integer-cycle root is removed per unwrap component inside
-/// `loop_closure_qc`, and referencing to a pixel first would only add that
-/// pixel's sub-cycle noise to every residual.
-///
-/// # Errors
-/// If the connected-component labels are not the shape of the unwrapped stack.
-fn apply_loop_closure_qc(
-    cfg: &DisplacementWorkflow,
-    dphi_rad: &mut Array3<f64>,
-    connected_components: ArrayView3<u32>,
-    pairs: &[(usize, usize)],
-) -> Result<Option<LoopClosureQc>> {
-    if !cfg.timeseries_options.mask_unwrap_loop_errors {
-        return Ok(None);
-    }
-    if network_triplets(pairs).is_empty() {
-        tracing::warn!(
-            stage = "loop_closure",
-            "mask_unwrap_loop_errors is set but the interferogram network has no closed \
-             triangles (single-reference?) — nothing to check; set \
-             interferogram_network.max_bandwidth or max_temporal_baseline"
-        );
-        return Ok(None);
-    }
-    let correction = cfg
-        .timeseries_options
-        .correct_unwrap_loop_errors
-        .then(|| correct_loop_closure_errors(dphi_rad, connected_components, pairs))
-        .transpose()?;
-    if let Some(correction) = correction.as_ref() {
-        tracing::info!(
-            stage = "loop_closure",
-            corrected_pixels = correction.count(PixelCorrection::Corrected),
-            ambiguous_pixels = correction.count(PixelCorrection::Ambiguous),
-            unevaluable_pixels = correction.count(PixelCorrection::Unevaluable),
-            non_integer_pixels = correction.count(PixelCorrection::NonInteger),
-            inconsistent_pixels = correction.count(PixelCorrection::Inconsistent),
-            "integer-cycle loop-closure correction, pixels corrected per band: {:?}",
-            correction.corrected_per_band
-        );
-    }
-    let mut qc = loop_closure_qc(
-        dphi_rad.view(),
-        connected_components,
-        pairs,
-        DEFAULT_CLOSURE_TOLERANCE_CYCLES,
-    )?;
-    qc.correction = correction;
-    let failed = qc.failed_mask().iter().filter(|&&bad| bad).count();
-    let masked = qc.masked_pixel_mask().iter().filter(|&&bad| bad).count();
-    let masked_interferogram_values = qc.masked_interferograms.iter().filter(|&&m| m).count();
-    tracing::info!(
-        stage = "loop_closure",
-        failed_loop_pixels = failed,
-        masked_pixels = masked,
-        masked_interferogram_values,
-        pixels = qc.bad_loop_count.len(),
-        unjudged_small_triple_pixels = qc.unjudged_small_triple_pixels,
-        small_root_triples = qc.small_root_triples,
-        min_root_pixels = dolphin_timeseries::MIN_ROOT_PIXELS,
-        "blanked the interferograms failed loops were attributed to; masked pixels whose failures could not be attributed"
-    );
-    mask_failed_loops(dphi_rad, &qc);
-    Ok(Some(qc))
+    Ok((inversion, inversion_reference))
 }
 
 /// Resolve the configured time-function model and fit the whole-frame velocity.
@@ -2089,11 +1650,6 @@ struct SpatialProducts {
     velocity_estimator: VelocityEstimator,
     velocity_model: VelocityModel,
     velocity_terms: VelocityTerms,
-    loop_closure: Option<LoopClosureQc>,
-    /// Per-pixel step across each ministack boundary (E4), analysis frame.
-    junctions: Vec<JunctionStep>,
-    /// Per-date whole-cycle steps against the neighbourhood (E4), analysis frame.
-    cycle_steps: CycleStepDetection,
     temporal_coherence: Array2<f64>,
     validity_mask: Array2<bool>,
     burst_coverage: Vec<BurstCoverageProvenance>,
@@ -2206,36 +1762,7 @@ fn emit_displacement(
     if let Some(plan) = crop {
         spatial.trim(plan.target_in_analysis, &days, cfg)?;
     }
-    // Counted before the validity mask blanks the QC layers at the pixels it masked.
-    let cycle_step_flagged_analysis_pixels = spatial
-        .cycle_steps
-        .step_count
-        .iter()
-        .filter(|&&count| count > 0)
-        .count();
-    let closure_masked = spatial
-        .loop_closure
-        .as_ref()
-        .map(|qc| qc.masked_pixel_mask().iter().filter(|&&bad| bad).count());
-    let closure_correction = spatial
-        .loop_closure
-        .as_ref()
-        .and_then(|qc| qc.correction.as_ref());
-    let closure_corrected_pixels =
-        closure_correction.map(|correction| correction.count(PixelCorrection::Corrected));
-    let closure_uncorrected_pixels = closure_correction.map(|correction| {
-        [
-            PixelCorrection::Ambiguous,
-            PixelCorrection::NonInteger,
-            PixelCorrection::Inconsistent,
-        ]
-        .into_iter()
-        .map(|status| correction.count(status))
-        .sum()
-    });
-    let closure_corrected_per_band =
-        closure_correction.map(|correction| correction.corrected_per_band.clone());
-    // Likewise the geometry: after the mask, NaN `up` marks every masked pixel,
+    // Taken before the validity mask: after it, NaN `up` marks every masked pixel,
     // not only those outside the STATIC granule. With output bounds set,
     // `spatial.trim` has already cropped the geometry, so the count and
     // fraction are over the published grid, not the analysis grid.
@@ -2270,8 +1797,6 @@ fn emit_displacement(
         .is_none_or(|point| !spatial.validity_mask.get(point).copied().unwrap_or(false))
     {
         let selected = select_valid_reference_point(
-            &cfg.timeseries_options,
-            EdgeHalo::of(cfg, (0, 0), spatial.temporal_coherence.dim()),
             spatial.temporal_coherence.view(),
             spatial.validity_mask.view(),
             spatial.disp_rad.view(),
@@ -2284,21 +1809,15 @@ fn emit_displacement(
                 SpatialReferenceStatus::Selected
             }
             None => {
-                // Pixels survive but none meets the threshold: still a configuration
-                // failure. Nothing survives at all: a product with nothing to reference,
-                // published as such (T035-073278-IW1, 2026-09-15: the loop-closure gate
-                // masked 156,429 of 156,429 pixels and the run died here instead).
+                // Nothing survives: a product with nothing to reference, published as such.
                 anyhow::ensure!(
                     !spatial.validity_mask.iter().any(|&valid| valid),
-                    "no pixel surviving the publication quality masks meets the configured reference coherence threshold"
+                    "no pixel surviving the publication quality masks is valid on every date"
                 );
                 let analysed = spatial.validity_mask.len();
-                let closure = closure_masked.map_or(String::new(), |masked| {
-                    format!("; loop closure masked {masked} of {analysed} analysed pixels")
-                });
                 let reason = format!(
                     "no displacement-valid pixel survives the publication masks \
-                     (of {analysed} analysed pixels{closure})"
+                     (of {analysed} analysed pixels)"
                 );
                 tracing::warn!(
                     stage = "publication",
@@ -2330,33 +1849,7 @@ fn emit_displacement(
         }
     }
     spatial.apply_validity_mask();
-    let publication_quality = PublicationQuality {
-        spatial_reference,
-        closure_qc_status: if !cfg.timeseries_options.mask_unwrap_loop_errors {
-            "disabled"
-        } else if spatial.loop_closure.is_some() {
-            "evaluated"
-        } else {
-            "unavailable_no_triangles"
-        },
-        closure_unjudged_small_triple_pixels: spatial
-            .loop_closure
-            .as_ref()
-            .map(|qc| qc.unjudged_small_triple_pixels),
-        closure_small_root_triples: spatial
-            .loop_closure
-            .as_ref()
-            .map(|qc| qc.small_root_triples),
-        closure_corrected_pixels,
-        closure_uncorrected_pixels,
-        closure_corrected_per_band,
-        cycle_step_flagged_pixels: spatial
-            .cycle_steps
-            .step_count
-            .iter()
-            .filter(|&&count| count > 0)
-            .count(),
-    };
+    let publication_quality = PublicationQuality { spatial_reference };
     if let (Some(variance), Some(point)) = (
         spatial.posterior_variance_rad.as_mut(),
         spatial.reference_point,
@@ -2392,16 +1885,6 @@ fn emit_displacement(
             dem_error_m: scaled.dem_error_m.as_ref(),
             dem_error_sigma_m: scaled.dem_error_sigma_m.as_ref(),
         },
-        loop_closure: spatial.loop_closure.as_ref(),
-        junction_steps: cfg
-            .timeseries_options
-            .write_cycle_step_diagnostics
-            .then_some(spatial.junctions.as_slice()),
-        cycle_step_flag: Some(&spatial.cycle_steps.step_count),
-        cycle_steps: cfg
-            .timeseries_options
-            .write_cycle_step_diagnostics
-            .then_some(&spatial.cycle_steps.steps),
     };
     let input_coverage = summarize_input_coverage(&spatial, excluded_bursts);
     let mut geometry_provenance = crate::provenance::assemble_geometry_provenance_with_coverage(
@@ -2414,30 +1897,10 @@ fn emit_displacement(
         }),
         Some(input_coverage),
     );
-    geometry_provenance.ministack_junctions = Some(JunctionProvenance {
-        ministack_size: cfg.phase_linking.ministack_size,
-        half_window: spatial.cycle_steps.junction_half_window,
-        junctions: spatial
-            .junctions
-            .iter()
-            .map(|junction| junction.summary.clone())
-            .collect(),
-    });
     geometry_provenance.reference_selection = spatial
         .reference_point
         .zip(spatial.reference_selection)
-        .map(|(point, selection)| {
-            selection.provenance(cfg, point, spatial.temporal_coherence[point])
-        });
-    geometry_provenance.cycle_steps = Some(CycleStepProvenance {
-        half_window: DEFAULT_CYCLE_STEP_HALF_WINDOW,
-        tolerance_cycles: DEFAULT_CYCLE_STEP_TOLERANCE_CYCLES,
-        min_neighbours: MIN_CYCLE_STEP_NEIGHBOURS,
-        junction_epochs: spatial.cycle_steps.junction_epochs.clone(),
-        junction_half_window: spatial.cycle_steps.junction_half_window,
-        flagged_pixels: cycle_step_flagged_analysis_pixels,
-        per_date: spatial.cycle_steps.per_date.clone(),
-    });
+        .map(|(point, selection)| selection.provenance(point, spatial.temporal_coherence[point]));
     timed("write", || -> Result<()> {
         match output_policy {
             DisplacementOutputPolicy::Full => {
@@ -2465,19 +1928,6 @@ fn emit_displacement(
                     &cfg.work_directory,
                     &geometry_provenance,
                 )?;
-                if let Some(geometry) = spatial.corrections.los_geometry.as_ref() {
-                    crate::fixed_cube::write_fixed_cube_bundle(
-                        cfg,
-                        &days,
-                        spatial.velocity_estimator,
-                        scaled.velocity_sigma.is_some(),
-                        spatial.validity_mask.view(),
-                        geometry,
-                        spatial.reference_point,
-                        epsg,
-                        spatial.geotransform,
-                    )?;
-                }
                 Ok(())
             }
             DisplacementOutputPolicy::GroundPulse => {
@@ -2515,7 +1965,6 @@ fn emit_displacement(
         phase_linking_coherence: spatial.phase_linking_coherence,
         phase_similarity: spatial.phase_similarity,
         validity_mask: spatial.validity_mask,
-        cycle_step_flag: spatial.cycle_steps.step_count,
         crlb_sigma: cfg
             .phase_linking
             .write_crlb
@@ -2523,7 +1972,6 @@ fn emit_displacement(
             .flatten(),
         closure_phase: spatial.closure_phase,
         acquisition_days: days,
-        screened_acquisitions: Vec::new(),
         epsg,
         geotransform: spatial.geotransform,
         reference_point: spatial.reference_point,
@@ -2665,11 +2113,6 @@ impl SpatialProducts {
         if let Some(layer) = self.velocity_sigma_rad.as_mut() {
             mask2_f64(layer, mask);
         }
-        for junction in &mut self.junctions {
-            mask2_f64(&mut junction.step_cycles, mask);
-        }
-        mask3_value(&mut self.cycle_steps.steps, mask, 0);
-        mask2_value(&mut self.cycle_steps.step_count, mask, 0);
         if let Some(diagnostics) = self.velocity_diagnostics.as_mut() {
             mask2_value(&mut diagnostics.valid_date_count, mask, 0);
             mask2_value(&mut diagnostics.regression_rank, mask, 0);
@@ -2702,8 +2145,6 @@ impl SpatialProducts {
         {
             mask2_f64(layer, mask);
         }
-        // Loop-closure QC stays on the analysed grid (#224). The gate is part
-        // of this mask, so masking its layers would erase why a pixel was dropped.
         if let Some(layer) = self.corrections.ionosphere.as_mut() {
             mask3_f64(layer, mask);
         }
@@ -2759,12 +2200,6 @@ impl SpatialProducts {
                 target.col_start..target.col_stop
             ]);
             let (local, selection) = select_valid_reference_point(
-                &cfg.timeseries_options,
-                EdgeHalo::of(
-                    cfg,
-                    (target.row_start, target.col_start),
-                    self.temporal_coherence.dim(),
-                ),
                 target_coherence,
                 target_validity,
                 target_displacement,
@@ -2860,22 +2295,6 @@ impl SpatialProducts {
             diagnostics.diagnostic_effective_sample_size =
                 trim2(&diagnostics.diagnostic_effective_sample_size, target);
         }
-        if let Some(qc) = self.loop_closure.as_mut() {
-            qc.bad_loop_count = trim2(&qc.bad_loop_count, target);
-            qc.evaluable_loop_count = trim2(&qc.evaluable_loop_count, target);
-            qc.worst_residual_cycles = trim2(&qc.worst_residual_cycles, target);
-            qc.masked_interferograms = trim3(&qc.masked_interferograms, target);
-            if let Some(correction) = qc.correction.as_mut() {
-                correction.status = trim2(&correction.status, target);
-                correction.corrected_interferogram_count =
-                    trim2(&correction.corrected_interferogram_count, target);
-            }
-        }
-        for junction in &mut self.junctions {
-            junction.step_cycles = trim2(&junction.step_cycles, target);
-        }
-        self.cycle_steps.steps = trim3(&self.cycle_steps.steps, target);
-        self.cycle_steps.step_count = trim2(&self.cycle_steps.step_count, target);
         self.unwrap_connected_components = trim3(&self.unwrap_connected_components, target);
         trim_corrections(&mut self.corrections, target);
         self.reference_point = trim_reference(self.reference_point, target);
@@ -4292,7 +3711,6 @@ pub fn run_displacement_resumable(
 ) -> Result<(DisplacementOutput, DisplacementState)> {
     let cfg = &with_product_wavelength(cfg)?;
     validate_config(cfg)?;
-    refuse_acquisition_screen(cfg)?;
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
     let masks = resolve_layover_shadow_masks(
@@ -4384,7 +3802,6 @@ pub fn update_displacement(
         cfg.polarimetry.channels.is_empty(),
         "polarimetry.channels is unsupported for incremental updates: rerun the stack in batch"
     );
-    refuse_acquisition_screen(cfg)?;
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
     let masks = resolve_layover_shadow_masks(
@@ -4523,13 +3940,6 @@ fn update_one_burst(
 fn validate_config(cfg: &DisplacementWorkflow) -> Result<()> {
     cfg.validate_supported_options()?;
     validate_polarimetry(cfg)?;
-    validate_acquisition_screen(cfg)?;
-    anyhow::ensure!(
-        !cfg.timeseries_options.correct_unwrap_loop_errors
-            || cfg.timeseries_options.mask_unwrap_loop_errors,
-        "timeseries_options.correct_unwrap_loop_errors requires mask_unwrap_loop_errors: \
-         the gate is the QC on the corrected stack"
-    );
     Ok(())
 }
 
@@ -4909,16 +4319,6 @@ fn phase_link(
         .map_err(anyhow::Error::msg)
 }
 
-/// Subtract the phase-bias (non-closure) cumulative bias from the stitched linked
-/// phase, estimated from the closure-phase layer (Michaelides et al. 2022). Opt-in
-/// via `phase_linking.correct_phase_bias`; the closure layer is forced on with it.
-fn apply_phase_bias(pl: &mut Array3<Cf64>, closure: Option<&Array3<f64>>) -> Result<()> {
-    let closure = closure.context("phase-bias correction requires the closure-phase layer")?;
-    let beta = estimate_bias_velocity(closure.view());
-    correct_phase_bias(pl, beta.view());
-    Ok(())
-}
-
 /// The workflow's polarimetric mechanism-selection parameters.
 fn polarimetric_params(cfg: &DisplacementWorkflow) -> PolarimetricParams {
     let polarimetry = &cfg.polarimetry;
@@ -4948,10 +4348,7 @@ fn sequential_config(cfg: &DisplacementWorkflow) -> SequentialConfig {
         output_reference_idx: cfg.phase_linking.output_reference_idx,
         compressed_slc_plan: cfg.phase_linking.compressed_slc_plan,
         compute_crlb: cfg.phase_linking.write_crlb || cfg.timeseries_options.use_coherence_weights,
-        // The phase-bias correction consumes the closure layer, so force it on
-        // when the correction is enabled even if the raster isn't written.
-        compute_closure_phase: cfg.phase_linking.write_closure_phase
-            || cfg.phase_linking.correct_phase_bias,
+        compute_closure_phase: cfg.phase_linking.write_closure_phase,
         compute_average_coherence: cfg.phase_linking.calc_average_coh,
         shp_method: cfg.phase_linking.shp_method,
         shp_alpha: cfg.phase_linking.shp_alpha,
@@ -4977,33 +4374,6 @@ fn ps_selection(cfg: &DisplacementWorkflow) -> Option<PsSelection> {
         amp_dispersion_threshold: cfg.ps_options.amp_dispersion_threshold,
         mask_input_ps: cfg.phase_linking.mask_input_ps,
     })
-}
-
-/// Resumable and incremental runs extend a fixed date prefix, which a screen
-/// that drops dates would break.
-fn refuse_acquisition_screen(cfg: &DisplacementWorkflow) -> Result<()> {
-    anyhow::ensure!(
-        !cfg.input_options.screen_incoherent_acquisitions,
-        "input_options.screen_incoherent_acquisitions is supported only by batch displacement runs"
-    );
-    Ok(())
-}
-
-/// The acquisition screen renumbers dates, so it cannot run with options that
-/// name a date by its position in `cslc_file_list` (other than the first).
-fn validate_acquisition_screen(cfg: &DisplacementWorkflow) -> Result<()> {
-    if !cfg.input_options.screen_incoherent_acquisitions {
-        return Ok(());
-    }
-    let first_or_unset = |index: Option<usize>| index.unwrap_or(0) == 0;
-    anyhow::ensure!(
-        cfg.interferogram_network.indexes.is_none()
-            && first_or_unset(cfg.interferogram_network.reference_idx)
-            && first_or_unset(cfg.phase_linking.output_reference_idx),
-        "input_options.screen_incoherent_acquisitions renumbers dates; it cannot be combined \
-         with interferogram_network.indexes or a nonzero reference_idx/output_reference_idx"
-    );
-    Ok(())
 }
 
 /// Refuse, before unwrapping, a pair graph the SBAS inversion cannot solve:
@@ -5101,8 +4471,7 @@ fn unwrap_network(
         )
     })?;
     // A zero-filled pixel reaches the unwrapper as flat phase and can come back
-    // labelled; the loop-closure roots key on labels and would take its zero
-    // residual as evidence, so no pixel off support keeps a component.
+    // labelled; no pixel off support keeps a component.
     mask3_value(&mut unwrapped.output.connected_components, &support, 0);
     Ok(unwrapped)
 }
@@ -5652,30 +5021,6 @@ fn write_outputs(
         )?;
     }
     write_dem_error_layers(dir, &quality.velocity_terms, gt, epsg)?;
-    if let Some(qc) = quality.loop_closure {
-        write_f32("loop_closure_bad_count.tif", qc.bad_loop_count.view())?;
-        write_f32(
-            "loop_closure_worst_cycles.tif",
-            qc.worst_residual_cycles.view(),
-        )?;
-        if let Some(correction) = qc.correction.as_ref() {
-            write_f32(
-                "loop_closure_correction_status.tif",
-                correction.status.view(),
-            )?;
-            write_f32(
-                "loop_closure_corrected_count.tif",
-                correction.corrected_interferogram_count.view(),
-            )?;
-        }
-    }
-    for junction in quality.junction_steps.unwrap_or_default() {
-        write_f32_with_metadata(
-            &format!("junction_step_cycles_{:02}.tif", junction.summary.epoch),
-            junction.step_cycles.view(),
-            &[("UNITTYPE", "cycles"), ("DESCRIPTION", JUNCTION_STEP_NOTE)],
-        )?;
-    }
     if let Some(count) = quality.unwrap_interpolated_count {
         write_raster_with_metadata(
             &dir.join("unwrap_interpolated_count.tif"),
@@ -5687,30 +5032,6 @@ fn write_outputs(
                 ("UNITTYPE", "count"),
                 ("DESCRIPTION", UNWRAP_INTERPOLATED_COUNT_NOTE),
             ],
-        )?;
-    }
-    if let Some(flag) = quality.cycle_step_flag {
-        write_raster_with_metadata(
-            &dir.join("cycle_step_flag.tif"),
-            flag.view(),
-            gt,
-            epsg,
-            None,
-            &[("UNITTYPE", "count"), ("DESCRIPTION", CYCLE_STEP_FLAG_NOTE)],
-        )?;
-    }
-    for (k, band) in quality
-        .cycle_steps
-        .into_iter()
-        .flat_map(|steps| steps.axis_iter(Axis(0)).enumerate())
-    {
-        write_raster_with_metadata(
-            &dir.join(format!("cycle_step_{:02}.tif", k + 1)),
-            band.mapv(i16::from).view(),
-            gt,
-            epsg,
-            None,
-            &[("UNITTYPE", "cycles"), ("DESCRIPTION", CYCLE_STEP_NOTE)],
         )?;
     }
     if let Some(variance) = quality.displacement_variance {
@@ -5870,16 +5191,6 @@ struct QualityLayers<'a> {
     /// Seasonal amplitude in displacement units, peak day, and per-step
     /// magnitudes — present only when the time-function model is configured.
     velocity_terms: VelocityTermLayers<'a>,
-    /// Post-unwrap loop-closure QC, present only when the gate ran.
-    loop_closure: Option<&'a LoopClosureQc>,
-    /// Ministack-junction step rasters, present only when
-    /// `write_cycle_step_diagnostics` is set.
-    junction_steps: Option<&'a [JunctionStep]>,
-    /// Per-pixel count of detected whole-cycle steps; always written.
-    cycle_step_flag: Option<&'a Array2<u32>>,
-    /// Per-date detected steps, present only when `write_cycle_step_diagnostics`
-    /// is set.
-    cycle_steps: Option<&'a Array3<i8>>,
 }
 
 /// Emitted form of [`VelocityTerms`], already scaled to displacement units.
@@ -6020,7 +5331,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_network_closure_is_invariant_to_interferogram_gauge() {
+    fn network_solution_is_invariant_to_interferogram_gauge() {
         let mut cfg = DisplacementWorkflow {
             work_directory: std::env::temp_dir().join(format!(
                 "dolphin_closure_gauge_contract_{}",
@@ -6032,7 +5343,6 @@ mod tests {
         cfg.interferogram_network.max_bandwidth = Some(2);
         cfg.unwrap_options.unwrap_method = UnwrapMethod::Native;
         cfg.timeseries_options.use_coherence_weights = false;
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
         cfg.timeseries_options.write_velocity_uncertainty = true;
         cfg.timeseries_options.reference_point = Some((0, 0));
         let mut burst = seam_burst(0.0, 0.9);
@@ -6050,138 +5360,6 @@ mod tests {
                 (value + (date + 1) as f64 * row as f64 * 0.1).abs() < 1e-5,
                 "date={date} row={row} value={value}"
             );
-        }
-        let qc =
-            gdal::Dataset::open(cfg.work_directory.join("loop_closure_bad_count.tif")).unwrap();
-        let count = qc.rasterband(1).unwrap().read_band_as::<f64>().unwrap();
-        assert!(count.data().iter().all(|&n| n == 0.0));
-        std::fs::remove_dir_all(&cfg.work_directory).unwrap();
-    }
-
-    /// The junction support is three look radii on the wider axis (the eo
-    /// Fresno geometry: half-window 6x12 over strides 3x6 is a radius of two
-    /// output pixels, so a 13x13 support) and never narrower than the plain
-    /// 5x5 rule.
-    #[test]
-    fn junction_cycle_step_support_spans_three_look_radii() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.phase_linking.half_window = HalfWindow { y: 6, x: 12 };
-        cfg.output_options.strides = Strides { y: 3, x: 6 };
-        assert_eq!(junction_cycle_step_half_window(&cfg), 6);
-        cfg.phase_linking.half_window = HalfWindow { y: 5, x: 11 };
-        assert_eq!(junction_cycle_step_half_window(&cfg), 6);
-        cfg.phase_linking.half_window = HalfWindow { y: 1, x: 1 };
-        cfg.output_options.strides = Strides { y: 1, x: 1 };
-        assert_eq!(junction_cycle_step_half_window(&cfg), 3);
-        cfg.phase_linking.half_window = HalfWindow { y: 0, x: 0 };
-        assert_eq!(
-            junction_cycle_step_half_window(&cfg),
-            DEFAULT_CYCLE_STEP_HALF_WINDOW
-        );
-    }
-
-    /// The ministack boundaries the planner crossed are diagnosed on the raw
-    /// inverted series and always recorded in the provenance; the per-junction
-    /// rasters are opt-in.
-    #[test]
-    fn ministack_junction_steps_reach_provenance_and_opt_in_rasters() {
-        let run = |write_rasters: bool| {
-            let mut cfg = DisplacementWorkflow {
-                work_directory: std::env::temp_dir().join(format!(
-                    "dolphin_junction_steps_{write_rasters}_{}",
-                    std::process::id()
-                )),
-                ..DisplacementWorkflow::default()
-            };
-            cfg.cslc_file_list = dated_files(&["20230101", "20230113", "20230125", "20230206"]);
-            cfg.interferogram_network.max_bandwidth = Some(2);
-            cfg.unwrap_options.unwrap_method = UnwrapMethod::Native;
-            cfg.timeseries_options.use_coherence_weights = false;
-            cfg.timeseries_options.reference_point = Some((0, 0));
-            cfg.phase_linking.ministack_size = 2;
-            cfg.timeseries_options.write_cycle_step_diagnostics = write_rasters;
-            let mut burst = seam_burst(0.0, 0.9);
-            burst.pl = Array3::from_shape_fn((4, 3, 3), |(date, row, _)| {
-                Cf64::from_polar(1.0, date as f64 * (2.0 + row as f64 * 0.1))
-            });
-            burst.days = vec![0.0, 12.0, 24.0, 36.0];
-            burst.coverage.acquisition_count = 4;
-            burst.ministack_lengths = vec![4];
-            let out =
-                finish_displacement(&cfg, vec![burst], &[], None, DisplacementOutputPolicy::Full)
-                    .unwrap();
-            (cfg, out)
-        };
-        let (cfg, out) = run(false);
-        // The fixture pins `timeseries_options.reference_point`.
-        let reference = out.geometry_provenance.reference_selection.clone().unwrap();
-        let point = (reference.row, reference.col);
-        assert_eq!(Some(point), out.reference_point);
-        assert_eq!(reference.method, "configured");
-        assert_eq!(reference.temporal_coherence, out.temporal_coherence[point]);
-        let written_path = cfg
-            .work_directory
-            .join(crate::provenance::GEOMETRY_PROVENANCE_FILENAME);
-        assert!(std::fs::read_to_string(written_path)
-            .unwrap()
-            .contains("\"reference_selection\""));
-        let junctions = out
-            .geometry_provenance
-            .ministack_junctions
-            .expect("junction statistics are always recorded");
-        assert_eq!(junctions.ministack_size, 2);
-        let epochs: Vec<usize> = junctions.junctions.iter().map(|j| j.epoch).collect();
-        assert_eq!(
-            epochs,
-            vec![2],
-            "four dates in ministacks of two cross one boundary"
-        );
-        assert_eq!(junctions.junctions[0].evaluable_pixels, 9);
-        assert_eq!(junctions.junctions[0].fraction_over_quarter_cycle, 0.0);
-        assert_eq!(junctions.junctions[0].fraction_integer_cycle, 0.0);
-        assert!(!cfg
-            .work_directory
-            .join("junction_step_cycles_02.tif")
-            .exists());
-        let cycle_steps = out
-            .geometry_provenance
-            .cycle_steps
-            .expect("cycle-step statistics are always recorded");
-        assert_eq!(cycle_steps.flagged_pixels, 0);
-        assert_eq!(cycle_steps.half_window, DEFAULT_CYCLE_STEP_HALF_WINDOW);
-        assert_eq!(cycle_steps.junction_epochs, vec![2]);
-        assert_eq!(
-            [cycle_steps.junction_half_window, junctions.half_window],
-            [junction_cycle_step_half_window(&cfg); 2]
-        );
-        let epochs: Vec<usize> = cycle_steps.per_date.iter().map(|d| d.epoch).collect();
-        assert_eq!(epochs, vec![1, 2, 3]);
-        // A 3x3 frame leaves every pixel at least four same-component
-        // neighbours, so every step index judges the whole frame.
-        assert!(cycle_steps.per_date.iter().all(|d| d.evaluable_pixels == 9));
-        assert_eq!(out.publication_quality.cycle_step_flagged_pixels, 0);
-        assert_eq!(out.cycle_step_flag, Array2::<u32>::zeros((3, 3)));
-        let flag = dolphin_io::read_raster::<u32>(&cfg.work_directory.join("cycle_step_flag.tif"))
-            .unwrap();
-        assert_eq!(flag.data, Array2::<u32>::zeros((3, 3)));
-        assert!(!cfg.work_directory.join("cycle_step_02.tif").exists());
-        std::fs::remove_dir_all(&cfg.work_directory).unwrap();
-
-        let (cfg, _) = run(true);
-        let raster =
-            dolphin_io::read_raster::<f32>(&cfg.work_directory.join("junction_step_cycles_02.tif"))
-                .unwrap();
-        assert_eq!(raster.data.dim(), (3, 3));
-        // The row gradient of 0.1 rad/date puts every pixel within 0.02 cycle
-        // of the component median.
-        assert!(raster.data.iter().all(|value| value.abs() < 0.02));
-        for epoch in 1..=3 {
-            let steps = dolphin_io::read_raster::<i16>(
-                &cfg.work_directory
-                    .join(format!("cycle_step_{epoch:02}.tif")),
-            )
-            .unwrap();
-            assert_eq!(steps.data, Array2::<i16>::zeros((3, 3)));
         }
         std::fs::remove_dir_all(&cfg.work_directory).unwrap();
     }
@@ -6327,24 +5505,6 @@ mod tests {
                 dem_error_m: Some(Array2::from_elem((2, 2), 6.0)),
                 dem_error_sigma_m: Some(Array2::from_elem((2, 2), 7.0)),
             },
-            loop_closure: Some(LoopClosureQc {
-                bad_loop_count: Array2::from_elem((2, 2), 1.0),
-                evaluable_loop_count: Array2::from_elem((2, 2), 2.0),
-                worst_residual_cycles: Array2::from_elem((2, 2), 3.0),
-                unjudged_small_triple_pixels: 0,
-                small_root_triples: 0,
-                masked_interferograms: Array3::from_elem((1, 2, 2), true),
-                correction: Some(dolphin_timeseries::LoopClosureCorrection {
-                    status: Array2::from_elem(
-                        (2, 2),
-                        f64::from(PixelCorrection::Unevaluable as u8),
-                    ),
-                    corrected_interferogram_count: Array2::from_elem((2, 2), 4.0),
-                    corrected_per_band: Vec::new(),
-                }),
-            }),
-            junctions: Vec::new(),
-            cycle_steps: CycleStepDetection::unjudged(2, 2),
             temporal_coherence: Array2::from_elem((2, 2), 1.0),
             validity_mask,
             burst_coverage: Vec::new(),
@@ -6436,19 +5596,6 @@ mod tests {
             assert!(
                 products.velocity_terms.dem_error_sigma_m.as_ref().unwrap()[(row, col)].is_nan()
             );
-            // Loop-closure QC describes the analysed grid (#224): the gate is
-            // part of the publication mask, so masking these layers would hide
-            // why a pixel was dropped.
-            let loop_closure = products.loop_closure.as_ref().unwrap();
-            assert_eq!(loop_closure.bad_loop_count[(row, col)], 1.0);
-            assert_eq!(loop_closure.evaluable_loop_count[(row, col)], 2.0);
-            assert_eq!(loop_closure.worst_residual_cycles[(row, col)], 3.0);
-            let correction = loop_closure.correction.as_ref().unwrap();
-            assert_eq!(
-                correction.status[(row, col)],
-                f64::from(PixelCorrection::Unevaluable as u8)
-            );
-            assert_eq!(correction.corrected_interferogram_count[(row, col)], 4.0);
             for band in 0..2 {
                 assert!(products.disp_rad[(band, row, col)].is_nan());
                 assert!(products.crlb_sigma.as_ref().unwrap()[(band, row, col)].is_nan());
@@ -6479,10 +5626,6 @@ mod tests {
                 .unwrap()[(1, 0)],
             1.0
         );
-        assert_eq!(
-            products.loop_closure.as_ref().unwrap().bad_loop_count[(1, 0)],
-            1.0
-        );
     }
 
     #[test]
@@ -6496,17 +5639,6 @@ mod tests {
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
             velocity_model: VelocityModel::default(),
             velocity_terms: VelocityTerms::default(),
-            loop_closure: Some(LoopClosureQc {
-                bad_loop_count: Array2::from_shape_fn((6, 8), |(row, col)| (row * 10 + col) as f64),
-                evaluable_loop_count: Array2::from_elem((6, 8), 2.0),
-                worst_residual_cycles: Array2::from_elem((6, 8), 0.25),
-                unjudged_small_triple_pixels: 0,
-                small_root_triples: 0,
-                masked_interferograms: Array3::from_elem((1, 6, 8), false),
-                correction: None,
-            }),
-            junctions: Vec::new(),
-            cycle_steps: CycleStepDetection::unjudged(6, 8),
             temporal_coherence: Array2::from_elem((6, 8), 0.9),
             validity_mask: Array2::from_elem((6, 8), true),
             burst_coverage: Vec::new(),
@@ -6556,12 +5688,6 @@ mod tests {
         assert_eq!(diagnostics.valid_date_count.dim(), (3, 4));
         assert_eq!(diagnostics.valid_date_count[(0, 0)], 2);
         assert!(products.velocity_sigma_rad.as_ref().unwrap()[reference].is_nan());
-        let qc = products.loop_closure.as_ref().unwrap();
-        assert_eq!(qc.bad_loop_count.dim(), (3, 4));
-        assert_eq!(qc.evaluable_loop_count.dim(), (3, 4));
-        assert_eq!(qc.worst_residual_cycles.dim(), (3, 4));
-        assert_eq!(qc.masked_interferograms.dim(), (1, 3, 4));
-        assert_eq!(qc.bad_loop_count[(0, 0)], 23.0);
     }
 
     #[test]
@@ -6575,9 +5701,6 @@ mod tests {
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
             velocity_model: VelocityModel::default(),
             velocity_terms: VelocityTerms::default(),
-            loop_closure: None,
-            junctions: Vec::new(),
-            cycle_steps: CycleStepDetection::unjudged(4, 4),
             temporal_coherence: Array2::from_elem((4, 4), 0.9),
             validity_mask: Array2::from_elem((4, 4), true),
             burst_coverage: Vec::new(),
@@ -6835,19 +5958,6 @@ mod tests {
         );
     }
 
-    fn reference_options(method: ReferenceSelectionMethod) -> TimeseriesOptions {
-        TimeseriesOptions {
-            correlation_threshold: 0.5,
-            reference_selection: method,
-            ..TimeseriesOptions::default()
-        }
-    }
-
-    const BOTH_REFERENCE_METHODS: [ReferenceSelectionMethod; 2] = [
-        ReferenceSelectionMethod::LargestComponentCentroid,
-        ReferenceSelectionMethod::CoherentSupport,
-    ];
-
     #[test]
     fn automatic_reference_skips_a_nonfinite_displacement_candidate() {
         let quality = Array2::from_elem((5, 5), 0.9);
@@ -6856,24 +5966,20 @@ mod tests {
         let mut displacement = Array3::from_elem((3, 5, 5), 1.0);
         displacement[(1, 2, 2)] = f64::NAN;
 
-        for method in BOTH_REFERENCE_METHODS {
-            let (reference, _) = select_valid_reference_point(
-                &reference_options(method),
-                EdgeHalo::NONE,
-                quality.view(),
-                validity.view(),
-                displacement.view(),
-                components.view(),
-            )
-            .expect("another coherent finite reference remains");
+        let (reference, _) = select_valid_reference_point(
+            quality.view(),
+            validity.view(),
+            displacement.view(),
+            components.view(),
+        )
+        .expect("another coherent finite reference remains");
 
-            assert_ne!(reference, (2, 2), "{method:?}");
-            assert!(reference_pixel_is_valid(
-                validity.view(),
-                displacement.view(),
-                reference
-            ));
-        }
+        assert_ne!(reference, (2, 2));
+        assert!(reference_pixel_is_valid(
+            validity.view(),
+            displacement.view(),
+            reference
+        ));
     }
 
     #[test]
@@ -6883,209 +5989,15 @@ mod tests {
         let components = Array3::<u32>::ones((2, 3, 3));
         let displacement = Array3::from_elem((2, 3, 3), f64::NAN);
 
-        for method in BOTH_REFERENCE_METHODS {
-            assert_eq!(
-                select_valid_reference_point(
-                    &reference_options(method),
-                    EdgeHalo::NONE,
-                    quality.view(),
-                    validity.view(),
-                    displacement.view(),
-                    components.view(),
-                ),
-                None,
-                "{method:?}"
-            );
-        }
-    }
-
-    /// Regression: with `largest_component_centroid` the workflow picks exactly
-    /// what it picked before `coherent_support` existed (pins recorded from the
-    /// pre-change code on this fixture), whatever the coherence floor says.
-    #[test]
-    fn legacy_reference_option_reproduces_the_original_choice() {
-        let mut quality =
-            Array2::from_shape_fn((12, 15), |(r, c)| ((r * 7 + c * 13) % 17) as f64 / 17.0);
-        quality[(5, 6)] = f64::NAN;
-        quality[(0, 0)] = f64::NAN;
-        let validity = Array2::from_elem((12, 15), true);
-        let components = Array3::<u32>::ones((3, 12, 15));
-        let displacement = Array3::<f64>::zeros((2, 12, 15));
-        for (threshold, expected) in [(0.2, (6, 7)), (0.5, (1, 2)), (0.8, (0, 5))] {
-            let options = TimeseriesOptions {
-                correlation_threshold: threshold,
-                reference_selection: ReferenceSelectionMethod::LargestComponentCentroid,
-                reference_coherence_floor: 0.1,
-                ..TimeseriesOptions::default()
-            };
-            let (point, selection) = select_valid_reference_point(
-                &options,
-                EdgeHalo::NONE,
-                quality.view(),
-                validity.view(),
-                displacement.view(),
-                components.view(),
-            )
-            .unwrap();
-            assert_eq!(point, expected, "threshold {threshold}");
-            assert_eq!(selection, ReferenceSelection::LARGEST_COMPONENT_CENTROID);
-        }
-    }
-
-    /// With no pixel above the floor, `coherent_support` returns the legacy
-    /// choice and records that it fell back.
-    #[test]
-    fn coherent_support_falls_back_to_the_legacy_rule_and_records_it() {
-        let mut quality = Array2::from_elem((5, 7), 0.6);
-        quality[(0, 0)] = 0.84;
-        let validity = Array2::from_elem((5, 7), true);
-        let components = Array3::<u32>::ones((2, 5, 7));
-        let displacement = Array3::<f64>::zeros((2, 5, 7));
-        let options = reference_options(ReferenceSelectionMethod::CoherentSupport);
-        let (point, selection) = select_valid_reference_point(
-            &options,
-            EdgeHalo::NONE,
-            quality.view(),
-            validity.view(),
-            displacement.view(),
-            components.view(),
-        )
-        .unwrap();
-        let legacy = select_reference_point(quality.view(), options.correlation_threshold);
-        assert_eq!(Some(point), legacy);
-        assert!(selection.fell_back);
-        assert_eq!(selection.method, "largest_component_centroid");
-        assert_eq!(selection.coherence_floor, Some(0.85));
-        assert_eq!(selection.candidate_pool_pixels, Some(0));
-        assert_eq!(selection.candidate_region_pixels, None);
-    }
-
-    /// `coherent_support` draws from the largest joint unwrap component (the
-    /// region publication keeps), even when a bigger coherent patch sits in a
-    /// smaller component, and records its pool and region sizes.
-    #[test]
-    fn coherent_support_stays_in_the_largest_unwrap_component() {
-        let (rows, cols) = (6, 10);
-        let mut quality = Array2::from_elem((rows, cols), 0.5);
-        // Columns 0..=6 are unwrap component 1 in every interferogram; columns
-        // 7..=9 are component 2 in the second one, so they form a smaller joint
-        // component. The coherent patch there is larger than the one in the
-        // main component.
-        for r in 0..rows {
-            for c in 7..cols {
-                quality[(r, c)] = 0.95;
-            }
-        }
-        for r in 1..=2 {
-            for c in 1..=2 {
-                quality[(r, c)] = 0.9;
-            }
-        }
-        let mut components = Array3::<u32>::ones((2, rows, cols));
-        components.slice_mut(s![1, .., 7..]).fill(2);
-        let validity = Array2::from_elem((rows, cols), true);
-        let displacement = Array3::<f64>::zeros((2, rows, cols));
-        let options = reference_options(ReferenceSelectionMethod::CoherentSupport);
-        let (point, selection) = select_valid_reference_point(
-            &options,
-            EdgeHalo::NONE,
-            quality.view(),
-            validity.view(),
-            displacement.view(),
-            components.view(),
-        )
-        .unwrap();
-        assert!(
-            (1..=2).contains(&point.0) && (1..=2).contains(&point.1),
-            "{point:?}"
-        );
-        assert_eq!(selection.method, "coherent_support");
-        assert_eq!(selection.method_version, COHERENT_SUPPORT_METHOD_VERSION);
-        assert!(!selection.fell_back);
-        assert_eq!(selection.candidate_pool_pixels, Some(4));
-        assert_eq!(selection.candidate_region_pixels, Some(4));
-        // The legacy rule ignores both coherence and unwrap components.
-        let (legacy, _) = select_valid_reference_point(
-            &reference_options(ReferenceSelectionMethod::LargestComponentCentroid),
-            EdgeHalo::NONE,
-            quality.view(),
-            validity.view(),
-            displacement.view(),
-            components.view(),
-        )
-        .unwrap();
-        assert_ne!(legacy, point);
-    }
-
-    /// The halo is the phase-linking half-window in output pixels, rounded up:
-    /// OPERA-like half-window (7, 14) at strides (3, 6) gives three rows and
-    /// three columns, measured in the processing grid.
-    #[test]
-    fn edge_halo_is_the_phase_linking_half_window_in_output_pixels() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.phase_linking.half_window = dolphin_core::HalfWindow { y: 7, x: 14 };
-        cfg.output_options.strides = dolphin_core::Strides { y: 3, x: 6 };
-        let halo = EdgeHalo::of(&cfg, (0, 0), (20, 30));
-        assert_eq!((halo.rows, halo.cols), (3, 3));
-        for point in [(0, 10), (2, 10), (17, 10), (10, 0), (10, 2), (10, 27)] {
-            assert!(halo.excludes(point), "{point:?}");
-        }
-        for point in [(3, 3), (16, 26), (10, 15)] {
-            assert!(!halo.excludes(point), "{point:?}");
-        }
-        // A bounded target is judged by its place in the processing grid.
-        let target = EdgeHalo::of(&cfg, (5, 5), (20, 30));
-        assert!(!target.excludes((0, 0)));
-        assert!(target.excludes((12, 0)));
-    }
-
-    /// eo #758, Fresno T144: `coherent_support` chose row 3 of the grid, on a
-    /// coherent strip that the processing-window cut runs through. A coherent
-    /// region touching the edge must yield an interior pixel; without the halo
-    /// the top-ranked pixel sits on the edge.
-    #[test]
-    fn coherent_support_keeps_the_reference_off_the_grid_edge() {
-        let (rows, cols) = (12, 12);
-        let mut quality = Array2::from_elem((rows, cols), 0.5);
-        // A coherent strip down the full height of columns 4..=7, strongest
-        // in the top rows where the processing window was cut.
-        for r in 0..rows {
-            for c in 4..=7 {
-                quality[(r, c)] = if r < 2 { 0.99 } else { 0.9 };
-            }
-        }
-        let validity = Array2::from_elem((rows, cols), true);
-        let components = Array3::<u32>::ones((2, rows, cols));
-        let displacement = Array3::<f64>::zeros((2, rows, cols));
-        let options = reference_options(ReferenceSelectionMethod::CoherentSupport);
-        let select = |halo| {
+        assert_eq!(
             select_valid_reference_point(
-                &options,
-                halo,
                 quality.view(),
                 validity.view(),
                 displacement.view(),
                 components.view(),
-            )
-            .unwrap()
-        };
-        let (unguarded, _) = select(EdgeHalo::NONE);
-        assert!(
-            unguarded.0 < 2,
-            "fixture must put the unguarded pick on the edge: {unguarded:?}"
+            ),
+            None
         );
-        let halo = EdgeHalo {
-            rows: 3,
-            cols: 3,
-            origin: (0, 0),
-            grid: (rows, cols),
-        };
-        let (point, selection) = select(halo);
-        assert!(!halo.excludes(point), "{point:?}");
-        assert!((4..=7).contains(&point.1), "{point:?}");
-        assert_eq!(selection.method, "coherent_support");
-        assert!(!selection.fell_back);
-        assert_eq!(selection.method_version, COHERENT_SUPPORT_METHOD_VERSION);
     }
 
     /// Issue #40: the SBAS network-inversion misclosure and the temporal
@@ -7318,8 +6230,7 @@ mod tests {
     }
 
     /// The emitted estimator is post-gauge unit-precision on both paths, under
-    /// both temporal models — the identity eo persists and
-    /// `validate_fixed_cube_semantics` pins.
+    /// both temporal models.
     #[test]
     fn the_point_estimator_is_always_post_gauge_unit_precision() {
         let days: Vec<f64> = (0..6).map(|t| f64::from(t) * 12.0).collect();
@@ -7455,10 +6366,6 @@ mod tests {
                 velocity_diagnostics: None,
                 connected_components: &connected_components,
                 velocity_terms: VelocityTermLayers::default(),
-                loop_closure: None,
-                junction_steps: None,
-                cycle_step_flag: None,
-                cycle_steps: None,
             },
             Some(32611),
             [0.0, 30.0, 0.0, 30.0, 0.0, -30.0],
@@ -7608,7 +6515,6 @@ mod tests {
                 validity[(1, 1)] = false;
             }
             let selected = final_spatial_reference(
-                &cfg,
                 None,
                 coherence.view(),
                 validity.view(),
@@ -7630,37 +6536,31 @@ mod tests {
         }
     }
 
-    /// The final reference is required for velocity uncertainty while any
-    /// displacement-valid pixel exists; once none does, its absence is a typed
-    /// outcome for publication rather than a terminal failure.
+    /// dolphin's rule falls back to the coherence maximum, so a reference exists
+    /// while any pixel is valid on every date; once none is, its absence is a
+    /// typed outcome for publication rather than a terminal failure.
     #[test]
     fn final_reference_is_unavailable_only_when_nothing_is_displacement_valid() {
         let mut cfg = DisplacementWorkflow::default();
-        // A threshold rule: dolphin's falls back to the coherence maximum, so it
-        // always finds a reference while any pixel is referenceable.
-        cfg.timeseries_options.reference_selection = ReferenceSelectionMethod::CoherentSupport;
         cfg.timeseries_options.write_velocity_uncertainty = true;
         cfg.timeseries_options.correlation_threshold = 0.5;
         let coherence = Array2::from_elem((2, 2), 0.3);
         let validity = Array2::from_elem((2, 2), true);
-        let finite = Array3::zeros((2, 2, 2));
+        let mut finite = Array3::from_elem((2, 2, 2), f64::NAN);
+        finite.slice_mut(s![.., 0, 1]).fill(0.0);
         let components = Array3::<u32>::ones((2, 2, 2));
-        let error = final_spatial_reference(
-            &cfg,
+        let selected = final_spatial_reference(
             None,
             coherence.view(),
             validity.view(),
             finite.view(),
             components.view(),
         )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("requires a displacement-valid final spatial reference"));
+        .unwrap();
+        assert_eq!(selected.unwrap().0, (0, 1));
 
         let empty = Array3::from_elem((2, 2, 2), f64::NAN);
         let selected = final_spatial_reference(
-            &cfg,
             None,
             coherence.view(),
             validity.view(),
@@ -7671,7 +6571,7 @@ mod tests {
         assert_eq!(selected, None);
     }
 
-    /// A frame the loop-closure gate masked entirely publishes as an unavailable
+    /// A frame with no pixel valid on every date publishes as an unavailable
     /// product with the reason in its provenance, rather than dying on the
     /// reference selection.
     #[test]
@@ -7682,7 +6582,6 @@ mod tests {
             std::process::id()
         ));
         cfg.timeseries_options.write_velocity_uncertainty = true;
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
         let pairs = vec![(0, 1), (1, 2), (0, 2)];
         let products = SpatialProducts {
             disp_rad_uncorrected: None,
@@ -7691,17 +6590,6 @@ mod tests {
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
             velocity_model: VelocityModel::default(),
             velocity_terms: VelocityTerms::default(),
-            loop_closure: Some(LoopClosureQc {
-                bad_loop_count: Array2::from_elem((2, 2), 1.0),
-                evaluable_loop_count: Array2::from_elem((2, 2), 1.0),
-                worst_residual_cycles: Array2::from_elem((2, 2), 1.0),
-                unjudged_small_triple_pixels: 0,
-                small_root_triples: 0,
-                masked_interferograms: Array3::from_elem((1, 2, 2), true),
-                correction: None,
-            }),
-            junctions: Vec::new(),
-            cycle_steps: CycleStepDetection::unjudged(2, 2),
             temporal_coherence: Array2::from_elem((2, 2), 0.9),
             validity_mask: Array2::from_elem((2, 2), true),
             burst_coverage: Vec::new(),
@@ -7742,13 +6630,9 @@ mod tests {
         assert_eq!(out.reference_point, None);
         assert!(out.validity_mask.iter().all(|&valid| !valid));
         let quality = &out.publication_quality;
-        assert_eq!(quality.closure_qc_status, "evaluated");
         match &quality.spatial_reference {
             SpatialReferenceStatus::Unavailable { reason } => {
-                assert!(
-                    reason.contains("loop closure masked 4 of 4"),
-                    "reason should name the closure mask: {reason}"
-                );
+                assert!(reason.contains("of 4 analysed pixels"), "{reason}");
             }
             SpatialReferenceStatus::Selected => panic!("no reference can exist"),
         }
@@ -7781,9 +6665,6 @@ mod tests {
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
             velocity_model: VelocityModel::default(),
             velocity_terms: VelocityTerms::default(),
-            loop_closure: None,
-            junctions: Vec::new(),
-            cycle_steps: CycleStepDetection::unjudged(4, 4),
             temporal_coherence: Array2::from_elem((4, 4), 0.9),
             validity_mask: Array2::from_elem((4, 4), true),
             burst_coverage: Vec::new(),
@@ -8498,7 +7379,6 @@ mod tests {
                 Some((1, 0)),
                 None,
                 support.view(),
-                None,
             )
             .unwrap();
             assert!(disp
@@ -8654,10 +7534,6 @@ mod tests {
                     velocity_diagnostics: Some(&diagnostics),
                     connected_components: &conncomp,
                     velocity_terms: VelocityTermLayers::default(),
-                    loop_closure: None,
-                    junction_steps: None,
-                    cycle_step_flag: None,
-                    cycle_steps: None,
                 },
                 Some(32614),
                 gt,
@@ -8817,9 +7693,6 @@ mod tests {
             velocity_estimator: VelocityEstimator::LinearPostGaugeUnitPrecision,
             velocity_model: VelocityModel::default(),
             velocity_terms: VelocityTerms::default(),
-            loop_closure: None,
-            junctions: Vec::new(),
-            cycle_steps: CycleStepDetection::unjudged(2, 2),
             temporal_coherence: Array2::from_elem((2, 2), 0.9),
             validity_mask: Array2::from_elem((2, 2), true),
             burst_coverage: Vec::new(),
@@ -8868,10 +7741,6 @@ mod tests {
                 velocity_diagnostics: None,
                 connected_components: &spatial.unwrap_connected_components,
                 velocity_terms: VelocityTermLayers::default(),
-                loop_closure: None,
-                junction_steps: None,
-                cycle_step_flag: None,
-                cycle_steps: None,
             },
             Some(32614),
             spatial.geotransform,
@@ -9001,53 +7870,6 @@ mod tests {
         assert!(error.contains("interpolation_cor_threshold"), "{error}");
     }
 
-    /// Issue #192: an unset output reference plans dolphin v0.42.9's
-    /// `always_first` rule, the newest carried compressed SLC, and the junction
-    /// provenance records the reference each later ministack actually used. An
-    /// explicit 0 references the output to the oldest carried compressed SLC
-    /// while compression stays on the newest (`stack.py:568-591`).
-    #[test]
-    fn default_workflow_references_the_newest_compressed_slc_and_records_it() {
-        let references = |cfg: &DisplacementWorkflow| {
-            let series = Array3::<f64>::zeros((59, 2, 2));
-            let components = Array3::<u32>::ones((59, 2, 2));
-            let pairs: Vec<(usize, usize)> = (0..59).map(|k| (k, k + 1)).collect();
-            phase_step_diagnostics(cfg, series.view(), components.view(), &pairs)
-                .unwrap()
-                .junctions
-                .iter()
-                .map(|junction| {
-                    let reference = junction.summary.reference.unwrap();
-                    (
-                        reference.num_compressed,
-                        reference.output_reference_idx,
-                        reference.compressed_reference_idx,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.phase_linking.ministack_size = 15;
-        cfg.phase_linking.max_num_compressed = 5;
-        assert_eq!(cfg.phase_linking.output_reference_idx, None);
-        assert_eq!(
-            cfg.phase_linking.compressed_slc_plan,
-            CompressedSlcPlan::AlwaysFirst
-        );
-        let newest = vec![(1, 0, 0), (2, 1, 1), (3, 2, 2)];
-        assert_eq!(references(&cfg), newest);
-        cfg.phase_linking.output_reference_idx = Some(0);
-        assert_eq!(
-            references(&cfg),
-            vec![(1, 0, 0), (2, 0, 1), (3, 0, 2)],
-            "an explicit 0 is index 0, as in dolphin's planner"
-        );
-        cfg.phase_linking.output_reference_idx = None;
-
-        cfg.phase_linking.compressed_slc_plan = CompressedSlcPlan::AlwaysFirstLegacy;
-        assert_eq!(references(&cfg), vec![(1, 0, 0), (2, 0, 0), (3, 0, 0)]);
-    }
-
     #[test]
     fn workflow_phase_linking_options_map_to_sequential_config() {
         let mut cfg = DisplacementWorkflow::default();
@@ -9062,9 +7884,8 @@ mod tests {
         cfg.phase_linking.shp_alpha = 0.007;
         cfg.phase_linking.compressed_slc_plan = CompressedSlcPlan::LastPerMinistack;
         cfg.phase_linking.write_crlb = false;
-        cfg.phase_linking.write_closure_phase = false;
         cfg.phase_linking.calc_average_coh = true;
-        cfg.phase_linking.correct_phase_bias = true;
+        cfg.phase_linking.write_closure_phase = true;
         cfg.output_options.strides = Strides { y: 2, x: 3 };
         cfg.timeseries_options.use_coherence_weights = false;
         cfg.timeseries_options.write_velocity_uncertainty = false;
@@ -9085,10 +7906,9 @@ mod tests {
             CompressedSlcPlan::LastPerMinistack
         );
         assert!(!mapped.compute_crlb);
-        assert!(mapped.compute_closure_phase, "phase-bias forces closure");
+        assert!(mapped.compute_closure_phase);
         assert!(mapped.compute_average_coherence);
 
-        cfg.phase_linking.correct_phase_bias = false;
         cfg.phase_linking.write_closure_phase = true;
         cfg.timeseries_options.use_coherence_weights = true;
         let forced = sequential_config(&cfg);
@@ -9586,178 +8406,6 @@ mod tests {
         assert!(updated.cslc_file_list.iter().all(|path| !path.exists()));
     }
 
-    /// Issue #24: the gate is off by default, so the unwrapped stack reaches the
-    /// solve untouched.
-    #[test]
-    fn loop_closure_gate_is_off_by_default() {
-        let cfg = DisplacementWorkflow::default();
-        let pairs = vec![(0, 1), (1, 2), (0, 2)];
-        let mut dphi = Array3::from_shape_fn((3, 2, 2), |(k, _, _)| k as f64);
-        let original = dphi.clone();
-        let components = one_component(&dphi);
-        assert!(
-            apply_loop_closure_qc(&cfg, &mut dphi, components.view(), &pairs)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(dphi, original);
-    }
-
-    /// Enabled on a single-reference network it is a no-op with a warning, not an
-    /// error: there are no loops to close, and that is a configuration mismatch
-    /// rather than bad data.
-    #[test]
-    fn loop_closure_gate_is_a_no_op_without_loops() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        let pairs = vec![(0, 1), (0, 2), (0, 3)];
-        let mut dphi = Array3::from_shape_fn((3, 2, 2), |(k, _, _)| k as f64);
-        let original = dphi.clone();
-        let components = one_component(&dphi);
-        assert!(
-            apply_loop_closure_qc(&cfg, &mut dphi, components.view(), &pairs)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(dphi, original);
-    }
-
-    /// Enabled on a network with loops, a 2π error is masked out of the
-    /// interferogram that carries it before the solve sees it.
-    #[test]
-    fn loop_closure_gate_masks_a_cycle_error() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        let pairs = vec![(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)];
-        let phase = [0.0, 1.3, 2.9, 4.1];
-        let mut dphi = Array3::from_shape_fn((pairs.len(), 4, 4), |(k, _, _)| {
-            let (i, j) = pairs[k];
-            phase[j] - phase[i]
-        });
-        dphi[(2, 1, 1)] += std::f64::consts::TAU;
-        let components = one_component(&dphi);
-
-        let qc = apply_loop_closure_qc(&cfg, &mut dphi, components.view(), &pairs)
-            .unwrap()
-            .expect("qc ran");
-        assert!(qc.bad_loop_count[(1, 1)] > 0.0);
-        for (k, value) in dphi.slice(s![.., 1, 1]).iter().enumerate() {
-            assert_eq!(value.is_nan(), k == 2, "interferogram {:?}", pairs[k]);
-        }
-        assert!(dphi.slice(s![.., 0, 0]).iter().all(|v| v.is_finite()));
-    }
-
-    /// Issue #142: with the correction on, the same kind of error on a
-    /// redundant network is repaired before the gate, so the gate passes the
-    /// pixel with its true values and the QC carries the correction's record.
-    #[test]
-    fn loop_closure_correction_repairs_before_the_gate() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        cfg.timeseries_options.correct_unwrap_loop_errors = true;
-        let pairs = build_network(
-            6,
-            &[0.0, 12.0, 24.0, 36.0, 48.0, 60.0],
-            &NetworkConfig {
-                max_bandwidth: Some(2),
-                ..Default::default()
-            },
-        );
-        let phase = [0.0, 1.3, 2.9, 3.4, 5.0, 6.1];
-        let clean = Array3::from_shape_fn((pairs.len(), 5, 5), |(k, _, _)| {
-            let (i, j) = pairs[k];
-            phase[j] - phase[i]
-        });
-        let mut dphi = clean.clone();
-        let erred = pairs.iter().position(|&pair| pair == (2, 3)).unwrap();
-        dphi[(erred, 1, 1)] -= std::f64::consts::TAU;
-        let components = one_component(&dphi);
-
-        let qc = apply_loop_closure_qc(&cfg, &mut dphi, components.view(), &pairs)
-            .unwrap()
-            .expect("qc ran");
-        assert!(!qc.failed_mask().iter().any(|&bad| bad));
-        assert!((&dphi - &clean).iter().all(|v| v.abs() < 1e-12));
-        let correction = qc.correction.expect("correction ran");
-        assert_eq!(correction.corrected_interferogram_count[(1, 1)], 1.0);
-        assert_eq!(correction.corrected_per_band[erred], 1);
-    }
-
-    /// The correction has no QC of its own: it is refused without the gate.
-    #[test]
-    fn loop_closure_correction_requires_the_gate() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.timeseries_options.correct_unwrap_loop_errors = true;
-        let error = validate_config(&cfg).unwrap_err().to_string();
-        assert!(
-            error.contains("requires mask_unwrap_loop_errors"),
-            "{error}"
-        );
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        validate_config(&cfg).unwrap();
-    }
-
-    /// No pixel is exempt from unwrap errors. Referencing every interferogram to
-    /// one pixel before closure charged that pixel's error to every other pixel's
-    /// loops (T013-026608-IW2, 2026-09-14: 41,835 of 41,850 pixels masked). Only
-    /// the pixel with the error may be flagged, whatever its position.
-    #[test]
-    fn closure_does_not_inherit_the_reference_pixels_error() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        let pairs = vec![(0, 1), (0, 2), (1, 2)];
-        let phase = [0.0, 1.3, 2.9];
-        let mut phases = Array3::from_shape_fn((pairs.len(), 4, 5), |(k, _, col)| {
-            let (i, j) = pairs[k];
-            phase[j] - phase[i] + col as f64 * 0.1 + [0.0, std::f64::consts::TAU, 0.0][k]
-        });
-        phases[(2, 0, 0)] += std::f64::consts::TAU;
-        let components = one_component(&phases);
-        let qc = apply_loop_closure_qc(&cfg, &mut phases, components.view(), &pairs)
-            .unwrap()
-            .unwrap();
-        let flagged: Vec<(usize, usize)> = qc
-            .failed_mask()
-            .indexed_iter()
-            .filter(|(_, &bad)| bad)
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(flagged, vec![(0, 0)]);
-        assert!(phases.slice(s![.., 1, 2]).iter().all(|v| v.is_finite()));
-    }
-
-    /// Closure is judged on the observations as unwrapped. Subtracting a
-    /// reference pixel first added that pixel's sub-cycle noise to every other
-    /// pixel's residual; without it, noise at one pixel stays at that pixel.
-    #[test]
-    fn one_pixels_noise_stays_out_of_every_other_residual() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        let pairs = vec![(0, 1), (0, 2), (1, 2)];
-        let phase = [0.0, 1.3, 2.9];
-        let mut phases = Array3::from_shape_fn((pairs.len(), 4, 4), |(k, _, _)| {
-            let (i, j) = pairs[k];
-            phase[j] - phase[i]
-        });
-        phases[(1, 0, 0)] += 0.4 * std::f64::consts::TAU;
-        let components = one_component(&phases);
-        let qc = apply_loop_closure_qc(&cfg, &mut phases, components.view(), &pairs)
-            .unwrap()
-            .unwrap();
-        assert!((qc.worst_residual_cycles[(0, 0)] - 0.4).abs() < 1e-12);
-        for (index, &worst) in qc.worst_residual_cycles.indexed_iter() {
-            if index != (0, 0) {
-                assert!(worst < 1e-12, "{index:?} carries {worst} cycles");
-            }
-        }
-        assert!(phases.iter().all(|v| v.is_finite()));
-    }
-
-    /// Every interferogram unwrapped as one connected component.
-    fn one_component(unwrapped: &Array3<f64>) -> Array3<u32> {
-        Array3::from_elem(unwrapped.dim(), 1)
-    }
-
     fn dated_files(dates: &[&str]) -> Vec<PathBuf> {
         dates
             .iter()
@@ -10041,9 +8689,6 @@ mod tests {
                 relaxation: Vec::new(),
                 dem_error_sensitivity: Vec::new(),
             },
-            loop_closure: None,
-            junctions: Vec::new(),
-            cycle_steps: CycleStepDetection::unjudged(4, 4),
             velocity_terms: VelocityTerms::default(),
             temporal_coherence: Array2::from_elem((4, 4), 0.9),
             validity_mask: Array2::from_elem((4, 4), true),

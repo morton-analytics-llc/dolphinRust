@@ -7,25 +7,20 @@
 //! (`config/`) and the burst-parallel executor.
 #![warn(missing_docs)]
 
-pub mod acquisition_screening;
 pub mod baseline;
 pub mod burst;
 pub mod corrections;
 pub mod crop;
 pub mod dates;
 pub mod displacement;
-pub mod fixed_cube;
 pub mod ionosphere_screens;
 pub mod pairs;
-pub mod phase_steps;
 pub mod provenance;
 pub mod scattering;
 pub mod sequential;
 pub mod tiling;
 pub mod unwrap_backend;
-pub mod window_datum;
 
-pub use acquisition_screening::{AcquisitionScreen, CoherenceScreen};
 pub use baseline::{orbit_pair_baseline, pair_baseline, PairBaseline};
 pub use crop::{
     bounded_output_grid, BoundsError, ProcessingBoundsProvenance, UnwrapComponentProvenance,
@@ -35,7 +30,6 @@ pub use displacement::{
     update_displacement, CoverageError, DisplacementOutput, DisplacementOutputPolicy,
     DisplacementState, VelocityEstimator,
 };
-pub use fixed_cube::{write_fixed_cube_bundle, FixedCubeReceipt};
 pub use pairs::{
     plan_pairs, run_pairs, PairAcquisition, PairFile, PairPlan, PairRecord, PairsConfig,
     PairsIndex, PairsMode, PlannedPair, PAIRS_INDEX_FILENAME,
@@ -54,8 +48,4 @@ pub use sequential::{
 };
 pub use unwrap_backend::{
     NativeUnwrapBackend, SnaphuBackend, TophuBackend, UnwrapBackend, WhirlwindBackend,
-};
-pub use window_datum::{
-    estimate_window_datum, DatumAnchor, DatumError, DatumOptions, DatumWindow, OverlapResidual,
-    WindowDatum,
 };

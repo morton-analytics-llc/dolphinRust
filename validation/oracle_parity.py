@@ -4,10 +4,9 @@
 Runs dolphin (the Python oracle, version pinned in ``oracle_parity.json``) and
 dolphinRust with the GroundPulse production configuration on the same cropped
 real CSLC stack, then fails unless dolphinRust keeps as many valid pixels as the
-oracle, matches its temporal coherence, and agrees on velocity. Every step the
-oracle does not have (loop-closure QC, phase-bias correction, the polarimetric
-VV+VH path) is run on and off on the same stack, and the gate fails if turning
-one on removes more valid pixels than its documented allowance. Thresholds and
+oracle, matches its temporal coherence, and agrees on velocity. The polarimetric VV+VH
+path, which the oracle does not have, is run on and off on the same stack, and
+the gate fails if turning it on removes more valid pixels than its documented allowance. Thresholds and
 their rationale live in ``oracle_parity.json``.
 
   build: crop a dolphin-l1 CSLC stack into the fixture directory
@@ -47,8 +46,7 @@ SPEC = json.loads((HERE / "oracle_parity.json").read_text())
 
 # GroundPulse's production configuration for Sentinel-1 (eo gp-dolphin
 # `displacement_config`): strides, ministack, window, network and PS threshold.
-# Reference selection and loop-error masking stay at dolphinRust's defaults,
-# which follow dolphin.
+# Reference selection follows dolphin.
 PRODUCTION = SPEC["production_config"]
 
 
@@ -160,7 +158,6 @@ def rust_config(files: list[Path], work: Path, arm: dict, unwrap_method: str) ->
         "input_options:",
         "  subdataset: /data/VV",
         f"  wavelength: {SPEC['wavelength_m']}",
-        f"  screen_incoherent_acquisitions: {str(arm.get('screen_incoherent_acquisitions', False)).lower()}",
         "cslc_file_list:",
         *[f"  - {f}" for f in files],
         "output_options:",
@@ -171,7 +168,6 @@ def rust_config(files: list[Path], work: Path, arm: dict, unwrap_method: str) ->
         "  shp_method: rect",
         "  calc_average_coh: true",
         "  write_crlb: false",
-        f"  correct_phase_bias: {str(arm.get('correct_phase_bias', False)).lower()}",
         "ps_options:",
         "  enabled: true",
         f"  amp_dispersion_threshold: {p['amp_dispersion_threshold']}",
@@ -179,8 +175,6 @@ def rust_config(files: list[Path], work: Path, arm: dict, unwrap_method: str) ->
         f"  max_bandwidth: {p['max_bandwidth']}",
         "unwrap_options:",
         f"  unwrap_method: {unwrap_method}",
-        "timeseries_options:",
-        f"  mask_unwrap_loop_errors: {str(arm.get('mask_unwrap_loop_errors', False)).lower()}",
         f"work_directory: {work}",
     ]
     if arm.get("channels"):

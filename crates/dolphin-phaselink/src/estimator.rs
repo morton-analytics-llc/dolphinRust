@@ -166,16 +166,6 @@ fn hadamard(real: &Mat<f64>, c: ArrayView2<Cf64>) -> Mat<c64> {
     })
 }
 
-/// Real eigenvalues of a Hermitian ndarray matrix (no eigenvectors).
-pub(crate) fn selfadjoint_eig_values(m: &Array2<Cf64>) -> Vec<f64> {
-    let n = m.nrows();
-    let faer_matrix = Mat::from_fn(n, n, |i, j| c64::new(m[(i, j)].re, m[(i, j)].im));
-    faer_matrix
-        .selfadjoint_eigenvalues(Side::Lower)
-        .into_iter()
-        .collect()
-}
-
 /// Selfadjoint eigendecomposition: ascending real eigenvalues + eigenvectors.
 fn selfadjoint_eig(m: &Mat<c64>) -> (Vec<f64>, Mat<c64>) {
     let eig = m.selfadjoint_eigendecomposition(Side::Lower);

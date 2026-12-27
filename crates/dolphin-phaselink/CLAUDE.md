@@ -24,17 +24,6 @@ optimize. All math in `Cf64`.
   `Γ ← (1−β)Γ + βI`, threshold near-zero entries, Cholesky-invert (no jitter; only the CRLB path adds one),
   inverse iteration (shift μ=0.99). **On singular `Γ⁻¹` (NaN), fall back to EVD** — this
   fallback is part of the algorithm, keep it.
-- **Heuristic quality** (`heuristic_quality`, Heimpel et al. arXiv:2510.24512v2; **not in
-  dolphin**, not wired into outputs): ED goodness of fit `F = (λ − f_min)/(f_max − f_min)` (EW:
-  `λ_max(Φ)`, bounds `1..N`; ML: `λ_max(−Γ⁻¹ ⊙ C)`, bounds `tr/N..−1`) rescaled above the
-  Table 3 sigmoid noise floor (fitted only for `4 ≤ N ≤ 100`, `9 ≤ W ≤ 7000`, ML `W ≥ 3N` —
-  outside is an error); ambiguity from the second eigenvalue; equal/coherence-weighted
-  triplet closure. No CW-ED: the paper's CW floor contradicts its own `λ_max(|T|)` bound.
-- **COFI-PL** (`cofi`, Vu et al. arXiv:2403.08646; **not in dolphin**, not wired into config):
-  `min wᴴMw` over unit-modulus `w`, `M = −C ⊙ |C|` (LS) or `Ψ̃⁻¹ ⊙ C` (KL, `Ψ̃` = EMI's `Γ`);
-  MM update `w ← exp(j∠((λ_max I − M)w))` from the EVD (LS) / EMI (KL) phase. Singular `Ψ̃` is
-  an error, no fallback. Validate analytically: `C = Ψ ⊙ θθᴴ` ⇒ optimum `θ` (KL objective = `n`,
-  Fiedler), plus torus stationarity `Im(w̄ᵢ(Mw)ᵢ) = 0`.
 - Eigensolvers: power / inverse iteration are dolphin's approach; we are free to use faer's
   direct dense eigensolvers if faster, as long as the result converges to the correct
   eigenvector. The N×N systems are small (N = ministack size).
@@ -45,11 +34,6 @@ optimize. All math in `Cf64`.
   nearest triples. Dolphin v0.35's public `avg_coh` is an argmax date index, so do not expose
   or name that integer as a coherence value.
 - **Compressed SLC:** `Σ_k z_k e^{−jθ_k} / N` projection (carried forward by dolphin-stack).
-- **Phase-bias correction** (`phasebias`, Michaelides 2022; forward divergence, **not in dolphin**):
-  nearest-neighbour closure `Ξ_k = β_k + β_{k+1}` ⇒ first-order constant bias velocity
-  `β̄ = mean_k(Ξ_k)/2`, subtract cumulative `B_n = n·β̄` from the linked phase. Opt-in
-  (`correct_phase_bias`, off by default). Validate analytically (exact for constant bias) + by
-  measured non-closure reduction — no oracle (it leads dolphin).
 
 ## Contracts
 - Validate against analytic covariance fixtures (known dominant eigenvector) plus dolphin

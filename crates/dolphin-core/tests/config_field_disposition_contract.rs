@@ -6,9 +6,8 @@ use std::path::PathBuf;
 use dolphin_core::config::{
     ConfigFieldDisposition, CorrectionOptions, DisplacementWorkflow, InputOptions, InputType,
     InterferogramNetwork, OutputOptions, PhaseLinkingOptions, PolarimetryOptions,
-    PreprocessOptions, PsOptions, ReferenceSelectionMethod, SnaphuOptions, TimeseriesOptions,
-    TophuOptions, UnwrapMethod, UnwrapOptions, WorkerSettings, CONFIG_BEHAVIOR_CONTRACTS,
-    CONFIG_FIELD_DISPOSITIONS,
+    PreprocessOptions, PsOptions, SnaphuOptions, TimeseriesOptions, TophuOptions, UnwrapMethod,
+    UnwrapOptions, WorkerSettings, CONFIG_BEHAVIOR_CONTRACTS, CONFIG_FIELD_DISPOSITIONS,
 };
 use dolphin_core::CoreError;
 
@@ -60,7 +59,6 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "phase_linking.write_closure_phase",
     "phase_linking.calc_average_coh",
     "phase_linking.write_phase_similarity",
-    "phase_linking.correct_phase_bias",
     "interferogram_network.reference_idx",
     "interferogram_network.max_bandwidth",
     "interferogram_network.max_temporal_baseline",
@@ -72,8 +70,6 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "timeseries_options.run_velocity",
     "timeseries_options.apply_mask_to_timeseries",
     "timeseries_options.correlation_threshold",
-    "timeseries_options.reference_selection",
-    "timeseries_options.reference_coherence_floor",
     "timeseries_options.block_shape",
     "timeseries_options.num_parallel_blocks",
     "timeseries_options.use_coherence_weights",
@@ -84,9 +80,6 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "timeseries_options.velocity_step_dates",
     "timeseries_options.velocity_relaxation",
     "timeseries_options.estimate_dem_error",
-    "timeseries_options.mask_unwrap_loop_errors",
-    "timeseries_options.correct_unwrap_loop_errors",
-    "timeseries_options.write_cycle_step_diagnostics",
     "unwrap_options.snaphu_options.ntiles",
     "unwrap_options.snaphu_options.tile_overlap",
     "unwrap_options.snaphu_options.n_parallel_tiles",
@@ -118,7 +111,6 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "input_options.subdataset",
     "input_options.cslc_date_fmt",
     "input_options.wavelength",
-    "input_options.screen_incoherent_acquisitions",
     "correction_options.acquisition_utc",
     "correction_options.nisar_geometry_group",
     "correction_options.nisar_ellipsoidal_dem_file",
@@ -132,7 +124,6 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "correction_options.solid_earth_tide",
     "correction_options.max_outside_static_fraction",
     "correction_options.plate_motion_model",
-    "correction_options.nonlinear_ramp",
     "correction_options.split_spectrum_ionosphere",
     "correction_options.dem_product",
     "output_options.strides",
@@ -216,7 +207,6 @@ fn audit_input(value: InputOptions, paths: &mut Vec<&'static str>) {
             subdataset,
             cslc_date_fmt,
             wavelength,
-            screen_incoherent_acquisitions,
         ]
     );
     let _ = (
@@ -226,7 +216,6 @@ fn audit_input(value: InputOptions, paths: &mut Vec<&'static str>) {
         subdataset,
         cslc_date_fmt,
         wavelength,
-        screen_incoherent_acquisitions,
     );
 }
 
@@ -291,7 +280,6 @@ fn audit_phase_linking(value: PhaseLinkingOptions, paths: &mut Vec<&'static str>
             write_closure_phase,
             calc_average_coh,
             write_phase_similarity,
-            correct_phase_bias,
         ]
     );
     let _ = (
@@ -311,7 +299,6 @@ fn audit_phase_linking(value: PhaseLinkingOptions, paths: &mut Vec<&'static str>
         write_closure_phase,
         calc_average_coh,
         write_phase_similarity,
-        correct_phase_bias,
     );
 }
 
@@ -351,8 +338,6 @@ fn audit_timeseries(value: TimeseriesOptions, paths: &mut Vec<&'static str>) {
             run_velocity,
             apply_mask_to_timeseries,
             correlation_threshold,
-            reference_selection,
-            reference_coherence_floor,
             block_shape,
             num_parallel_blocks,
             use_coherence_weights,
@@ -363,9 +348,6 @@ fn audit_timeseries(value: TimeseriesOptions, paths: &mut Vec<&'static str>) {
             velocity_step_dates,
             velocity_relaxation,
             estimate_dem_error,
-            mask_unwrap_loop_errors,
-            correct_unwrap_loop_errors,
-            write_cycle_step_diagnostics,
         ]
     );
     let _ = (
@@ -375,8 +357,6 @@ fn audit_timeseries(value: TimeseriesOptions, paths: &mut Vec<&'static str>) {
         run_velocity,
         apply_mask_to_timeseries,
         correlation_threshold,
-        reference_selection,
-        reference_coherence_floor,
         block_shape,
         num_parallel_blocks,
         use_coherence_weights,
@@ -387,9 +367,6 @@ fn audit_timeseries(value: TimeseriesOptions, paths: &mut Vec<&'static str>) {
         velocity_step_dates,
         velocity_relaxation,
         estimate_dem_error,
-        mask_unwrap_loop_errors,
-        correct_unwrap_loop_errors,
-        write_cycle_step_diagnostics,
     );
 }
 
@@ -505,7 +482,6 @@ fn audit_corrections(value: CorrectionOptions, paths: &mut Vec<&'static str>) {
             solid_earth_tide,
             max_outside_static_fraction,
             plate_motion_model,
-            nonlinear_ramp,
             split_spectrum_ionosphere,
             dem_product,
         ]
@@ -524,7 +500,6 @@ fn audit_corrections(value: CorrectionOptions, paths: &mut Vec<&'static str>) {
         solid_earth_tide,
         max_outside_static_fraction,
         plate_motion_model,
-        nonlinear_ramp,
         split_spectrum_ionosphere,
         dem_product,
     );
@@ -1012,29 +987,4 @@ fn reference_component_fraction_requires_bounds_and_a_fraction() {
         parsed.output_options.min_reference_component_fraction,
         Some(0.9)
     );
-}
-
-/// `timeseries_options.reference_coherence_floor` is a temporal-coherence floor
-/// in [0, 1); the reference rule is snake_case in YAML and both round-trip.
-#[test]
-fn reference_selection_floor_is_a_coherence_and_round_trips() {
-    for invalid in [f64::NAN, -0.1, 1.0, 1.5] {
-        let mut config = DisplacementWorkflow::default();
-        config.timeseries_options.reference_coherence_floor = invalid;
-        let error = config.validate_supported_options().unwrap_err().to_string();
-        assert!(error.contains("[0, 1)"), "{invalid}: {error}");
-    }
-    let mut config = DisplacementWorkflow::default();
-    assert_eq!(
-        config.timeseries_options.reference_selection,
-        ReferenceSelectionMethod::Dolphin
-    );
-    config.timeseries_options.reference_selection =
-        ReferenceSelectionMethod::LargestComponentCentroid;
-    config.timeseries_options.reference_coherence_floor = 0.9;
-    config.validate_supported_options().unwrap();
-    let yaml = serde_yaml::to_string(&config).unwrap();
-    assert!(yaml.contains("reference_selection: largest_component_centroid"));
-    let parsed: DisplacementWorkflow = serde_yaml::from_str(&yaml).unwrap();
-    assert_eq!(parsed.timeseries_options, config.timeseries_options);
 }

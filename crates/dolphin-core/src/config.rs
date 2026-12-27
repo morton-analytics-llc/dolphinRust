@@ -68,19 +68,14 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
         evidence: "dolphin-workflows::{displacement_contract, nisar_e2e_contract} and displacement nondefault-date-format mapping contract",
     },
     ConfigBehaviorContract {
-        id: "CFG-ACQUISITION-SCREEN",
-        reader: "dolphin-workflows::{acquisition_screening::screen_inputs, displacement::validate_acquisition_screen}",
-        evidence: "dolphin-workflows::acquisition_screening_contract",
-    },
-    ConfigBehaviorContract {
         id: "CFG-BOUNDS-CROP",
         reader: "dolphin-workflows::{crop::plan_bounds, displacement::{phase_link_tiled, sequential_config, resolve_burst_geo}}",
         evidence: "dolphin-workflows::displacement_contract::bounded_target_trims_after_analysis_at_both_required_strides",
     },
     ConfigBehaviorContract {
         id: "CFG-PHASE-LINK",
-        reader: "dolphin-workflows::displacement::{phase_link_tiled, sequential_config, finish_displacement, apply_phase_bias}",
-        evidence: "dolphin-workflows::displacement workflow-to-sequential mapping and phase_bias_correction_runs_end_to_end contracts",
+        reader: "dolphin-workflows::displacement::{phase_link_tiled, sequential_config, finish_displacement}",
+        evidence: "dolphin-workflows::displacement workflow-to-sequential mapping contracts",
     },
     ConfigBehaviorContract {
         id: "CFG-SHP-WIRING",
@@ -119,7 +114,7 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
     },
     ConfigBehaviorContract {
         id: "CFG-TIMESERIES",
-        reader: "dolphin-workflows::displacement::{finish_displacement, sequential_config, invert_time_series, fit_velocity, apply_loop_closure_qc, validate_config}",
+        reader: "dolphin-workflows::displacement::{finish_displacement, sequential_config, invert_time_series, fit_velocity, validate_config}",
         evidence: "dolphin-workflows::{displacement_contract::l2_uncertainty_products_are_opt_in_and_unit_aligned, multiburst_contract} and displacement reference/correlation/loop-closure unit contracts",
     },
     ConfigBehaviorContract {
@@ -295,11 +290,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "phase_linking.write_phase_similarity is true"
     ),
     conditional!(
-        "phase_linking.correct_phase_bias",
-        "CFG-PHASE-LINK",
-        "phase_linking.correct_phase_bias is true"
-    ),
-    conditional!(
         "interferogram_network.reference_idx",
         "CFG-IFG-NETWORK",
         "interferogram_network.reference_idx is set"
@@ -342,16 +332,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "the Rust workflow always propagates its validity mask"
     ),
     consumed!("timeseries_options.correlation_threshold", "CFG-TIMESERIES"),
-    conditional!(
-        "timeseries_options.reference_selection",
-        "CFG-TIMESERIES",
-        "timeseries_options.reference_point is unset"
-    ),
-    conditional!(
-        "timeseries_options.reference_coherence_floor",
-        "CFG-TIMESERIES",
-        "timeseries_options.reference_selection is coherent_support and reference_point is unset"
-    ),
     compatibility_only!(
         "timeseries_options.block_shape",
         "timeseries inversion is not configured through block scheduling"
@@ -398,21 +378,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "timeseries_options.estimate_dem_error",
         "CFG-VELOCITY-MODEL",
         "timeseries_options.estimate_dem_error is true"
-    ),
-    conditional!(
-        "timeseries_options.mask_unwrap_loop_errors",
-        "CFG-TIMESERIES",
-        "timeseries_options.mask_unwrap_loop_errors is true"
-    ),
-    conditional!(
-        "timeseries_options.correct_unwrap_loop_errors",
-        "CFG-TIMESERIES",
-        "timeseries_options.correct_unwrap_loop_errors is true"
-    ),
-    conditional!(
-        "timeseries_options.write_cycle_step_diagnostics",
-        "CFG-TIMESERIES",
-        "timeseries_options.write_cycle_step_diagnostics is true"
     ),
     conditional!(
         "unwrap_options.snaphu_options.ntiles",
@@ -537,11 +502,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
     consumed!("input_options.cslc_date_fmt", "CFG-INPUT-READ"),
     consumed!("input_options.wavelength", "CFG-INPUT-READ"),
     conditional!(
-        "input_options.screen_incoherent_acquisitions",
-        "CFG-ACQUISITION-SCREEN",
-        "input_options.screen_incoherent_acquisitions is true"
-    ),
-    conditional!(
         "correction_options.ionosphere_files",
         "CFG-CORRECTIONS",
         "correction_options.ionosphere_files is nonempty"
@@ -586,11 +546,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "correction_options.plate_motion_model",
         "CFG-CORRECTIONS",
         "correction_options.plate_motion_model is set"
-    ),
-    conditional!(
-        "correction_options.nonlinear_ramp",
-        "CFG-CORRECTIONS",
-        "correction_options.nonlinear_ramp is true"
     ),
     conditional!(
         "correction_options.split_spectrum_ionosphere",
@@ -770,31 +725,6 @@ pub enum TimeseriesMethod {
     L2,
 }
 
-/// Rule for the automatic spatial reference pixel, used when
-/// `timeseries_options.reference_point` is unset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ReferenceSelectionMethod {
-    /// dolphin v0.42 `timeseries.py:select_reference_point`, as dolphin's
-    /// displacement workflow calls it: temporal coherence above 0.95 inside the
-    /// largest region of the unwrap-component intersection; the pixel nearest the
-    /// centre of mass of the largest 8-connected candidate region, else the
-    /// temporal-coherence maximum.
-    #[default]
-    Dolphin,
-    /// The original dolphinRust rule: largest 4-connected region with temporal
-    /// coherence above `correlation_threshold`, pixel nearest its
-    /// coherence-weighted centroid. No high-coherence floor, so on a frame of
-    /// middling coherence it can land on decorrelated ground.
-    LargestComponentCentroid,
-    /// dolphin v0.42's candidate rule: temporal coherence above
-    /// `reference_coherence_floor`, valid on every date, inside the largest joint
-    /// unwrap component; the largest 8-connected region of those, ranked by
-    /// neighbourhood coherence. Falls back to `largest_component_centroid` when
-    /// no pixel qualifies, and records that it did.
-    CoherentSupport,
-}
-
 /// Persistent-scatterer selection. dolphin `PsOptions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -862,11 +792,6 @@ pub struct PhaseLinkingOptions {
     /// eq. 5, dolphin `similarity.median_similarity`) from the stitched linked
     /// phase and emit `phase_similarity.tif`. Off by default.
     pub write_phase_similarity: bool,
-    /// Apply the phase-bias / non-closure correction (Michaelides et al. 2022) to
-    /// the linked-phase series before the interferogram network. **Off by default**
-    /// (this leads Python dolphin, which has no such correction; enabling it changes
-    /// the output). Forces closure-phase computation when on. Forward divergence.
-    pub correct_phase_bias: bool,
 }
 
 impl Default for PhaseLinkingOptions {
@@ -888,7 +813,6 @@ impl Default for PhaseLinkingOptions {
             write_closure_phase: false,
             calc_average_coh: false,
             write_phase_similarity: false,
-            correct_phase_bias: false,
         }
     }
 }
@@ -932,13 +856,6 @@ pub struct TimeseriesOptions {
     pub apply_mask_to_timeseries: bool,
     /// Pixels with correlation below this value are masked out.
     pub correlation_threshold: f64,
-    /// Automatic reference-pixel rule when `reference_point` is unset.
-    pub reference_selection: ReferenceSelectionMethod,
-    /// Temporal-coherence floor (strict `>`) for `coherent_support` reference
-    /// candidates. dolphin hard-codes 0.95; 0.85 is the point where engine/OPERA
-    /// agreement saturates on Fresno T137 (r 0.90 at 0.85-0.95 vs 0.94 at >=0.95,
-    /// 0.76 at 0.70-0.85) while keeping a candidate pool about five times larger.
-    pub reference_coherence_floor: f64,
     /// Dolphin YAML compatibility only; non-default block scheduling is rejected.
     pub block_shape: (usize, usize),
     /// Dolphin YAML compatibility only; non-default block scheduling is rejected.
@@ -995,35 +912,6 @@ pub struct TimeseriesOptions {
     /// burst's range edges). Needs OPERA CSLC orbit metadata and
     /// `input_options.wavelength`. dolphinRust-only; off by default.
     pub estimate_dem_error: bool,
-    /// Close every triangle in the **unwrapped** interferogram network before the
-    /// SBAS solve and blank pixels whose loops miss closure by more than half a
-    /// cycle — a 2π unwrap error, which the wrapped closure-phase layer cannot
-    /// see (`.arg()` maps a whole cycle to zero). Forward divergence from
-    /// dolphin, **off by default**. A no-op on a single-reference network, which
-    /// has no loops; needs `interferogram_network.max_bandwidth` or
-    /// `max_temporal_baseline`. Emits `loop_closure_bad_count.tif` and
-    /// `loop_closure_worst_cycles.tif`. See issue #24.
-    pub mask_unwrap_loop_errors: bool,
-    /// Before the loop-closure gate, solve each pixel for the integer `2π`
-    /// cycles that close every loop with the smallest total change (Yunjun et
-    /// al. 2019, MintPy's `unwrap_error_phase_closure`) and add them back, so a
-    /// pixel with a repairable unwrap error is corrected instead of masked. A
-    /// pixel is corrected only when that minimal correction is unique; ties,
-    /// unevaluable loops and non-integer misclosures are left alone, and the
-    /// gate then runs on the corrected stack as QC exactly as before. Requires
-    /// `mask_unwrap_loop_errors` and a bandwidth or temporal-baseline network.
-    /// Forward divergence from dolphin, **off by default**. Emits
-    /// `loop_closure_correction_status.tif` and
-    /// `loop_closure_corrected_count.tif`. See issue #142.
-    pub correct_unwrap_loop_errors: bool,
-    /// Write the per-date phase-step diagnostic rasters computed on the inverted
-    /// series before corrections and the spatial reference: one
-    /// `junction_step_cycles_NN.tif` per ministack boundary (each pixel's step
-    /// across the boundary minus its connected component's median, in cycles).
-    /// The frame statistics behind them are always recorded in
-    /// `geometry_provenance.json` (`ministack_junctions`); this flag gates the
-    /// rasters only. **Off by default.**
-    pub write_cycle_step_diagnostics: bool,
 }
 
 impl Default for TimeseriesOptions {
@@ -1035,8 +923,6 @@ impl Default for TimeseriesOptions {
             run_velocity: true,
             apply_mask_to_timeseries: true,
             correlation_threshold: 0.2,
-            reference_selection: ReferenceSelectionMethod::default(),
-            reference_coherence_floor: 0.85,
             block_shape: (256, 256),
             num_parallel_blocks: 4,
             use_coherence_weights: true,
@@ -1047,9 +933,6 @@ impl Default for TimeseriesOptions {
             velocity_step_dates: Vec::new(),
             velocity_relaxation: Vec::new(),
             estimate_dem_error: false,
-            mask_unwrap_loop_errors: false,
-            correct_unwrap_loop_errors: false,
-            write_cycle_step_diagnostics: false,
         }
     }
 }
@@ -1281,13 +1164,6 @@ pub struct InputOptions {
     /// Radar wavelength (meters); used to convert timeseries radians to meters.
     /// S1 C-band ≈ 0.0555; NISAR L-band ≈ 0.24.
     pub wavelength: Option<f64>,
-    /// Drop, before phase linking, every acquisition whose phase is decorrelated
-    /// from all of its temporal neighbours (issue #274;
-    /// `dolphin_workflows::acquisition_screening`). dolphinRust-only, **off by
-    /// default**: a screened date has no displacement band. Omitted from
-    /// serialized configs while off.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub screen_incoherent_acquisitions: bool,
 }
 
 impl Default for InputOptions {
@@ -1299,7 +1175,6 @@ impl Default for InputOptions {
             subdataset: None,
             cslc_date_fmt: "%Y%m%d".into(),
             wavelength: None,
-            screen_incoherent_acquisitions: false,
         }
     }
 }
@@ -1376,15 +1251,6 @@ pub struct CorrectionOptions {
     /// rigid-rotation velocity into line of sight needs the full LOS unit
     /// vector). dolphinRust-only forward divergence, **unset by default**.
     pub plate_motion_model: Option<PlateMotionModel>,
-    /// Remove the per-date frame plane of the temporally detrended series after the
-    /// atmospheric corrections (eo #582; `dolphin_corrections::ramp`). Per-pixel
-    /// linear rates are unchanged by construction; only the non-linear part of a
-    /// frame-wide gradient is removed. Fitted on valid pixels with temporal
-    /// coherence at least 0.7. dolphinRust-only forward divergence, **off by
-    /// default**, and omitted from serialized configs while off so existing
-    /// correction digests are unchanged.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub nonlinear_ramp: bool,
     /// Estimate the ionosphere from the NISAR main (`frequencyA`) and side
     /// (`frequencyB`) bands by split-spectrum on the run's own interferogram network,
     /// invert the per-pair screens to per-date screens (Fattahi et al. 2017) and
@@ -1534,7 +1400,6 @@ impl Default for CorrectionOptions {
             solid_earth_tide: false,
             max_outside_static_fraction: None,
             plate_motion_model: None,
-            nonlinear_ramp: false,
             split_spectrum_ionosphere: None,
             dem_product: None,
         }
@@ -1788,6 +1653,62 @@ impl Default for DisplacementWorkflow {
 }
 
 impl DisplacementWorkflow {
+    /// OPERA DISP-S1's production settings for a whole Sentinel-1 stack
+    /// (`disp-s1` 0.5.20, `configs/algorithm_parameters_historical_20261008yaml`,
+    /// with the 0.15 PS threshold `disp_s1/main.py` sets for a stack that starts
+    /// without compressed SLCs). DISP-S1 tiles SNAPHU 5 x 5 with 400 pixels of
+    /// overlap for a full frame and re-optimizes the result as one tile; the
+    /// preset unwraps as one tile, and a full-frame caller sets the tiling.
+    #[must_use]
+    pub fn disp_s1() -> Self {
+        let mut cfg = Self::opera_disp();
+        cfg.ps_options.amp_dispersion_threshold = 0.15;
+        cfg.phase_linking.half_window = HalfWindow { y: 8, x: 16 };
+        cfg.output_options.strides = Strides { y: 3, x: 6 };
+        cfg
+    }
+
+    /// OPERA DISP-NI's settings for a whole NISAR stack (`disp-nisar` 0.4.0,
+    /// `configs/algorithm_parameters_historical.yaml`). SNAPHU tiling as in
+    /// [`Self::disp_s1`].
+    #[must_use]
+    pub fn disp_nisar() -> Self {
+        let mut cfg = Self::opera_disp();
+        cfg.ps_options.amp_dispersion_threshold = 0.2;
+        cfg.phase_linking.half_window = HalfWindow { y: 15, x: 15 };
+        cfg.output_options.strides = Strides { y: 6, x: 6 };
+        cfg.input_options.input_type = InputType::L1Nisar;
+        cfg
+    }
+
+    /// The settings the two OPERA displacement products share.
+    fn opera_disp() -> Self {
+        let mut cfg = Self::default();
+        cfg.ps_options.enabled = true;
+        let linking = &mut cfg.phase_linking;
+        linking.ministack_size = 100;
+        linking.max_num_compressed = 100;
+        linking.output_reference_idx = Some(0);
+        linking.shp_method = ShpMethod::Glrt;
+        linking.shp_alpha = 0.001;
+        linking.compressed_slc_plan = CompressedSlcPlan::LastPerMinistack;
+        linking.write_crlb = false;
+        linking.write_phase_similarity = true;
+        cfg.interferogram_network.max_bandwidth = Some(3);
+        let unwrap = &mut cfg.unwrap_options;
+        unwrap.unwrap_method = UnwrapMethod::Snaphu;
+        unwrap.run_interpolation = true;
+        unwrap.preprocess_options.max_radius = 150;
+        unwrap.preprocess_options.interpolation_cor_threshold = 0.001;
+        unwrap.preprocess_options.interpolation_similarity_threshold = 0.4;
+        unwrap.snaphu_options.single_tile_reoptimize = true;
+        let timeseries = &mut cfg.timeseries_options;
+        timeseries.method = TimeseriesMethod::L1;
+        timeseries.correlation_threshold = 0.0;
+        timeseries.use_coherence_weights = false;
+        cfg
+    }
+
     /// Parse a workflow config from a YAML string.
     pub fn from_yaml(yaml: &str) -> Result<Self> {
         serde_yaml::from_str(yaml).map_err(CoreError::from)
@@ -1973,12 +1894,6 @@ impl DisplacementWorkflow {
                     "correction_options.max_outside_static_fraction must be in [0, 1], got {fraction}"
                 )));
             }
-        }
-        let floor = self.timeseries_options.reference_coherence_floor;
-        if !(floor.is_finite() && (0.0..1.0).contains(&floor)) {
-            return Err(CoreError::InvalidConfig(format!(
-                "timeseries_options.reference_coherence_floor must be in [0, 1), got {floor}"
-            )));
         }
         if self.timeseries_options.write_posterior_uncertainty
             && self.timeseries_options.method != TimeseriesMethod::L2
