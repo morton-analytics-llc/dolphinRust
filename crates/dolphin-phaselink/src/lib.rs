@@ -30,6 +30,7 @@ pub mod similarity;
 pub mod source_influence;
 pub mod source_model;
 pub mod spatial_covariance;
+pub mod tomography;
 
 pub use closure::estimate_closure_phases;
 pub use cofi::{
