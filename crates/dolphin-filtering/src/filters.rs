@@ -68,31 +68,6 @@ pub fn masked_gaussian_lowpass(
         }))
 }
 
-/// Fill the invalid pixels of `values` by the same normalized convolution as
-/// [`masked_gaussian_lowpass`]: a valid pixel keeps its own value, an invalid pixel
-/// takes `G∗(x·m) / G∗m` where the Gaussian mass on valid pixels reaches `min_weight`,
-/// and stays NaN where it does not (too far from any valid pixel).
-///
-/// # Errors
-/// As [`masked_gaussian_lowpass`].
-pub fn masked_gaussian_fill(
-    values: ArrayView2<f64>,
-    valid: ArrayView2<bool>,
-    wavelength_cutoff: f64,
-    pixel_spacing: [f64; 2],
-    min_weight: f64,
-) -> Result<Array2<f64>, &'static str> {
-    let convolved =
-        normalized_convolution(values, valid, wavelength_cutoff, pixel_spacing, min_weight)?;
-    Ok(ndarray::Zip::from(&convolved)
-        .and(&values)
-        .and(&valid)
-        .map_collect(|&fill, &value, &ok| match ok {
-            true => value,
-            false => fill,
-        }))
-}
-
 /// `G∗(x·m) / G∗m` at every pixel whose weight `G∗m` is at least `min_weight`, NaN
 /// elsewhere, after zero-padding by `3σ` so the FFT does not wrap across edges.
 fn normalized_convolution(

@@ -100,3 +100,11 @@ split along either diagonal, and the workflow's own values move by up to 0.012
 pixel when the grid is flipped.
 
 The interferogram's ionosphere layer is not ported yet.
+
+## NISAR ionosphere in displacement against DISP-NI
+
+`nisar_ionosphere.py` runs `estimate_pair_ionosphere` of disp-nisar v0.4.0 on two
+synthetic dates with the bands on different grids, one date without side-band data at
+the reference pixel. `ionosphere_screens::tests::matches_disp_ni` holds ours to within
+1e-4 rad of it on every pixel. The bands' own displacement is the workflow checked
+above.

@@ -12,7 +12,7 @@ pub mod snaphu;
 pub mod tophu;
 pub mod whirlwind;
 
-pub use bridge::{bridge, BridgeConfig};
+pub use bridge::{bridge, nearest_pixels, BridgeConfig};
 pub use snaphu::{
     regrow_conncomps, snaphu_available, unwrap, unwrap_with_corr, write_correlation, CostMode,
     InitMethod, UnwrapConfig, UnwrapError, UnwrapResult,

@@ -1252,13 +1252,11 @@ pub struct CorrectionOptions {
     /// vector). dolphinRust-only forward divergence, **unset by default**.
     pub plate_motion_model: Option<PlateMotionModel>,
     /// Estimate the ionosphere from the NISAR main (`frequencyA`) and side
-    /// (`frequencyB`) bands by split-spectrum on the run's own interferogram network,
-    /// invert the per-pair screens to per-date screens (Fattahi et al. 2017) and
-    /// subtract them before velocity. NISAR inputs only, and exclusive with
-    /// `ionosphere_files` (IONEX). dolphinRust-only forward divergence, **unset by
-    /// default**, and omitted from serialized configs while unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub split_spectrum_ionosphere: Option<SplitSpectrumIonosphere>,
+    /// (`frequencyB`) bands as DISP-NI does: the side band goes through the same
+    /// displacement workflow, and each date's two displacements are split into their
+    /// dispersive and non-dispersive parts. Subtracted before velocity. NISAR inputs
+    /// only, exclusive with `ionosphere_files` (IONEX) and off by default.
+    pub split_spectrum_ionosphere: bool,
     /// The caller's assertion of which DEM product `dem_file` (or
     /// `nisar_ellipsoidal_dem_file`) is — dataset, DSM vs. DTM, vertical
     /// accuracy, validity epoch (issue #131, eo#483 Table 5). None of these are
@@ -1374,16 +1372,6 @@ impl DemProduct {
     }
 }
 
-/// `correction_options.split_spectrum_ionosphere` settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SplitSpectrumIonosphere {
-    /// Half-power cutoff wavelength (m) of the Gaussian low-pass applied to each
-    /// pair's split-spectrum estimate within its connected components, and of the
-    /// normalized-convolution fill of the gaps between them.
-    pub lowpass_wavelength_m: f64,
-}
-
 impl Default for CorrectionOptions {
     fn default() -> Self {
         Self {
@@ -1400,7 +1388,7 @@ impl Default for CorrectionOptions {
             solid_earth_tide: false,
             max_outside_static_fraction: None,
             plate_motion_model: None,
-            split_spectrum_ionosphere: None,
+            split_spectrum_ionosphere: false,
             dem_product: None,
         }
     }
@@ -1862,19 +1850,15 @@ impl DisplacementWorkflow {
                 "timeseries_options.estimate_dem_error requires CSLC inputs that carry orbits (l1_cslc, opera_cslc, l1_nisar or nisar_gslc) and input_options.wavelength".into(),
             ));
         }
-        if let Some(split) = &self.correction_options.split_spectrum_ionosphere {
-            let lowpass = split.lowpass_wavelength_m;
-            if !self.input_options.input_type.is_nisar()
-                || !self.correction_options.ionosphere_files.is_empty()
-                || !lowpass.is_finite()
-                || lowpass <= 0.0
-            {
-                return Err(CoreError::InvalidConfig(format!(
-                    "correction_options.split_spectrum_ionosphere needs NISAR input, no \
-                     ionosphere_files (IONEX would subtract the ionosphere twice) and a finite \
-                     positive lowpass_wavelength_m (got {lowpass})"
-                )));
-            }
+        if self.correction_options.split_spectrum_ionosphere
+            && (!self.input_options.input_type.is_nisar()
+                || !self.correction_options.ionosphere_files.is_empty())
+        {
+            return Err(CoreError::InvalidConfig(
+                "correction_options.split_spectrum_ionosphere needs NISAR input and no \
+                 ionosphere_files (IONEX would subtract the ionosphere twice)"
+                    .into(),
+            ));
         }
         if let Some(product) = &self.correction_options.dem_product {
             if self.correction_options.dem_file.is_none()

@@ -6,6 +6,19 @@ All notable changes to dolphinRust are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **The processing follows the NASA/JPL code stage by stage**, checked against it on the same
+  input (`validation/nasa/README.md` has the versions and the numbers): Sentinel-1 geocoding
+  with COMPASS's correction terms and signs, terrain-corrected backscatter as OPERA RTC-S1 and
+  NISAR GCOV make it, NISAR interferograms as `nisar.workflows` makes them, and phase linking,
+  unwrapping and inversion as dolphin 0.43.1 runs under DISP-S1. `DisplacementWorkflow::disp_s1`
+  and `disp_nisar` are OPERA's production settings.
+- **NISAR ionosphere in displacement runs is DISP-NI's.** `correction_options.split_spectrum_ionosphere`
+  is now a flag. The side band goes through the whole displacement workflow and each date's two
+  displacements are split into their dispersive and non-dispersive parts, smoothed over 5 pixels.
+  The per-pair 10 km low-pass, its options, its summary file and the uncertainty it added to
+  `velocity_sigma` are gone.
+
 ### Removed
 - **Steps dolphin and DISP-S1 do not have.** Acquisition screening
   (`input_options.screen_incoherent_acquisitions`), ministack-junction and per-date cycle-step
@@ -29,18 +42,6 @@ All notable changes to dolphinRust are documented here. The format follows
   ridge plus 15 m along-track undulation, false shadow drops from 9406 of 86271 scored cells
   to 0 with no misses (`passive_shadow_follows_true_azimuth_profiles`). Only
   `layover_shadow_mask_area` changes; the production profile mask is untouched.
-- **Sentinel-1 TOPS geolocation applies the Doppler range shift and the azimuth FM-rate mismatch
-  in ETAD's sign** (issue #313). `TimingCorrections::at` returned `slant_range = +doppler + tropo`
-  and `azimuth_time = −(bistatic + fm)`, the signs of COMPASS's correction LUTs. Both fields are
-  measured minus geometric, and in that convention (ETAD-DLR-PS-0002 §7.1) the Doppler term is
-  negative for positive Doppler and the FM-rate mismatch enters with the opposite sign to the
-  bistatic delay; burst-overlap targets, imaged twice with opposite Doppler, agree only with the
-  corrected range sign. It now returns `slant_range = tropo − doppler` and `azimuth_time = fm −
-  bistatic`; term sizes are unchanged. Absolute pixel placement moves by up to about 0.9 m in
-  slant range at burst edges (twice the term; the two views of a burst-overlap target, offset in
-  opposite directions, disagreed by about 1.6 m) and up to about 1 m along track; interferometric phase between dates is
-  barely affected, since the geometry repeats. `doppler_and_fm_rate_terms_carry_etad_sign` pins
-  both signs on a synthetic burst.
 - **A run whose bursts are all excluded fails with a typed error that names them** (issue #294).
   When every burst was dropped as `globally_all_nonfinite` (no finite pixel in the processing
   window), `run_displacement` reported `cslc_file_list is empty`, which points at the stack
@@ -49,12 +50,6 @@ All notable changes to dolphinRust are documented here. The format follows
   globally_all_nonfinite (2 burst(s): ...); 10 input file(s)`. `cslc_file_list is empty` is kept
   for a truly empty input list. Callers that matched the old message on this path need the new
   one.
-- **Regression test for DEM-error estimation on a screened stack** (issue #307). The panic
-  (`dem_error_sensitivity needs one value per date`) came from the velocity fit receiving the
-  post-gauge dates with the all-dates sensitivity; #301 fixed it by slicing the sensitivity with
-  the gauge date. `screened_run_estimates_dem_error_over_the_kept_dates` runs the reported
-  combination end to end (acquisition screen on, `estimate_dem_error`,
-  `write_velocity_uncertainty`) on CSLCs that carry orbit metadata.
 - **SNAPHU components are regrown after the ambiguity transfer, and tiled SNAPHU takes dolphin's
   region parameters** (issue #302). dolphin v0.42 regrows connected components on the
   ambiguity-transferred phase with `MINCONNCOMPFRAC 0.0001` (`unwrap/_unwrap.py:565-573`);

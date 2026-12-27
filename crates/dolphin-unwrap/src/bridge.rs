@@ -247,7 +247,9 @@ fn squared_distance(a: Pixel, b: Pixel) -> u64 {
 
 /// The pixel of `region` nearest every pixel: along columns first, then the
 /// lower envelope of the parabolas along each row (Felzenszwalb & Huttenlocher).
-fn nearest_pixels(labels: &Array2<u32>, region: u32) -> Array2<Pixel> {
+/// `region` must have a pixel.
+#[must_use]
+pub fn nearest_pixels(labels: &Array2<u32>, region: u32) -> Array2<Pixel> {
     let (rows, cols) = labels.dim();
     // Nearest row of the region in the same column.
     let mut above = Array2::<Option<usize>>::from_elem((rows, cols), None);

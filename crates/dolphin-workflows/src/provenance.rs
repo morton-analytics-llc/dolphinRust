@@ -443,7 +443,7 @@ fn corrections_applied(cfg: &DisplacementWorkflow) -> Vec<String> {
     if corrections.plate_motion_model.is_some() {
         applied.push(CORRECTION_PLATE_MOTION.into());
     }
-    if !corrections.ionosphere_files.is_empty() || corrections.split_spectrum_ionosphere.is_some() {
+    if !corrections.ionosphere_files.is_empty() || corrections.split_spectrum_ionosphere {
         applied.push(CORRECTION_IONOSPHERE.into());
     }
     if !corrections.troposphere_files.is_empty() || !corrections.troposphere_epochs.is_empty() {
