@@ -710,7 +710,6 @@ dependencies = [
  "ndarray",
  "ndarray-npy",
  "num-complex",
- "sha2",
  "thiserror 2.0.18",
 ]
 
@@ -755,9 +754,6 @@ dependencies = [
  "num-complex",
  "pollster",
  "rayon",
- "serde",
- "serde_json",
- "sha2",
  "tracing",
  "wgpu",
 ]
@@ -802,20 +798,12 @@ name = "dolphin-timeseries"
 version = "1.6.0"
 dependencies = [
  "chrono",
- "dolphin-core",
- "dolphin-io",
- "dolphin-phaselink",
- "dolphin-workflows",
  "faer",
- "libc",
  "ndarray",
  "ndarray-npy",
- "pulp 0.18.22",
  "rayon",
  "serde",
  "serde_json",
- "sha2",
- "statrs",
 ]
 
 [[package]]

@@ -53,7 +53,6 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
-      FULL_VALIDATION: ${{ github.event_name != 'pull_request' || needs.scope.outputs.validation == 'true' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
@@ -94,12 +93,7 @@ jobs:
       - name: Python validation tests
         run: |
           python -m compileall -q validation
-          if [ "$FULL_VALIDATION" = "true" ]; then
-            python -m unittest discover -s validation/tests -p 'test_*.py'
-          else
-            modules=$(cd validation/tests && ls test_*.py | grep -v -e '^test_spatial_covariance_validation.py$' -e '^test_temporal_covariance.py$' | sed 's/\.py$//')
-            PYTHONPATH=validation/tests python -m unittest $modules
-          fi
+          python -m unittest discover -s validation/tests -p 'test_*.py'
 
   # Real-data parity with the Python oracle on production-length Montana
   # Sentinel-1 stacks (validation/oracle_parity.json): stable Missoula and the

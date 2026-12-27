@@ -45,17 +45,6 @@ fn defaults_match_dolphin() {
 }
 
 #[test]
-fn empirical_source_factor_defaults_are_frozen() {
-    let source = DisplacementWorkflow::default()
-        .phase_linking
-        .empirical_source_factor;
-    assert_eq!(source.half_window.y, 7);
-    assert_eq!(source.half_window.x, 14);
-    assert_eq!(source.shrinkage_alpha, 0.1);
-    assert_eq!(source.relative_diagonal_floor, 1e-8);
-}
-
-#[test]
 fn pinned_preprocess_default_matches_dolphin_v035() {
     assert_eq!(
         DisplacementWorkflow::default()
@@ -354,17 +343,9 @@ fn ps_options_are_opt_in_and_validated() {
     masked_without_ps.phase_linking.mask_input_ps = true;
     assert!(masked_without_ps.validate_supported_options().is_err());
 
-    let mut bad_threshold = parsed.clone();
+    let mut bad_threshold = parsed;
     bad_threshold.ps_options.amp_dispersion_threshold = 0.0;
     assert!(bad_threshold.validate_supported_options().is_err());
-
-    let mut with_capture = parsed;
-    with_capture.phase_linking.write_covariance_operator = true;
-    let message = with_capture
-        .validate_supported_options()
-        .unwrap_err()
-        .to_string();
-    assert!(message.contains("ps_options.enabled"), "{message}");
 }
 
 /// #131: `correction_options.dem_product` is the caller's assertion of the DEM

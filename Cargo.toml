@@ -33,7 +33,6 @@ categories = ["science", "algorithms"]
 ndarray = "0.16"
 num-complex = "0.4"
 faer = "0.20"
-pulp = "=0.18.22"
 rayon = "1.10"
 rustfft = "6.2"
 statrs = "0.17"

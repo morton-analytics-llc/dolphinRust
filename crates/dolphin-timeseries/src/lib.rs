@@ -14,9 +14,6 @@ pub mod loop_closure;
 pub mod loop_correction;
 pub mod network;
 pub mod reference;
-pub mod spatial_covariance;
-pub mod temporal_covariance;
-mod temporal_covariance_batch;
 pub mod temporal_smoothness;
 pub mod velocity_model;
 
@@ -48,37 +45,6 @@ pub use reference::{
     reference_to_point, select_coherent_reference_point, select_dolphin_reference_point,
     select_reference_point, CoherentReference, COHERENT_SUPPORT_METHOD_VERSION,
     DOLPHIN_CANDIDATE_THRESHOLD,
-};
-pub use spatial_covariance::{
-    convert_covariance_units, date_contrast, fixed_l2_difference_workspace_composition,
-    solve_fixed_l2_spatial_covariance, solve_fixed_l2_spatial_covariance_from_factor,
-    spatial_l2_branch_status, SpatialL2Branch, SpatialL2Covariance, SpatialL2Error,
-    SpatialL2FactorCovariance, SpatialL2Status, FIXED_L2_SPATIAL_COVARIANCE_METHOD,
-};
-pub use temporal_covariance::{
-    complete_refit_bootstrap_estimate, continuous_time_ar1_correlation, fit_temporal_covariance,
-    fit_temporal_covariance_from_factor_prefit, fit_temporal_covariance_from_prefit,
-    probe_temporal_scalar_candidate, raw_adjacent_correlation, relative_standard_deviation_shape,
-    subset_origin_anchored_covariance, temporal_covariance_provenance,
-    temporal_covariance_workspace_composition, temporal_parameter_boundary_status,
-    temporal_validation_baseline_comparators, total_difference_covariance, ComparatorDiagnostics,
-    CompleteRefitBootstrapCadenceStatus, CompleteRefitBootstrapEstimate,
-    CompleteRefitBootstrapEstimateStatus, RawCorrelationDiagnostics, Sha256Digest,
-    TemporalCovarianceApproximation, TemporalCovarianceFit, TemporalCovarianceOptions,
-    TemporalCovariancePrefit, TemporalCovarianceProvenance, TemporalCovarianceProvenanceInputs,
-    TemporalCovarianceWorkspaceComposition, TemporalInferenceStatus, TemporalReferenceProvenance,
-    TemporalScalarCandidateMethod, TemporalScalarCandidateProbe,
-    TemporalValidationBaselineComparators, TemporalValidationScope, ValidationInterval,
-    COMPLETE_REFIT_BOOTSTRAP_ATTEMPTS, COMPLETE_REFIT_BOOTSTRAP_METHOD,
-    COMPLETE_REFIT_BOOTSTRAP_METHOD_VERSION, COMPLETE_REFIT_BOOTSTRAP_MINIMUM_SUCCESSES,
-    REML_COVARIANCE_PARAMETER_ADJUSTED_SCALAR_METHOD,
-    REML_COVARIANCE_PARAMETER_ADJUSTED_SCALAR_METHOD_VERSION,
-};
-pub use temporal_covariance_batch::{
-    fit_temporal_factor_complete_refit_bootstrap, fit_temporal_factor_plugin_batch,
-    fit_temporal_factor_scalar_batch, TemporalFactorBootstrapReport,
-    TemporalFactorScalarBatchMetrics, TemporalFactorScalarBatchReport, TemporalFactorScalarPair,
-    TEMPORAL_FACTOR_SCALAR_MAX_WORKER_SCRATCH_BYTES,
 };
 pub use temporal_smoothness::{invert_stack_smoothed, TemporalSmoothness, TemporalSmoothnessError};
 pub use velocity_model::{

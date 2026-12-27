@@ -83,11 +83,6 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
         evidence: "dolphin-workflows::displacement workflow-to-sequential mapping and phase_bias_correction_runs_end_to_end contracts",
     },
     ConfigBehaviorContract {
-        id: "CFG-COVARIANCE-OPERATOR",
-        reader: "dolphin-workflows::displacement::{sequential_config, run_displacement_with_output_policy}",
-        evidence: "dolphin-workflows global covariance operator opt-in and output-policy contracts",
-    },
-    ConfigBehaviorContract {
         id: "CFG-SHP-WIRING",
         reader: "dolphin-workflows::{displacement::sequential_config, sequential::{shp_neighbors, link_and_compress}}",
         evidence: "dolphin-workflows::displacement workflow-to-sequential mapping contract and shp_wiring_contract",
@@ -131,11 +126,6 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
         id: "CFG-VELOCITY-MODEL",
         reader: "dolphin-workflows::displacement::{sequential_config, velocity_model, fit_velocity}",
         evidence: "dolphin-workflows::displacement velocity-model contracts",
-    },
-    ConfigBehaviorContract {
-        id: "CFG-TEMPORAL-UNCERTAINTY",
-        reader: "dolphin-workflows::temporal_covariance_product::write_temporal_covariance_products",
-        evidence: "dolphin-workflows::temporal_covariance_product_contract",
     },
     ConfigBehaviorContract {
         id: "CFG-CORRECTIONS",
@@ -285,31 +275,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
     ),
     consumed!("phase_linking.compressed_slc_plan", "CFG-PHASE-LINK"),
     conditional!(
-        "phase_linking.empirical_source_factor",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.empirical_source_factor.half_window",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.empirical_source_factor.shrinkage_alpha",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.empirical_source_factor.relative_diagonal_floor",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.write_covariance_operator",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
         "phase_linking.write_crlb",
         "CFG-PHASE-LINK",
         "phase_linking.write_crlb is true"
@@ -409,11 +374,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "timeseries_options.write_velocity_uncertainty",
         "CFG-VELOCITY-MODEL",
         "timeseries_options.write_velocity_uncertainty is true"
-    ),
-    conditional!(
-        "timeseries_options.temporal_uncertainty",
-        "CFG-TEMPORAL-UNCERTAINTY",
-        "timeseries_options.temporal_uncertainty.method is reml_covariance_parameter_adjusted_scalar"
     ),
     compatibility_only!(
         "timeseries_options.correct_velocity_temporal_correlation",
@@ -842,7 +802,6 @@ pub struct PsOptions {
     /// Run persistent-scatterer selection and fill during phase linking. **Off
     /// by default**, unlike dolphin, which always runs it: enabling it changes
     /// the linked phase and temporal coherence of PS cells. Forward divergence.
-    /// Not yet available with `phase_linking.write_covariance_operator`.
     pub enabled: bool,
     /// Amplitude dispersion below which a pixel is PS (read when `enabled`).
     pub amp_dispersion_threshold: f64,
@@ -892,11 +851,6 @@ pub struct PhaseLinkingOptions {
     pub baseline_lag: Option<i64>,
     /// Plan for which date each ministack's compressed SLC references.
     pub compressed_slc_plan: CompressedSlcPlan,
-    /// Frozen empirical proper-complex model used to resolve primitive source factors.
-    pub empirical_source_factor: EmpiricalSourceFactorOptions,
-    /// Persist the source-keyed sequential covariance replay operator. Off by
-    /// default and disconnected from downstream inference.
-    pub write_covariance_operator: bool,
     /// Write the Cramer-Rao lower bound raster.
     pub write_crlb: bool,
     /// Write the closure-phase raster.
@@ -930,35 +884,11 @@ impl Default for PhaseLinkingOptions {
             mask_input_ps: false,
             baseline_lag: None,
             compressed_slc_plan: CompressedSlcPlan::default(),
-            empirical_source_factor: EmpiricalSourceFactorOptions::default(),
-            write_covariance_operator: false,
             write_crlb: true,
             write_closure_phase: false,
             calc_average_coh: false,
             write_phase_similarity: false,
             correct_phase_bias: false,
-        }
-    }
-}
-
-/// Frozen source-centered empirical proper-complex factor configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EmpiricalSourceFactorOptions {
-    /// Half-window of the canonical native support used for every source.
-    pub half_window: HalfWindow,
-    /// Shrinkage weight toward the empirical covariance diagonal.
-    pub shrinkage_alpha: f64,
-    /// Minimum component/pivot scale relative to the mean positive diagonal.
-    pub relative_diagonal_floor: f64,
-}
-
-impl Default for EmpiricalSourceFactorOptions {
-    fn default() -> Self {
-        Self {
-            half_window: HalfWindow { y: 7, x: 14 },
-            shrinkage_alpha: 0.1,
-            relative_diagonal_floor: 1e-8,
         }
     }
 }
@@ -1029,9 +959,6 @@ pub struct TimeseriesOptions {
     /// It gates those output layers only — the velocity point estimate is the
     /// same post-gauge unit-precision fit either way (issue #123).
     pub write_velocity_uncertainty: bool,
-    /// Synthetic-validated temporal-covariance inference. Disabled by default
-    /// and fail-closed unless every immutable #54/#53 evidence artifact matches.
-    pub temporal_uncertainty: TemporalUncertaintyOptions,
     /// Deprecated YAML compatibility field. A scalar effective-sample-size
     /// multiplier is not a valid slope-variance correction for an irregular,
     /// heteroskedastic series, so non-default values are rejected.
@@ -1115,7 +1042,6 @@ impl Default for TimeseriesOptions {
             use_coherence_weights: true,
             write_posterior_uncertainty: false,
             write_velocity_uncertainty: false,
-            temporal_uncertainty: TemporalUncertaintyOptions::default(),
             correct_velocity_temporal_correlation: false,
             velocity_seasonal: false,
             velocity_step_dates: Vec::new(),
@@ -1135,54 +1061,6 @@ pub struct VelocityRelaxation {
     pub onset_date: String,
     /// Relaxation time constant in days; must be positive and finite.
     pub tau_days: f64,
-}
-
-/// Production temporal-uncertainty estimator selection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TemporalUncertaintyMethod {
-    /// Preserve the legacy velocity products and emit no corrected inference.
-    #[default]
-    Disabled,
-    /// Issue #53 REML covariance-parameter-adjusted scalar estimator.
-    RemlCovarianceParameterAdjustedScalar,
-}
-
-/// Allocation cap for one persisted temporal factor block, matching the #54 producer cap.
-pub const TEMPORAL_FACTOR_BLOCK_READ_CAP_BYTES: u64 = 1024 * 1024 * 1024;
-/// Producer payload budget reserved below the read cap for bounded HDF5 metadata.
-pub const TEMPORAL_FACTOR_BLOCK_METADATA_RESERVATION_BYTES: u64 = 1024 * 1024;
-
-/// Fail-closed paths and memory bounds for synthetic-validated temporal inference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TemporalUncertaintyOptions {
-    /// Selected corrected-inference method.
-    pub method: TemporalUncertaintyMethod,
-    /// Directory containing the immutable #53 synthetic result, observed
-    /// release-resource receipt, release binaries, and promotion manifest.
-    pub evidence_directory: Option<PathBuf>,
-    /// Directory containing the calibrated and independently reviewed #54 factor and manifest.
-    pub factor_directory: Option<PathBuf>,
-    /// Maximum target pixels admitted from one persisted factor block.
-    pub maximum_targets_per_block: usize,
-    /// Allocation cap for factor-block ID enumeration.
-    pub block_id_read_cap_bytes: u64,
-    /// Allocation cap for each bounded factor-block read.
-    pub factor_block_read_cap_bytes: u64,
-}
-
-impl Default for TemporalUncertaintyOptions {
-    fn default() -> Self {
-        Self {
-            method: TemporalUncertaintyMethod::Disabled,
-            evidence_directory: None,
-            factor_directory: None,
-            maximum_targets_per_block: 65_536,
-            block_id_read_cap_bytes: 4 * 1024 * 1024,
-            factor_block_read_cap_bytes: TEMPORAL_FACTOR_BLOCK_READ_CAP_BYTES,
-        }
-    }
 }
 
 /// SNAPHU subprocess options. dolphin `SnaphuOptions`.
@@ -1938,11 +1816,6 @@ impl DisplacementWorkflow {
                 ps.amp_dispersion_threshold
             )));
         }
-        if self.phase_linking.write_covariance_operator {
-            return Err(CoreError::InvalidConfig(
-                "ps_options.enabled is not yet supported with phase_linking.write_covariance_operator".into(),
-            ));
-        }
         Ok(())
     }
 
@@ -2101,42 +1974,6 @@ impl DisplacementWorkflow {
                 )));
             }
         }
-        if self.phase_linking.write_covariance_operator {
-            let source = &self.phase_linking.empirical_source_factor;
-            if source
-                .half_window
-                .y
-                .checked_mul(2)
-                .and_then(|value| value.checked_add(1))
-                .is_none()
-                || source
-                    .half_window
-                    .x
-                    .checked_mul(2)
-                    .and_then(|value| value.checked_add(1))
-                    .is_none()
-            {
-                return Err(CoreError::InvalidConfig(
-                    "phase_linking.empirical_source_factor.half_window support dimensions overflow usize".into(),
-                ));
-            }
-            if !(source.shrinkage_alpha.is_finite()
-                && 0.0 < source.shrinkage_alpha
-                && source.shrinkage_alpha <= 1.0)
-            {
-                return Err(CoreError::InvalidConfig(
-                    "phase_linking.empirical_source_factor.shrinkage_alpha must be finite and in (0, 1]".into(),
-                ));
-            }
-            if !(source.relative_diagonal_floor.is_finite()
-                && 0.0 < source.relative_diagonal_floor
-                && source.relative_diagonal_floor <= 1.0)
-            {
-                return Err(CoreError::InvalidConfig(
-                    "phase_linking.empirical_source_factor.relative_diagonal_floor must be finite and in (0, 1]".into(),
-                ));
-            }
-        }
         let floor = self.timeseries_options.reference_coherence_floor;
         if !(floor.is_finite() && (0.0..1.0).contains(&floor)) {
             return Err(CoreError::InvalidConfig(format!(
@@ -2149,47 +1986,6 @@ impl DisplacementWorkflow {
             return Err(CoreError::InvalidConfig(
                 "timeseries_options.write_posterior_uncertainty requires timeseries_options.method: l2".into(),
             ));
-        }
-        if self.timeseries_options.temporal_uncertainty.method
-            == TemporalUncertaintyMethod::RemlCovarianceParameterAdjustedScalar
-        {
-            let temporal = &self.timeseries_options.temporal_uncertainty;
-            if temporal.evidence_directory.is_none() {
-                return Err(CoreError::InvalidConfig(
-                    "timeseries_options.temporal_uncertainty.evidence_directory is required for reml_covariance_parameter_adjusted_scalar".into(),
-                ));
-            }
-            if temporal.factor_directory.is_none() {
-                return Err(CoreError::InvalidConfig(
-                    "timeseries_options.temporal_uncertainty.factor_directory is required for reml_covariance_parameter_adjusted_scalar".into(),
-                ));
-            }
-            if self.timeseries_options.method != TimeseriesMethod::L2 {
-                return Err(CoreError::InvalidConfig(
-                    "reml_covariance_parameter_adjusted_scalar temporal uncertainty requires timeseries_options.method: l2".into(),
-                ));
-            }
-            if !self.phase_linking.write_covariance_operator {
-                return Err(CoreError::InvalidConfig(
-                    "reml_covariance_parameter_adjusted_scalar temporal uncertainty requires phase_linking.write_covariance_operator".into(),
-                ));
-            }
-            if self.timeseries_options.velocity_seasonal
-                || !self.timeseries_options.velocity_step_dates.is_empty()
-                || !self.timeseries_options.velocity_relaxation.is_empty()
-            {
-                return Err(CoreError::InvalidConfig(
-                    "reml_covariance_parameter_adjusted_scalar temporal uncertainty supports only the frozen linear temporal model".into(),
-                ));
-            }
-            if temporal.maximum_targets_per_block == 0
-                || temporal.block_id_read_cap_bytes == 0
-                || temporal.factor_block_read_cap_bytes == 0
-            {
-                return Err(CoreError::InvalidConfig(
-                    "temporal uncertainty memory and read caps must be positive".into(),
-                ));
-            }
         }
         require_compatibility_default!(
             self,

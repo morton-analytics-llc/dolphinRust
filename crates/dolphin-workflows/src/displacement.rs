@@ -13,18 +13,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use dolphin_core::config::{
-    CompressedSlcPlan, ComputeBackend, DisplacementWorkflow, InputType, ReferenceSelectionMethod,
-    TimeseriesMethod, TimeseriesOptions, UnwrapMethod,
+    ComputeBackend, DisplacementWorkflow, InputType, ReferenceSelectionMethod, TimeseriesMethod,
+    TimeseriesOptions, UnwrapMethod,
 };
 use dolphin_core::{BlockIndices, Cf32, Cf64, HalfWindow, StridedBlockManager, Strides};
 use dolphin_io::{
-    covariance_identity_index_peak_bytes, covariance_source_model_identity_digest,
     read_aligned_raster_window, read_cslc_shape, read_cslc_window, read_geotransform,
-    read_nisar_geotransform, read_nisar_window, recover_incomplete_covariance_operator,
-    write_raster, write_raster_with_metadata, CovarianceBurstPlan, CovarianceOperatorBlock,
-    CovarianceOperatorGrid, CovarianceOperatorMetadata, CovarianceOperatorPlan,
-    CovarianceOperatorWriter, CovarianceReplayStatus, GeoInfo, SourceReplayIdentity,
-    StitchedCovarianceStatus,
+    read_nisar_geotransform, read_nisar_window, write_raster, write_raster_with_metadata, GeoInfo,
 };
 use dolphin_phaselink::polarimetric::{PolarimetricMethod, PolarimetricParams};
 use dolphin_phaselink::{
@@ -56,17 +51,7 @@ use crate::burst::{
     burst_offset, frame_grid, resolve_layover_shadow_masks, workflow_groups, BurstGeo, FrameGrid,
 };
 use crate::corrections::{apply_corrections, apply_corrections_with_ownership, CorrectionLayers};
-use crate::covariance_artifact::{
-    finalize_covariance_artifact, preflight_covariance_artifact_disk_with_identity_index,
-    CovarianceArtifactDiskAdmission, CovarianceArtifactManifest, CovarianceArtifactTransaction,
-};
 use crate::crop::{plan_bounds, BoundedPlan, BurstWindow};
-use crate::cslc_covariance_source::{
-    empirical_factor_config, CslcCovarianceManifest, CslcCovarianceSourceResolver,
-    CslcCovarianceValidityReader, CSLC_COVARIANCE_SOURCE_MODEL,
-    CSLC_COVARIANCE_SOURCE_MODEL_VERSION, CSLC_COVARIANCE_SOURCE_PROVIDER,
-    CSLC_COVARIANCE_SOURCE_PROVIDER_VERSION,
-};
 use crate::dates::parse_date;
 use crate::phase_steps::{
     junction_epochs, junction_steps, step_components, CycleStepProvenance, JunctionProvenance,
@@ -77,20 +62,9 @@ use crate::provenance::{
     ReferenceSelectionProvenance, INPUT_COVERAGE_POLICY_VERSION,
 };
 use crate::sequential::{
-    run_sequential_masked_with_covariance_capture,
-    run_sequential_masked_with_covariance_capture_and_source_factors, run_sequential_polarimetric,
-    run_sequential_resumable_with_ps, run_sequential_with_covariance_capture,
-    run_sequential_with_covariance_capture_and_source_factors, update_sequential_with_ps,
-    NodataBorder, PlacedConfig, PsSelection, SequentialConfig, SequentialCovarianceCaptureRequest,
-    SequentialOutput, SequentialState, SequentialUpdate,
-};
-use crate::sequential_covariance::{
-    sequential_replay_config_digest, sequential_replay_kernel_digest,
-};
-use crate::spatial_reference_covariance_output::{
-    correction_order_digest, unwrap_branch_digest, BurstOutputMapping, CapturedReplayTile,
-    FixedL2WorkflowInputs, ProductionCovarianceReplayContext, ProductionCovarianceState,
-    NO_BURST_OWNER,
+    run_sequential_polarimetric, run_sequential_resumable_with_ps, update_sequential_with_ps,
+    NodataBorder, PlacedConfig, PsSelection, SequentialConfig, SequentialOutput, SequentialState,
+    SequentialUpdate,
 };
 use crate::tiling::{plan_tiles, TilePlan};
 use crate::unwrap_backend::{
@@ -102,8 +76,9 @@ use dolphin_corrections::LosGeometry;
 /// Sentinel-1 C-band radar wavelength (m); used to express velocity in mm/yr
 /// when the config carries no explicit `input_options.wavelength`.
 const SENTINEL1_WAVELENGTH_M: f64 = 0.055_465_76;
+/// Ownership of a date and pixel no burst covers.
+const NO_BURST_OWNER: u32 = u32::MAX;
 const MASK_PREFLIGHT_STRIPE_ROWS: usize = 1_024;
-const COVARIANCE_BRANCH_TOLERANCE: f64 = 1e-10;
 
 /// Typed failure from a single burst's phase-linking stage. Distinguishing
 /// [`Self::GloballyAllNonfinite`] by type (rather than string-matching the
@@ -512,11 +487,6 @@ pub fn run_displacement_with_output_policy(
 ) -> Result<DisplacementOutput> {
     let cfg = &with_product_wavelength(cfg)?;
     validate_config(cfg)?;
-    anyhow::ensure!(
-        !cfg.phase_linking.write_covariance_operator
-            || output_policy == DisplacementOutputPolicy::Full,
-        "phase_linking.write_covariance_operator is unavailable under the GroundPulse output policy"
-    );
     require_raw_inputs(cfg)?;
     validate_common_burst_dates(cfg, &workflow_groups(cfg)?)?;
     let inputs = timed("acquisition_screening", || screen_inputs(cfg))?;
@@ -543,14 +513,6 @@ fn run_screened_displacement(
     let acquisitions = groups.values().map(Vec::len).max().unwrap_or(0);
     let crop = plan_bounds(cfg, &layouts, acquisitions)?;
     let prepared_masks = preflight_included_burst_masks(cfg, &groups, &masks, crop.as_ref())?;
-    let mut covariance = match cfg.phase_linking.write_covariance_operator {
-        true => Some(CovarianceCaptureArtifact::create(
-            cfg,
-            &groups,
-            crop.as_ref(),
-        )?),
-        false => None,
-    };
     // One compute engine for the whole run: it acquires a single GPU context (if
     // selected and available) and is reused across every burst + ministack.
     let engine = ComputeEngine::new(configured_compute_backend(cfg));
@@ -567,12 +529,10 @@ fn run_screened_displacement(
             let result = link_one_burst(
                 cfg,
                 idxs,
-                id,
                 index,
                 &engine,
                 window,
                 prepared_masks[id].as_ref(),
-                covariance.as_mut(),
             );
             match classify_burst_outcome(result, id, index)? {
                 Ok(link) => bursts.push(link),
@@ -581,17 +541,7 @@ fn run_screened_displacement(
         }
         Ok((bursts, excluded_bursts))
     })?;
-    let covariance_replay = covariance
-        .map(|covariance| covariance.finish(prepared_masks))
-        .transpose()?;
-    let output = finish_displacement(
-        cfg,
-        bursts,
-        &excluded_bursts,
-        crop.as_ref(),
-        output_policy,
-        covariance_replay,
-    )?;
+    let output = finish_displacement(cfg, bursts, &excluded_bursts, crop.as_ref(), output_policy)?;
     if cfg.polarimetry.write_scattering_products {
         timed("scattering_products", || {
             crate::scattering::write_scattering_products(
@@ -678,7 +628,6 @@ fn finish_displacement(
     excluded_bursts: &[ExcludedBurstProvenance],
     crop: Option<&BoundedPlan>,
     output_policy: DisplacementOutputPolicy,
-    covariance_replay: Option<ProductionCovarianceReplayContext>,
 ) -> Result<DisplacementOutput> {
     let groups = workflow_groups(cfg)?;
     let days = first_burst_days(&bursts, excluded_bursts, &groups)?;
@@ -693,7 +642,6 @@ fn finish_displacement(
     let stitched = timed("stitch", || {
         stitch_bursts(
             bursts,
-            cfg.phase_linking.write_covariance_operator,
             cfg.correction_options.is_enabled() && groups.len() > 1,
         )
     })?;
@@ -765,7 +713,6 @@ fn finish_displacement(
         unwrap.connected_components.view(),
         &pairs,
         stitched.crlb_sigma.as_ref(),
-        cfg.phase_linking.write_covariance_operator,
         |unwrapped| {
             final_spatial_reference(
                 cfg,
@@ -833,41 +780,6 @@ fn finish_displacement(
         )
     })?;
     let analysis_reference_point = analysis_reference.map(|(point, _)| point);
-    let production_covariance = if cfg.phase_linking.write_covariance_operator {
-        let backend_config = serde_json::to_vec(&cfg.unwrap_options)
-            .context("serializing production unwrap configuration")?;
-        Some(ProductionCovarianceState {
-            replay_context: covariance_replay,
-            fixed_l2_inputs: inversion.fixed_l2_inputs.take(),
-            ownership: stitched
-                .ownership
-                .context("covariance output requires retained burst ownership")?,
-            seam_rotations: stitched
-                .seam_rotations
-                .context("covariance output requires retained seam rotations")?,
-            source_burst_ids: groups.keys().cloned().collect(),
-            burst_output_mappings: stitched
-                .burst_output_mappings
-                .context("covariance output requires burst coordinate mappings")?,
-            analysis_origin: (0, 0),
-            correction_order_digest: correction_order_digest(
-                &cfg.correction_options,
-                cfg.input_options.wavelength,
-                &corrections,
-            )?,
-            unwrap_branch_digest: unwrap_branch_digest(
-                cfg.unwrap_options.unwrap_method,
-                &backend_config,
-                &pairs,
-                validity_mask.view(),
-                unwrap.connected_components.view(),
-                cfg.timeseries_options.mask_unwrap_loop_errors,
-                cfg.timeseries_options.correct_unwrap_loop_errors,
-            ),
-        })
-    } else {
-        None
-    };
     let (velocity_model, fit) = frame_velocity(
         cfg,
         inversion.displacement.view(),
@@ -905,7 +817,6 @@ fn finish_displacement(
         geotransform,
         reference_point: analysis_reference_point,
         reference_selection: analysis_reference.map(|(_, selection)| selection),
-        production_covariance,
     };
     emit_displacement(
         cfg,
@@ -1290,7 +1201,6 @@ fn select_valid_reference_point(
 
 struct InversionProducts {
     displacement: Array3<f64>,
-    fixed_l2_inputs: Option<FixedL2WorkflowInputs>,
     posterior_variance: Option<Array3<f64>>,
     /// L2 SBAS network-inversion misclosure RMS (residual of `A*phi = dphi`) —
     /// how well the interferogram network closed, not how well displacement
@@ -1306,7 +1216,6 @@ fn invert_time_series(
     dphi: ArrayView3<f64>,
     crlb_sigma: Option<&Array3<f64>>,
     pairs: &[(usize, usize)],
-    retain_fixed_l2_inputs: bool,
 ) -> Result<InversionProducts> {
     anyhow::ensure!(
         !(cfg.timeseries_options.write_posterior_uncertainty
@@ -1328,10 +1237,9 @@ fn invert_time_series(
     } else {
         None
     };
-    let mut products = match cfg.timeseries_options.method {
+    let products = match cfg.timeseries_options.method {
         TimeseriesMethod::L1 => InversionProducts {
             displacement: invert_stack_l1(incidence, dphi, L1Config::default()),
-            fixed_l2_inputs: None,
             posterior_variance: None,
             network_misclosure_rms: None,
         },
@@ -1355,25 +1263,16 @@ fn invert_time_series(
             }
             InversionProducts {
                 displacement: output.phase,
-                fixed_l2_inputs: None,
                 posterior_variance: Some(posterior_variance),
                 network_misclosure_rms: Some(output.residual_rms),
             }
         }
         TimeseriesMethod::L2 => InversionProducts {
             displacement: invert_stack(incidence, dphi, precision.as_ref().map(Array3::view)),
-            fixed_l2_inputs: None,
             posterior_variance: None,
             network_misclosure_rms: None,
         },
     };
-    if retain_fixed_l2_inputs && cfg.timeseries_options.method == TimeseriesMethod::L2 {
-        products.fixed_l2_inputs = Some(FixedL2WorkflowInputs::new(
-            incidence.to_owned(),
-            dphi.to_owned(),
-            precision,
-        )?);
-    }
     Ok(products)
 }
 
@@ -1874,7 +1773,6 @@ fn solve_time_series(
     connected_components: ArrayView3<u32>,
     pairs: &[(usize, usize)],
     crlb_sigma: Option<&Array3<f64>>,
-    retain_fixed_l2_inputs: bool,
     select_reference: impl FnOnce(ArrayView3<f64>) -> Result<Option<SelectedReference>>,
 ) -> Result<(
     InversionProducts,
@@ -1893,14 +1791,7 @@ fn solve_time_series(
     }
     let incidence = get_incidence_matrix(pairs);
     let inversion = timed("timeseries", || {
-        invert_time_series(
-            cfg,
-            incidence.view(),
-            dphi_rad.view(),
-            crlb_sigma,
-            pairs,
-            retain_fixed_l2_inputs,
-        )
+        invert_time_series(cfg, incidence.view(), dphi_rad.view(), crlb_sigma, pairs)
     })?;
     Ok((inversion, loop_closure, inversion_reference))
 }
@@ -2232,7 +2123,6 @@ struct SpatialProducts {
     velocity_diagnostics: Option<VelocityTemporalDiagnostics>,
     interferogram_pairs: Vec<(usize, usize)>,
     unwrap_connected_components: Array3<u32>,
-    production_covariance: Option<ProductionCovarianceState>,
 }
 
 fn restrict_publication_mask(
@@ -2467,46 +2357,11 @@ fn emit_displacement(
             .filter(|&&count| count > 0)
             .count(),
     };
-    if let Some(covariance) = spatial.production_covariance.as_mut() {
-        covariance.correction_order_digest = correction_order_digest(
-            &cfg.correction_options,
-            cfg.input_options.wavelength,
-            &spatial.corrections,
-        )?;
-        let backend_config = serde_json::to_vec(&cfg.unwrap_options)
-            .context("serializing final covariance unwrap configuration")?;
-        covariance.unwrap_branch_digest = unwrap_branch_digest(
-            cfg.unwrap_options.unwrap_method,
-            &backend_config,
-            &spatial.interferogram_pairs,
-            spatial.validity_mask.view(),
-            spatial.unwrap_connected_components.view(),
-            cfg.timeseries_options.mask_unwrap_loop_errors,
-            cfg.timeseries_options.correct_unwrap_loop_errors,
-        );
-    }
     if let (Some(variance), Some(point)) = (
         spatial.posterior_variance_rad.as_mut(),
         spatial.reference_point,
     ) {
         reference_variance_to_point(variance, point);
-    }
-    if let Some(covariance) = spatial.production_covariance.take() {
-        let reference = spatial
-            .reference_point
-            .context("production spatial covariance requires a final analysis reference")?;
-        let output_epsg = epsg.context("production spatial covariance requires an exact CRS")?;
-        timed("spatial_reference_covariance", || {
-            covariance.emit(
-                cfg,
-                &sequential_config(cfg),
-                spatial.validity_mask.view(),
-                reference,
-                output_epsg,
-                spatial.geotransform,
-                &days,
-            )
-        })?;
     }
     let scaled = scale_outputs(cfg, &spatial);
     let quality = QualityLayers {
@@ -2623,12 +2478,7 @@ fn emit_displacement(
                         spatial.geotransform,
                     )?;
                 }
-                write_temporal_products_if_referenced(
-                    cfg,
-                    &publication_quality.spatial_reference,
-                    &days,
-                    spatial.corrections.los_geometry.is_some(),
-                )
+                Ok(())
             }
             DisplacementOutputPolicy::GroundPulse => {
                 std::fs::create_dir_all(&cfg.work_directory)?;
@@ -2684,56 +2534,6 @@ fn emit_displacement(
         los_geometry: spatial.corrections.los_geometry,
         geometry_provenance,
     })
-}
-
-/// Corrected temporal inference (REML) is scoped to the fixed-cube receipt's
-/// reference point. A product published without a spatial reference has none,
-/// so the stage is skipped with the reason rather than failing a run whose
-/// products are already on disk.
-fn write_temporal_products_if_referenced(
-    cfg: &DisplacementWorkflow,
-    spatial_reference: &SpatialReferenceStatus,
-    days: &[f64],
-    geometry_present: bool,
-) -> Result<()> {
-    if cfg.timeseries_options.temporal_uncertainty.method
-        != dolphin_core::config::TemporalUncertaintyMethod::RemlCovarianceParameterAdjustedScalar
-    {
-        return Ok(());
-    }
-    if let SpatialReferenceStatus::Unavailable { reason } = spatial_reference {
-        tracing::warn!(
-            stage = "temporal_uncertainty",
-            reason,
-            "skipping corrected temporal inference: the product has no spatial reference"
-        );
-        return Ok(());
-    }
-    anyhow::ensure!(
-        geometry_present,
-        "corrected temporal inference requires a completed fixed-cube receipt"
-    );
-    let displacement_rasters =
-        temporal_product_displacement_rasters(&cfg.work_directory, days.len())?;
-    crate::temporal_covariance_product::write_temporal_covariance_products(
-        &cfg.work_directory,
-        &displacement_rasters,
-        days,
-        &cfg.timeseries_options.temporal_uncertainty,
-    )?;
-    Ok(())
-}
-
-fn temporal_product_displacement_rasters(
-    directory: &Path,
-    acquisition_count: usize,
-) -> Result<Vec<PathBuf>> {
-    let persisted_count = acquisition_count
-        .checked_sub(1)
-        .context("temporal inference requires a gauge acquisition")?;
-    Ok((0..persisted_count)
-        .map(|date| directory.join(format!("displacement_{date:02}.tif")))
-        .collect())
 }
 
 fn summarize_input_coverage(
@@ -3077,9 +2877,6 @@ impl SpatialProducts {
         self.cycle_steps.steps = trim3(&self.cycle_steps.steps, target);
         self.cycle_steps.step_count = trim2(&self.cycle_steps.step_count, target);
         self.unwrap_connected_components = trim3(&self.unwrap_connected_components, target);
-        if let Some(covariance) = self.production_covariance.as_mut() {
-            covariance.trim(target);
-        }
         trim_corrections(&mut self.corrections, target);
         self.reference_point = trim_reference(self.reference_point, target);
         self.geotransform =
@@ -3111,463 +2908,8 @@ struct BurstLink {
     geo: BurstGeo,
     /// Acquisition decimal-days for this burst's dates.
     days: Vec<f64>,
-    /// Global output-grid origin used by captured replay IDs.
-    covariance_output_origin: Option<(u64, u64)>,
     /// Native-grid PS mask, amplitude dispersion and mean, if PS is enabled.
     ps: Option<PsResult>,
-}
-
-struct CovarianceCaptureArtifact {
-    writer: Option<CovarianceOperatorWriter>,
-    scratch_path: PathBuf,
-    metadata: CovarianceOperatorMetadata,
-    disk_admission: CovarianceArtifactDiskAdmission,
-    source_manifest_digest: [u8; 32],
-    source_model_version_digest: [u8; 32],
-    source_model_hash: [u8; 32],
-    source_manifest: CslcCovarianceManifest,
-    replay_tiles: Vec<CapturedReplayTile>,
-    operator_block_byte_cap: u64,
-    transaction: CovarianceArtifactTransaction,
-}
-
-struct CovarianceArtifactProjection {
-    hdf5_bytes: u64,
-    identity_index_peak_bytes: u64,
-    operator_block_byte_cap: u64,
-    plan: CovarianceOperatorPlan,
-}
-
-impl CovarianceCaptureArtifact {
-    fn create(
-        cfg: &DisplacementWorkflow,
-        groups: &BTreeMap<String, Vec<usize>>,
-        crop: Option<&BoundedPlan>,
-    ) -> Result<Self> {
-        std::fs::create_dir_all(&cfg.work_directory)?;
-        let transaction = CovarianceArtifactTransaction::acquire(&cfg.work_directory)?;
-        let scratch_path = cfg
-            .work_directory
-            .join("phase_covariance_operator.h5.scratch");
-        recover_incomplete_covariance_operator(&scratch_path)
-            .context("recovering prior covariance scratch artifact")?;
-        let subdataset = cfg
-            .input_options
-            .subdataset
-            .clone()
-            .context("input_options.subdataset is required for covariance source capture")?;
-        let source_manifest = CslcCovarianceManifest::capture(
-            cfg.input_options.input_type,
-            subdataset,
-            &cfg.cslc_file_list,
-        )?;
-        let source_manifest_digest = source_manifest.digest();
-        let source_model_version_digest = covariance_source_model_identity_digest(
-            CSLC_COVARIANCE_SOURCE_PROVIDER,
-            CSLC_COVARIANCE_SOURCE_PROVIDER_VERSION,
-            CSLC_COVARIANCE_SOURCE_MODEL,
-            CSLC_COVARIANCE_SOURCE_MODEL_VERSION,
-        );
-        let source_model_hash =
-            *empirical_factor_config(&cfg.phase_linking.empirical_source_factor)?.config_digest();
-        let projection = projected_covariance_artifact(
-            cfg,
-            groups,
-            crop,
-            source_manifest_digest,
-            source_model_version_digest,
-        )?;
-        let disk_admission = preflight_covariance_artifact_disk_with_identity_index(
-            &cfg.work_directory,
-            projection.hdf5_bytes,
-            projection.identity_index_peak_bytes,
-        )?;
-        let included_bursts = crop.map_or(groups.len(), |plan| {
-            plan.windows
-                .iter()
-                .filter(|window| window.is_some())
-                .count()
-        });
-        let metadata = CovarianceOperatorMetadata {
-            producer_commit: option_env!("DOLPHIN_GIT_COMMIT").map(str::to_owned),
-            normalized_config_digest: format!(
-                "sha256:{}",
-                hex_digest(sequential_replay_config_digest(&sequential_config(cfg)))
-            ),
-            kernel_digest: format!("sha256:{}", hex_digest(sequential_replay_kernel_digest())),
-            source: SourceReplayIdentity {
-                manifest_digest: Some(format!("sha256:{}", hex_digest(source_manifest_digest))),
-                provider: Some(CSLC_COVARIANCE_SOURCE_PROVIDER.to_owned()),
-                provider_version: Some(CSLC_COVARIANCE_SOURCE_PROVIDER_VERSION.to_owned()),
-                model: Some(CSLC_COVARIANCE_SOURCE_MODEL.to_owned()),
-                model_version: Some(CSLC_COVARIANCE_SOURCE_MODEL_VERSION.to_owned()),
-                model_version_digest: Some(format!(
-                    "sha256:{}",
-                    hex_digest(source_model_version_digest)
-                )),
-                model_receipt_digest: Some(format!("sha256:{}", hex_digest(source_model_hash))),
-            },
-            replay_status: CovarianceReplayStatus::Replayable,
-            stitched_status: match included_bursts {
-                0 | 1 => StitchedCovarianceStatus::NotStitched,
-                _ => StitchedCovarianceStatus::UnsupportedSeamCovariance,
-            },
-            ..CovarianceOperatorMetadata::default()
-        };
-        let writer = CovarianceOperatorWriter::create_with_identity_index_disk_cap(
-            &scratch_path,
-            &metadata,
-            &projection.plan,
-            projection.identity_index_peak_bytes,
-        )
-        .context("creating covariance operator scratch artifact")?;
-        Ok(Self {
-            writer: Some(writer),
-            scratch_path,
-            metadata,
-            disk_admission,
-            source_manifest_digest,
-            source_model_version_digest,
-            source_model_hash,
-            source_manifest,
-            replay_tiles: Vec::new(),
-            operator_block_byte_cap: projection.operator_block_byte_cap,
-            transaction,
-        })
-    }
-
-    fn finish(
-        mut self,
-        masks: BTreeMap<String, Option<PreparedBurstMask>>,
-    ) -> Result<ProductionCovarianceReplayContext> {
-        self.source_manifest
-            .verify_unchanged()
-            .context("verifying immutable CSLC members before covariance finalization")?;
-        let write_receipt = self
-            .writer
-            .take()
-            .context("covariance operator writer was already finalized")?
-            .finish()
-            .context("finishing covariance operator HDF5")?;
-        anyhow::ensure!(
-            write_receipt.peak_identity_index_disk_bytes
-                <= self.disk_admission.projected_identity_index_peak_bytes,
-            "covariance identity-index peak exceeded its preflight projection"
-        );
-        self.source_manifest
-            .verify_unchanged()
-            .context("verifying immutable CSLC members before covariance commit")?;
-        let operator_manifest: CovarianceArtifactManifest = finalize_covariance_artifact(
-            &self.transaction,
-            &self.scratch_path,
-            &self.metadata,
-            self.disk_admission,
-            &write_receipt,
-        )?;
-        Ok(ProductionCovarianceReplayContext {
-            source_manifest: self.source_manifest,
-            operator_manifest,
-            tiles: self.replay_tiles,
-            masks,
-            operator_block_byte_cap: self.operator_block_byte_cap,
-        })
-    }
-}
-
-struct TileCovarianceCapture<'a> {
-    burst_id: String,
-    source_origin: (usize, usize),
-    source_manifest_digest: [u8; 32],
-    source_model_version_digest: [u8; 32],
-    member_indices: Vec<usize>,
-    processed_shape: (usize, usize),
-    source_resolver: Option<CslcCovarianceSourceResolver<'a>>,
-    replay_tiles: &'a mut Vec<CapturedReplayTile>,
-    sink: &'a mut dyn CovarianceBlockSink,
-}
-
-trait CovarianceBlockSink {
-    fn write_block(&mut self, block: CovarianceOperatorBlock) -> Result<(), &'static str>;
-}
-
-impl CovarianceBlockSink for CovarianceOperatorWriter {
-    fn write_block(&mut self, block: CovarianceOperatorBlock) -> Result<(), &'static str> {
-        CovarianceOperatorWriter::write_block(self, &block)
-            .map_err(|_| "writing covariance operator block")
-    }
-}
-
-#[cfg(test)]
-impl CovarianceBlockSink for Vec<CovarianceOperatorBlock> {
-    fn write_block(&mut self, block: CovarianceOperatorBlock) -> Result<(), &'static str> {
-        self.push(block);
-        Ok(())
-    }
-}
-
-impl TileCovarianceCapture<'_> {
-    fn request(
-        &mut self,
-        plan: &TilePlan,
-        strides: dolphin_core::Strides,
-        native_validity: Option<ArrayView2<'_, bool>>,
-    ) -> Result<SequentialCovarianceCaptureRequest> {
-        let grids = covariance_tile_plan(self.source_origin, plan, strides)?;
-        let request = SequentialCovarianceCaptureRequest {
-            burst_id: self.burst_id.clone(),
-            source_manifest_digest: self.source_manifest_digest,
-            source_model_version_digest: self.source_model_version_digest,
-            native_grid: grids.native_grid,
-            output_grid: grids.output_grid,
-            owned_output_grid: grids.owned_output_grid,
-            branch_tolerance: COVARIANCE_BRANCH_TOLERANCE,
-        };
-        if let Some(resolver) = self.source_resolver.as_mut() {
-            resolver.set_tile_grid(request.native_grid);
-        }
-        let native_shape = (plan.read.height(), plan.read.width());
-        self.replay_tiles.push(CapturedReplayTile {
-            request: request.clone(),
-            member_indices: self.member_indices.clone(),
-            processed_origin: self.source_origin,
-            processed_shape: self.processed_shape,
-            native_validity: native_validity.map_or_else(
-                || Array2::from_elem(native_shape, true),
-                |mask| mask.to_owned(),
-            ),
-            num_real_dates: self.member_indices.len(),
-        });
-        Ok(request)
-    }
-}
-
-fn covariance_tile_plan(
-    source_origin: (usize, usize),
-    plan: &TilePlan,
-    strides: dolphin_core::Strides,
-) -> Result<dolphin_io::CovarianceTilePlan> {
-    let native_row = source_origin
-        .0
-        .checked_add(plan.read.row_start)
-        .context("covariance native row origin overflow")?;
-    let native_col = source_origin
-        .1
-        .checked_add(plan.read.col_start)
-        .context("covariance native column origin overflow")?;
-    anyhow::ensure!(
-        native_row % strides.y == 0 && native_col % strides.x == 0,
-        "covariance bounded/tiled source origin is not on the output stride lattice"
-    );
-    let output_shape = strides.out_shape((plan.read.height(), plan.read.width()));
-    let output_row = native_row / strides.y;
-    let output_col = native_col / strides.x;
-    Ok(dolphin_io::CovarianceTilePlan {
-        native_grid: covariance_grid(
-            (native_row, native_col),
-            (plan.read.height(), plan.read.width()),
-            (1, 1),
-        )?,
-        output_grid: covariance_grid(
-            (output_row, output_col),
-            output_shape,
-            (strides.y, strides.x),
-        )?,
-        owned_output_grid: covariance_grid(
-            (
-                output_row
-                    .checked_add(plan.local_row0)
-                    .context("covariance owned output row overflow")?,
-                output_col
-                    .checked_add(plan.local_col0)
-                    .context("covariance owned output column overflow")?,
-            ),
-            (plan.out.height(), plan.out.width()),
-            (strides.y, strides.x),
-        )?,
-    })
-}
-
-fn covariance_grid(
-    origin: (usize, usize),
-    shape: (usize, usize),
-    strides: (usize, usize),
-) -> Result<CovarianceOperatorGrid> {
-    Ok(CovarianceOperatorGrid {
-        row_start: u64::try_from(origin.0).context("covariance grid row origin exceeds u64")?,
-        col_start: u64::try_from(origin.1).context("covariance grid column origin exceeds u64")?,
-        rows: u32::try_from(shape.0).context("covariance grid rows exceed u32")?,
-        cols: u32::try_from(shape.1).context("covariance grid columns exceed u32")?,
-        stride_y: u32::try_from(strides.0).context("covariance grid row stride exceeds u32")?,
-        stride_x: u32::try_from(strides.1).context("covariance grid column stride exceeds u32")?,
-    })
-}
-
-#[allow(clippy::too_many_lines)]
-fn projected_covariance_artifact(
-    cfg: &DisplacementWorkflow,
-    groups: &BTreeMap<String, Vec<usize>>,
-    crop: Option<&BoundedPlan>,
-    source_manifest_digest: [u8; 32],
-    source_model_version_digest: [u8; 32],
-) -> Result<CovarianceArtifactProjection> {
-    let subdataset = cfg
-        .input_options
-        .subdataset
-        .as_deref()
-        .context("input_options.subdataset is required to size the covariance artifact")?;
-    let strides = cfg.output_options.strides;
-    let support_rows = (cfg.phase_linking.half_window.y as u128)
-        .checked_mul(2)
-        .and_then(|value| value.checked_add(1))
-        .context("covariance support row count overflow")?;
-    let support_cols = (cfg.phase_linking.half_window.x as u128)
-        .checked_mul(2)
-        .and_then(|value| value.checked_add(1))
-        .context("covariance support column count overflow")?;
-    let support_slots = support_rows
-        .checked_mul(support_cols)
-        .context("covariance support area overflow")?;
-    let support_bytes = support_slots.div_ceil(8);
-    let max_phase_components =
-        cfg.phase_linking
-            .ministack_size
-            .checked_add(cfg.phase_linking.max_num_compressed)
-            .context("covariance phase-component count overflow")? as u128;
-    let mut projected = 16_u128 * 1024 * 1024;
-    let mut identity_records = 0_u128;
-    let mut operator_block_byte_cap = 0_u128;
-    let mut burst_plans = Vec::new();
-    for (burst_index, (burst_id, indices)) in groups.iter().enumerate() {
-        let Some(&first_index) = indices.first() else {
-            continue;
-        };
-        let bounded = crop.and_then(|plan| plan.windows[burst_index]);
-        if crop.is_some() && bounded.is_none() {
-            continue;
-        }
-        let source = burst_source_window(&cfg.cslc_file_list[first_index], subdataset, bounded)?;
-        let shape = (source.height(), source.width());
-        let window_rows = cfg
-            .phase_linking
-            .half_window
-            .y
-            .checked_mul(2)
-            .and_then(|value| value.checked_add(1))
-            .context("covariance Rect row window overflow")?;
-        let window_cols = cfg
-            .phase_linking
-            .half_window
-            .x
-            .checked_mul(2)
-            .and_then(|value| value.checked_add(1))
-            .context("covariance Rect column window overflow")?;
-        anyhow::ensure!(
-            window_rows <= shape.0 && window_cols <= shape.1,
-            "covariance Rect support exceeds the bounded source grid"
-        );
-        let sequential_plan =
-            crate::sequential::planner_for(indices.len(), &sequential_config(cfg))
-                .and_then(|planner| planner.plan(cfg.phase_linking.ministack_size))
-                .map_err(anyhow::Error::msg)?;
-        let depth = sequential_plan.len();
-        let source_dates_by_generation = sequential_plan
-            .iter()
-            .map(|block| {
-                let stop = block
-                    .real_start
-                    .checked_add(block.num_real)
-                    .context("covariance generation date range overflow")?;
-                (block.real_start..stop)
-                    .map(|date| {
-                        u32::try_from(date).context("covariance generation date exceeds u32")
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let (block_rows, block_cols) = cfg.worker_settings.block_shape;
-        let out_block = (
-            (block_rows / strides.y).max(1),
-            (block_cols / strides.x).max(1),
-        );
-        let tiles = plan_tiles(
-            shape,
-            strides,
-            cfg.phase_linking.half_window,
-            depth,
-            out_block,
-        );
-        let mut planned_tiles = Vec::with_capacity(tiles.len());
-        for tile in tiles {
-            let native_area = tile.read.height() as u128 * tile.read.width() as u128;
-            let output_shape = strides.out_shape((tile.read.height(), tile.read.width()));
-            let output_area = output_shape.0 as u128 * output_shape.1 as u128;
-            let native_payload = native_area
-                .checked_mul(16 + 16 + 8 + 8 + 32 + 32 + 8 + 4 + 2)
-                .and_then(|bytes| bytes.checked_add(native_area.div_ceil(8)))
-                .context("covariance native payload projection overflow")?;
-            let phase_bytes = max_phase_components
-                .checked_mul(8)
-                .context("covariance phase payload projection overflow")?;
-            let output_payload = output_area
-                .checked_mul(8 + 8 + 8 + 2 + phase_bytes + support_bytes)
-                .context("covariance output payload projection overflow")?;
-            let numeric_payload = native_payload
-                .checked_add(output_payload)
-                .context("covariance block payload projection overflow")?;
-            let projected_block = numeric_payload
-                .checked_mul(2)
-                .and_then(|bytes| bytes.checked_add(256 * 1024))
-                .context("covariance HDF5 block projection overflow")?;
-            operator_block_byte_cap = operator_block_byte_cap.max(projected_block);
-            projected = projected
-                .checked_add(
-                    (depth as u128)
-                        .checked_mul(projected_block)
-                        .context("covariance artifact projection overflow")?,
-                )
-                .context("covariance artifact projection overflow")?;
-            let identities_per_block = native_area
-                .checked_mul(2)
-                .and_then(|records| records.checked_add(output_area))
-                .context("covariance identity record projection overflow")?;
-            identity_records = identity_records
-                .checked_add(
-                    (depth as u128)
-                        .checked_mul(identities_per_block)
-                        .context("covariance identity projection overflow")?,
-                )
-                .context("covariance identity projection overflow")?;
-            planned_tiles.push(covariance_tile_plan(
-                (source.row_start, source.col_start),
-                &tile,
-                strides,
-            )?);
-        }
-        burst_plans.push(CovarianceBurstPlan {
-            burst_id: burst_id.clone(),
-            source_dates_by_generation,
-            tiles: planned_tiles,
-        });
-    }
-    let identity_records =
-        u64::try_from(identity_records).context("covariance identity projection exceeds u64")?;
-    Ok(CovarianceArtifactProjection {
-        hdf5_bytes: u64::try_from(projected)
-            .context("covariance artifact projection exceeds u64")?,
-        identity_index_peak_bytes: covariance_identity_index_peak_bytes(identity_records)
-            .context("projecting covariance identity-index peak")?,
-        operator_block_byte_cap: u64::try_from(operator_block_byte_cap)
-            .context("covariance operator block projection exceeds u64")?,
-        plan: CovarianceOperatorPlan {
-            source_manifest_digest,
-            source_model_version_digest,
-            bursts: burst_plans,
-        },
-    })
-}
-
-fn hex_digest(digest: [u8; 32]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Phase-link a single burst from the CSLC files at `idxs` in `cfg.cslc_file_list`.
@@ -3580,12 +2922,10 @@ fn hex_digest(digest: [u8; 32]) -> String {
 fn link_one_burst(
     cfg: &DisplacementWorkflow,
     idxs: &[usize],
-    burst_id: &str,
     burst_index: usize,
     engine: &ComputeEngine,
     bounded: Option<BurstWindow>,
     mask: Option<&PreparedBurstMask>,
-    covariance: Option<&mut CovarianceCaptureArtifact>,
 ) -> Result<BurstLink> {
     let files = burst_files(cfg, idxs);
     let days = acquisition_days(cfg, &files)?;
@@ -3595,48 +2935,7 @@ fn link_one_burst(
         .clone()
         .context("input_options.subdataset is required to read CSLC HDF5")?;
     let source = burst_source_window(&files[0], &subdataset, bounded)?;
-    let tile_capture = match covariance {
-        Some(artifact) => {
-            let initial_grid = CovarianceOperatorGrid {
-                row_start: source.row_start as u64,
-                col_start: source.col_start as u64,
-                rows: u32::try_from(source.height()).context("source rows exceed u32")?,
-                cols: u32::try_from(source.width()).context("source columns exceed u32")?,
-                stride_y: 1,
-                stride_x: 1,
-            };
-            let source_resolver = artifact.source_manifest.resolver(
-                idxs,
-                burst_id,
-                (source.row_start, source.col_start),
-                (source.height(), source.width()),
-                initial_grid,
-                &cfg.phase_linking.empirical_source_factor,
-                artifact.source_model_version_digest,
-                mask.map(|value| value as &dyn CslcCovarianceValidityReader),
-            )?;
-            anyhow::ensure!(
-                source_resolver.source_identity().source_model_hash == artifact.source_model_hash,
-                "covariance source-factor receipt changed after artifact creation"
-            );
-            Some(TileCovarianceCapture {
-                burst_id: burst_id.to_owned(),
-                source_origin: (source.row_start, source.col_start),
-                source_manifest_digest: artifact.source_manifest_digest,
-                source_model_version_digest: artifact.source_model_version_digest,
-                member_indices: idxs.to_vec(),
-                processed_shape: (source.height(), source.width()),
-                source_resolver: Some(source_resolver),
-                replay_tiles: &mut artifact.replay_tiles,
-                sink: artifact
-                    .writer
-                    .as_mut()
-                    .expect("unfinished covariance writer"),
-            })
-        }
-        None => None,
-    };
-    let tiled = phase_link_tiled_impl(
+    let tiled = phase_link_tiled(
         cfg,
         (source.height(), source.width()),
         files.len(),
@@ -3653,7 +2952,6 @@ fn link_one_burst(
             mask.as_ref()
                 .map_or(Ok(None), |mask| mask.reader.read(block).map(Some))
         },
-        tile_capture,
     )
     .with_context(|| format!("burst ordinal {burst_index} phase linking failed"))?;
     let mut link = burst_link(
@@ -3735,7 +3033,7 @@ impl TiledPhaseLinkStats {
 /// input (block + halo) across all epochs as `Cf64`; tiling guarantees each
 /// output pixel sees the same window it would in a whole-burst run, so the
 /// assembled result is bit-identical.
-#[cfg(test)]
+#[allow(clippy::too_many_lines)]
 fn phase_link_tiled(
     cfg: &DisplacementWorkflow,
     full_shape: (usize, usize),
@@ -3743,19 +3041,6 @@ fn phase_link_tiled(
     engine: &ComputeEngine,
     read_tile: impl Fn(BlockIndices) -> Result<Array3<Cf64>>,
     read_mask: impl Fn(BlockIndices) -> Result<Option<Array2<bool>>>,
-) -> Result<TiledPhaseLinkOutput> {
-    phase_link_tiled_impl(cfg, full_shape, nslc, engine, read_tile, read_mask, None)
-}
-
-#[allow(clippy::too_many_lines)]
-fn phase_link_tiled_impl(
-    cfg: &DisplacementWorkflow,
-    full_shape: (usize, usize),
-    nslc: usize,
-    engine: &ComputeEngine,
-    read_tile: impl Fn(BlockIndices) -> Result<Array3<Cf64>>,
-    read_mask: impl Fn(BlockIndices) -> Result<Option<Array2<bool>>>,
-    mut covariance: Option<TileCovarianceCapture<'_>>,
 ) -> Result<TiledPhaseLinkOutput> {
     let strides = cfg.output_options.strides;
     let half = cfg.phase_linking.half_window;
@@ -3826,16 +3111,7 @@ fn phase_link_tiled_impl(
             peak_rss_kib,
             "phase-linking tile read complete"
         );
-        if !(missing.is_empty() || all_masked && covariance.is_some()) {
-            anyhow::ensure!(
-                covariance.is_none(),
-                "covariance operator capture requires finite source data for every acquisition in every owned tile; missing ordinals {missing:?}"
-            );
-            stats.nodata_tiles += 1;
-            acc.place_nodata(&plan);
-            continue;
-        }
-        if all_masked && covariance.is_none() {
+        if all_masked || !missing.is_empty() {
             stats.nodata_tiles += 1;
             acc.place_nodata(&plan);
             continue;
@@ -3850,51 +3126,7 @@ fn phase_link_tiled_impl(
             ),
             full_shape,
         ));
-        let out = match covariance.as_mut() {
-            Some(capture) => {
-                let request = capture.request(&plan, cfg.output_options.strides, valid_mask)?;
-                match (valid_mask, capture.source_resolver.as_mut()) {
-                    (Some(mask), Some(resolver)) => {
-                        run_sequential_masked_with_covariance_capture_and_source_factors(
-                            stack.view(),
-                            mask,
-                            seq_cfg,
-                            engine,
-                            &request,
-                            resolver,
-                            |block| capture.sink.write_block(block),
-                        )
-                    }
-                    (None, Some(resolver)) => {
-                        run_sequential_with_covariance_capture_and_source_factors(
-                            stack.view(),
-                            seq_cfg,
-                            engine,
-                            &request,
-                            resolver,
-                            |block| capture.sink.write_block(block),
-                        )
-                    }
-                    (Some(mask), None) => run_sequential_masked_with_covariance_capture(
-                        stack.view(),
-                        mask,
-                        seq_cfg,
-                        engine,
-                        &request,
-                        |block| capture.sink.write_block(block),
-                    ),
-                    (None, None) => run_sequential_with_covariance_capture(
-                        stack.view(),
-                        seq_cfg,
-                        engine,
-                        &request,
-                        |block| capture.sink.write_block(block),
-                    ),
-                }
-                .map_err(|error| anyhow::anyhow!(error))?
-            }
-            None => phase_link(cfg, seq_cfg, stack.view(), engine, valid_mask)?,
-        };
+        let out = phase_link(cfg, seq_cfg, stack.view(), engine, valid_mask)?;
         stats.compute_s += t_pl.elapsed().as_secs_f64();
         let (rss_kib, peak_rss_kib) = memory_kib();
         tracing::debug!(
@@ -3945,11 +3177,6 @@ fn validate_polarimetry(cfg: &DisplacementWorkflow) -> Result<()> {
     anyhow::ensure!(
         polarimetry.max_iterations > 0,
         "polarimetry.max_iterations must be at least 1"
-    );
-    anyhow::ensure!(
-        !cfg.phase_linking.write_covariance_operator,
-        "polarimetry.channels cannot be combined with phase_linking.write_covariance_operator: \
-         the covariance source replay reads a single channel"
     );
     anyhow::ensure!(
         cfg.phase_linking.shp_method == dolphin_core::config::ShpMethod::Rect,
@@ -4055,22 +3282,6 @@ pub(crate) struct PreparedBurstMask {
     path: PathBuf,
     semantic_fingerprint: [u8; 32],
     reader: BurstMaskReader,
-    canonical_reader: BurstMaskReader,
-}
-
-impl CslcCovarianceValidityReader for PreparedBurstMask {
-    fn read_validity(
-        &self,
-        block: BlockIndices,
-    ) -> std::result::Result<Array2<bool>, crate::sequential_covariance::SequentialReplayError>
-    {
-        self.canonical_reader.read(block).map_err(|_| {
-            crate::sequential_covariance::SequentialReplayError::Provider(
-                crate::sequential_covariance::ReplayStatus::SourceUnavailable,
-                "reading canonical source-factor validity failed",
-            )
-        })
-    }
 }
 
 struct PreparedUpdateMask {
@@ -4166,14 +3377,6 @@ fn preflight_burst_mask(
         epsg: source_geo.epsg,
         shape: (source.height(), source.width()),
     };
-    let canonical_shape = read_cslc_shape(first_cslc, subdataset)
-        .context("reading canonical CSLC grid for source-factor validity")?;
-    let canonical_reader = BurstMaskReader {
-        path: path.to_path_buf(),
-        geotransform: source_geo.geotransform,
-        epsg: source_geo.epsg,
-        shape: canonical_shape,
-    };
     let strides = cfg.output_options.strides;
     anyhow::ensure!(
         strides.y > 0 && strides.x > 0,
@@ -4188,7 +3391,6 @@ fn preflight_burst_mask(
         path: path.to_path_buf(),
         semantic_fingerprint,
         reader,
-        canonical_reader,
     }))
 }
 
@@ -4759,21 +3961,6 @@ fn burst_link(
         days.len(),
         out.cpx_phase.dim().0
     );
-    let covariance_output_origin = if cfg.phase_linking.write_covariance_operator {
-        let strides = cfg.output_options.strides;
-        anyhow::ensure!(
-            source_offset.0.is_multiple_of(strides.y) && source_offset.1.is_multiple_of(strides.x),
-            "covariance burst origin is not on the output stride lattice"
-        );
-        Some((
-            u64::try_from(source_offset.0 / strides.y)
-                .context("covariance output row origin exceeds u64")?,
-            u64::try_from(source_offset.1 / strides.x)
-                .context("covariance output column origin exceeds u64")?,
-        ))
-    } else {
-        None
-    };
     Ok(BurstLink {
         ps: out.ps,
         pl: out.cpx_phase,
@@ -4794,7 +3981,6 @@ fn burst_link(
         },
         geo: resolve_burst_geo(cfg, first_file, rows, cols, source_offset)?,
         days,
-        covariance_output_origin,
     })
 }
 
@@ -5106,10 +4292,6 @@ pub fn run_displacement_resumable(
 ) -> Result<(DisplacementOutput, DisplacementState)> {
     let cfg = &with_product_wavelength(cfg)?;
     validate_config(cfg)?;
-    anyhow::ensure!(
-        !cfg.phase_linking.write_covariance_operator,
-        "phase_linking.write_covariance_operator is supported only by full batch displacement runs"
-    );
     refuse_acquisition_screen(cfg)?;
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
@@ -5166,7 +4348,6 @@ pub fn run_displacement_resumable(
         &[],
         crop.as_ref(),
         DisplacementOutputPolicy::Full,
-        None,
     )?;
     Ok((
         output,
@@ -5196,10 +4377,6 @@ pub fn update_displacement(
     cfg: &DisplacementWorkflow,
 ) -> Result<(DisplacementOutput, DisplacementState)> {
     validate_config(cfg)?;
-    anyhow::ensure!(
-        !cfg.phase_linking.write_covariance_operator,
-        "phase_linking.write_covariance_operator is unsupported for resumable updates"
-    );
     // The carried compressed SLCs were formed from the earlier stack projected
     // onto mechanisms estimated without the new epochs; projecting the new
     // epochs onto re-estimated mechanisms would break the datum between them.
@@ -5237,7 +4414,7 @@ pub fn update_displacement(
         states.push(st);
         bursts.push(link);
     }
-    let output = finish_displacement(cfg, bursts, &[], None, DisplacementOutputPolicy::Full, None)?;
+    let output = finish_displacement(cfg, bursts, &[], None, DisplacementOutputPolicy::Full)?;
     Ok((
         output,
         DisplacementState {
@@ -5353,42 +4530,6 @@ fn validate_config(cfg: &DisplacementWorkflow) -> Result<()> {
         "timeseries_options.correct_unwrap_loop_errors requires mask_unwrap_loop_errors: \
          the gate is the QC on the corrected stack"
     );
-    if cfg.phase_linking.write_covariance_operator {
-        anyhow::ensure!(
-            cfg.phase_linking.max_num_compressed > 0,
-            "phase_linking.write_covariance_operator requires max_num_compressed > 0"
-        );
-        anyhow::ensure!(
-            cfg.worker_settings.compute_backend == ComputeBackend::Cpu,
-            "phase_linking.write_covariance_operator requires the CPU f64 backend"
-        );
-        anyhow::ensure!(
-            match cfg.phase_linking.output_reference_idx {
-                None => true,
-                Some(0) => {
-                    cfg.phase_linking.compressed_slc_plan == CompressedSlcPlan::AlwaysFirstLegacy
-                }
-                Some(_) => false,
-            },
-            "phase_linking.write_covariance_operator requires output_reference_idx unset \
-             (or 0 with always_first_legacy)"
-        );
-        anyhow::ensure!(
-            matches!(
-                cfg.phase_linking.compressed_slc_plan,
-                CompressedSlcPlan::AlwaysFirst | CompressedSlcPlan::AlwaysFirstLegacy
-            ),
-            "phase_linking.write_covariance_operator requires compressed_slc_plan = always_first or always_first_legacy"
-        );
-        anyhow::ensure!(
-            !cfg.phase_linking.correct_phase_bias,
-            "phase_linking.write_covariance_operator requires correct_phase_bias = false"
-        );
-        anyhow::ensure!(
-            cfg.timeseries_options.method == TimeseriesMethod::L2,
-            "phase_linking.write_covariance_operator requires timeseries_options.method = l2"
-        );
-    }
     Ok(())
 }
 
@@ -5413,10 +4554,6 @@ struct Stitched {
     validity_mask: Array2<bool>,
     /// Date-wise source-burst owner under the exact finite-overwrite rule.
     ownership: Option<Array3<u32>>,
-    /// Applied acquisition-wise seam rotations keyed by source-burst index.
-    seam_rotations: Option<Vec<(u32, Vec<Cf64>)>>,
-    /// Mapping from stitched-frame coordinates to captured output coordinates.
-    burst_output_mappings: Option<Vec<BurstOutputMapping>>,
     coverage: Vec<BurstCoverageProvenance>,
     /// Frame grid georeferencing.
     geo: GeoInfo,
@@ -5486,7 +4623,6 @@ fn grow_nodata(mut coherence: ArrayViewMut2<f64>) {
 #[allow(clippy::too_many_lines)]
 fn stitch_bursts(
     mut bursts: Vec<BurstLink>,
-    retain_covariance_lineage: bool,
     retain_correction_ownership: bool,
 ) -> Result<Stitched> {
     anyhow::ensure!(!bursts.is_empty(), "no bursts to stitch");
@@ -5509,7 +4645,7 @@ fn stitch_bursts(
         let b = bursts.remove(0);
         let owner =
             u32::try_from(b.coverage.burst_index).context("source burst index exceeds u32")?;
-        let ownership = (retain_covariance_lineage || retain_correction_ownership).then(|| {
+        let ownership = retain_correction_ownership.then(|| {
             b.pl.mapv(|value| {
                 if value.re.is_finite() && value.im.is_finite() {
                     owner
@@ -5518,20 +4654,6 @@ fn stitch_bursts(
                 }
             })
         });
-        let seam_rotations = retain_covariance_lineage
-            .then(|| vec![(owner, vec![Cf64::new(1.0, 0.0); b.pl.dim().0])]);
-        let burst_output_mappings = if retain_covariance_lineage {
-            Some(vec![BurstOutputMapping {
-                owner,
-                frame_origin: (0, 0),
-                output_origin: b
-                    .covariance_output_origin
-                    .context("covariance-linked burst lacks a captured output origin")?,
-                shape: (b.pl.dim().1, b.pl.dim().2),
-            }])
-        } else {
-            None
-        };
         return Ok(Stitched {
             pl: b.pl,
             temp_coh: b.temp_coh,
@@ -5541,8 +4663,6 @@ fn stitch_bursts(
             closure_phase: b.closure_phase,
             validity_mask: b.validity_mask,
             ownership,
-            seam_rotations,
-            burst_output_mappings,
             coverage: vec![b.coverage],
             geo: b.geo.geo,
         });
@@ -5564,29 +4684,13 @@ fn stitch_bursts(
         .iter()
         .map(|_| Array2::from_elem((frame.rows, frame.cols), false))
         .collect();
-    let mut ownership = (retain_covariance_lineage || retain_correction_ownership)
+    let mut ownership = retain_correction_ownership
         .then(|| Array3::<u32>::from_elem((nslc, frame.rows, frame.cols), NO_BURST_OWNER));
-    let mut seam_rotations = retain_covariance_lineage.then(|| Vec::with_capacity(bursts.len()));
-    let mut burst_output_mappings =
-        retain_covariance_lineage.then(|| Vec::with_capacity(bursts.len()));
     for b in &bursts {
         anyhow::ensure!(b.pl.dim().0 == nslc, "bursts have differing date counts");
         let off = burst_offset(&frame, &b.geo);
         let owner =
             u32::try_from(b.coverage.burst_index).context("source burst index exceeds u32")?;
-        if let Some(seams) = seam_rotations.as_mut() {
-            seams.push((owner, vec![Cf64::new(1.0, 0.0); nslc]));
-        }
-        if let Some(mappings) = burst_output_mappings.as_mut() {
-            mappings.push(BurstOutputMapping {
-                owner,
-                frame_origin: off,
-                output_origin: b
-                    .covariance_output_origin
-                    .context("covariance-linked burst lacks a captured output origin")?,
-                shape: (b.pl.dim().1, b.pl.dim().2),
-            });
-        }
         let mut start = 0;
         for (block, &length) in block_lengths.iter().enumerate() {
             for row in 0..b.pl.dim().1 {
@@ -5649,8 +4753,6 @@ fn stitch_bursts(
         closure_phase,
         validity_mask: covered,
         ownership,
-        seam_rotations,
-        burst_output_mappings,
         coverage: bursts.iter().map(|burst| burst.coverage.clone()).collect(),
         geo: frame.geo,
     })
@@ -5900,11 +5002,6 @@ fn validate_acquisition_screen(cfg: &DisplacementWorkflow) -> Result<()> {
             && first_or_unset(cfg.phase_linking.output_reference_idx),
         "input_options.screen_incoherent_acquisitions renumbers dates; it cannot be combined \
          with interferogram_network.indexes or a nonzero reference_idx/output_reference_idx"
-    );
-    anyhow::ensure!(
-        !cfg.phase_linking.write_covariance_operator,
-        "input_options.screen_incoherent_acquisitions is unavailable with \
-         phase_linking.write_covariance_operator"
     );
     Ok(())
 }
@@ -6840,21 +5937,6 @@ mod tests {
     };
     use dolphin_core::{HalfWindow, Strides};
 
-    #[test]
-    fn temporal_product_uses_only_persisted_post_gauge_displacement_names() {
-        let directory = Path::new("/tmp/dolphin-temporal-product-contract");
-        let paths = temporal_product_displacement_rasters(directory, 4).unwrap();
-        assert_eq!(
-            paths,
-            [
-                directory.join("displacement_00.tif"),
-                directory.join("displacement_01.tif"),
-                directory.join("displacement_02.tif"),
-            ]
-        );
-        assert!(temporal_product_displacement_rasters(directory, 0).is_err());
-    }
-
     /// Spawn `command` with captured output through
     /// [`dolphin_core::process::spawn_isolated`], so it holds none of this
     /// process's HDF5 file locks (#191).
@@ -6891,22 +5973,6 @@ mod tests {
         child.wait().unwrap();
         std::fs::remove_file(&path).unwrap();
         reopened.expect("a live child holds the lock on a file its parent closed");
-    }
-
-    fn run_isolated_hdf5_test(name: &str) {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args(["--ignored", "--exact", name, "--test-threads=1"]);
-        let child = {
-            let _hdf5 = crate::corrections::hdf5_guard();
-            spawn_isolated(&mut command)
-        };
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "isolated HDF5 contract failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     /// A config whose velocity path is the unweighted degree-1 fit — the branch
@@ -6949,7 +6015,6 @@ mod tests {
                 cols: 3,
             },
             days: vec![0.0, 12.0],
-            covariance_output_origin: Some((0, 0)),
             ps: None,
         }
     }
@@ -6977,15 +6042,8 @@ mod tests {
         burst.days = vec![0.0, 12.0, 24.0, 36.0];
         burst.coverage.acquisition_count = 4;
         burst.ministack_lengths = vec![4];
-        let out = finish_displacement(
-            &cfg,
-            vec![burst],
-            &[],
-            None,
-            DisplacementOutputPolicy::Full,
-            None,
-        )
-        .expect("consistent spatial gradients must survive arbitrary IFG phase gauges");
+        let out = finish_displacement(&cfg, vec![burst], &[], None, DisplacementOutputPolicy::Full)
+            .expect("consistent spatial gradients must survive arbitrary IFG phase gauges");
         assert!(out.velocity_mm_yr.iter().all(|value| value.is_finite()));
         for ((date, row, _), value) in out.displacement.indexed_iter() {
             assert!(
@@ -7049,15 +6107,9 @@ mod tests {
             burst.days = vec![0.0, 12.0, 24.0, 36.0];
             burst.coverage.acquisition_count = 4;
             burst.ministack_lengths = vec![4];
-            let out = finish_displacement(
-                &cfg,
-                vec![burst],
-                &[],
-                None,
-                DisplacementOutputPolicy::Full,
-                None,
-            )
-            .unwrap();
+            let out =
+                finish_displacement(&cfg, vec![burst], &[], None, DisplacementOutputPolicy::Full)
+                    .unwrap();
             (cfg, out)
         };
         let (cfg, out) = run(false);
@@ -7140,7 +6192,7 @@ mod tests {
         let mut second = seam_burst(0.7, 0.9);
         second.coverage.burst_index = 1;
         let expected = second.pl.clone();
-        let stitched = stitch_bursts(vec![seam_burst(0.0, 0.9), second], false, false).unwrap();
+        let stitched = stitch_bursts(vec![seam_burst(0.0, 0.9), second], false).unwrap();
         assert_eq!(stitched.pl, expected);
     }
 
@@ -7152,7 +6204,7 @@ mod tests {
         partial.coverage.burst_index = 1;
         let mut complete = seam_burst(0.6, 0.7);
         complete.coverage.burst_index = 2;
-        let output = stitch_bursts(vec![first, partial, complete], true, false).unwrap();
+        let output = stitch_bursts(vec![first, partial, complete], true).unwrap();
         assert_eq!(output.temp_coh[(0, 0)], 0.7);
         assert!(output
             .ownership
@@ -7180,7 +6232,7 @@ mod tests {
         second.ministack_temporal_coherence[1].fill(0.8);
         second.ministack_temporal_coherence[1][(0, 0)] = f64::NAN;
         second.coverage.burst_index = 1;
-        let stitched = stitch_bursts(vec![first, second], true, false).unwrap();
+        let stitched = stitch_bursts(vec![first, second], true).unwrap();
         assert_eq!(stitched.temp_coh[(0, 0)], 0.5);
         assert!(stitched
             .pl
@@ -7201,73 +6253,15 @@ mod tests {
         second.temp_coh[(0, 0)] = f64::NAN;
         second.validity_mask[(0, 0)] = false;
         second.coverage.burst_index = 1;
-        let stitched = stitch_bursts(vec![first, second], true, false).unwrap();
+        let stitched = stitch_bursts(vec![first, second], true).unwrap();
         assert_eq!(stitched.pl[(0, 0, 0)], expected);
         assert!(stitched.temp_coh[(0, 0)].is_nan());
         assert!(stitched.validity_mask[(0, 0)]);
         let ownership = stitched.ownership.unwrap();
         assert_eq!(ownership[(0, 0, 0)], 0);
         assert_eq!(ownership[(1, 0, 0)], 1);
-        assert_eq!(stitched.seam_rotations.unwrap().len(), 2);
-        assert_eq!(
-            crate::spatial_reference_covariance_output::same_constant_owner(
-                ownership.view(),
-                (0, 0),
-                (0, 1),
-            ),
-            None,
-            "date-varying overlap ownership must abstain"
-        );
     }
 
-    #[test]
-    fn disabled_covariance_capture_does_not_retain_frame_lineage() {
-        let stitched = stitch_bursts(vec![seam_burst(0.0, 0.9)], false, false).unwrap();
-        assert!(stitched.ownership.is_none());
-        let corrected = stitch_bursts(vec![seam_burst(0.0, 0.9)], false, true).unwrap();
-        assert!(corrected.ownership.is_some());
-        assert!(corrected.burst_output_mappings.is_none());
-        assert!(stitched.seam_rotations.is_none());
-    }
-
-    #[test]
-    fn covariance_retains_the_exact_post_loop_qc_l2_observation_branch() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.timeseries_options.method = TimeseriesMethod::L2;
-        cfg.timeseries_options.use_coherence_weights = false;
-        cfg.timeseries_options.mask_unwrap_loop_errors = true;
-        let pairs = vec![(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)];
-        let phase = [0.0, 1.3, 2.9, 4.1];
-        // 16 pixels (the root floor) closing exactly, and one whose (1, 2)
-        // interferogram carries a cycle error the loop QC masks.
-        let mut dphi = Array3::from_shape_fn((pairs.len(), 4, 4), |(k, _, _)| {
-            let (i, j) = pairs[k];
-            phase[j] - phase[i]
-        });
-        dphi[(2, 0, 1)] += std::f64::consts::TAU;
-        let components = Array3::from_elem(dphi.dim(), 1);
-        let (inversion, qc, _) =
-            solve_time_series(&cfg, dphi, components.view(), &pairs, None, true, |_| {
-                Ok(None)
-            })
-            .unwrap();
-        assert!(qc.is_some());
-        let retained = inversion.fixed_l2_inputs.unwrap();
-        assert_eq!(
-            retained
-                .pixel_map((0, 0))
-                .unwrap()
-                .valid_observation_indices(),
-            &[0, 1, 2, 3, 4]
-        );
-        assert_eq!(
-            retained
-                .pixel_map((0, 1))
-                .unwrap()
-                .valid_observation_indices(),
-            &[0, 1, 3, 4]
-        );
-    }
     #[test]
     fn proc_status_memory_parser_is_bounded_and_path_free() {
         let status = "Name:\tdolphin\nVmHWM:\t  65432 kB\nVmRSS:\t  54321 kB\n";
@@ -7395,7 +6389,6 @@ mod tests {
             }),
             interferogram_pairs: Vec::new(),
             unwrap_connected_components: Array3::from_elem((2, 2, 2), 1),
-            production_covariance: None,
         };
 
         products.apply_validity_mask();
@@ -7540,7 +6533,6 @@ mod tests {
             velocity_diagnostics: None,
             interferogram_pairs: Vec::new(),
             unwrap_connected_components: Array3::zeros((0, 6, 8)),
-            production_covariance: None,
         };
         let target = BlockIndices {
             row_start: 2,
@@ -7612,7 +6604,6 @@ mod tests {
             velocity_diagnostics: None,
             interferogram_pairs: Vec::new(),
             unwrap_connected_components: Array3::zeros((0, 4, 4)),
-            production_covariance: None,
         };
         let error = products
             .trim(
@@ -7799,12 +6790,11 @@ mod tests {
         cfg.timeseries_options.method = TimeseriesMethod::L2;
         cfg.timeseries_options.use_coherence_weights = false;
         cfg.timeseries_options.write_posterior_uncertainty = true;
-        let output =
-            invert_time_series(&cfg, incidence.view(), dphi.view(), None, &[(0, 1)], false)
-                .expect("unweighted posterior");
+        let output = invert_time_series(&cfg, incidence.view(), dphi.view(), None, &[(0, 1)])
+            .expect("unweighted posterior");
         assert!(output.posterior_variance.is_some());
         cfg.timeseries_options.method = TimeseriesMethod::L1;
-        let error = invert_time_series(&cfg, incidence.view(), dphi.view(), None, &[(0, 1)], false)
+        let error = invert_time_series(&cfg, incidence.view(), dphi.view(), None, &[(0, 1)])
             .err()
             .expect("L1 must reject posterior output");
         assert!(error.to_string().contains("only for L2"));
@@ -8121,9 +7111,8 @@ mod tests {
         cfg.timeseries_options.method = TimeseriesMethod::L2;
         cfg.timeseries_options.use_coherence_weights = false;
         cfg.timeseries_options.write_posterior_uncertainty = true;
-        let inversion =
-            invert_time_series(&cfg, incidence.view(), dphi.view(), None, &pairs, false)
-                .expect("redundant, well-conditioned network");
+        let inversion = invert_time_series(&cfg, incidence.view(), dphi.view(), None, &pairs)
+            .expect("redundant, well-conditioned network");
         let misclosure = inversion
             .network_misclosure_rms
             .as_ref()
@@ -8739,7 +7728,6 @@ mod tests {
             velocity_diagnostics: None,
             interferogram_pairs: pairs.clone(),
             unwrap_connected_components: Array3::from_elem((3, 2, 2), 1),
-            production_covariance: None,
         };
         let out = emit_displacement(
             &cfg,
@@ -8826,42 +7814,7 @@ mod tests {
             velocity_diagnostics: None,
             interferogram_pairs: vec![(0, 1), (1, 2), (0, 2)],
             unwrap_connected_components: Array3::from_elem((3, 4, 4), 1),
-            production_covariance: None,
         }
-    }
-
-    /// Corrected temporal inference (REML) is scoped to the fixed-cube receipt's
-    /// reference. A product published without a spatial reference has none, so
-    /// the temporal stage is skipped with the reason logged, instead of the run
-    /// dying there after the "publishing without a spatial reference" warning.
-    #[test]
-    fn unavailable_product_skips_corrected_temporal_inference() {
-        let mut cfg = unweighted_cfg(0.5);
-        cfg.work_directory = std::env::temp_dir().join(format!(
-            "dolphin_unavailable_skips_temporal_{}",
-            std::process::id()
-        ));
-        cfg.timeseries_options.temporal_uncertainty.method =
-            dolphin_core::config::TemporalUncertaintyMethod::RemlCovarianceParameterAdjustedScalar;
-        let masked: Vec<(usize, usize)> = (0..16).map(|index| (index / 4, index % 4)).collect();
-        let products = geometry_masked_products(&[], &masked);
-        let out = emit_displacement(
-            &cfg,
-            vec![0.0, 12.0, 24.0],
-            Some(32611),
-            None,
-            products,
-            DisplacementOutputPolicy::Full,
-            &[],
-        )
-        .expect("an unavailable product skips the temporal stage rather than failing");
-        assert!(matches!(
-            out.publication_quality.spatial_reference,
-            SpatialReferenceStatus::Unavailable { .. }
-        ));
-        assert_eq!(out.reference_point, None);
-        assert!(cfg.work_directory.join("velocity.tif").is_file());
-        std::fs::remove_dir_all(&cfg.work_directory).unwrap();
     }
 
     /// The provenance's outside-STATIC count is the resolver's, taken before the
@@ -9255,227 +8208,6 @@ mod tests {
             tiled.closure_phase.as_ref().unwrap().view(),
             whole.closure_phase.as_ref().unwrap().view(),
             "closure_phase",
-        );
-    }
-
-    #[test]
-    fn tiled_covariance_capture_streams_blocks_without_changing_phase_output() {
-        let strides = Strides { y: 2, x: 2 };
-        let half = HalfWindow { y: 1, x: 1 };
-        let dims = (8, 8);
-        let mut cfg = tiled_cfg(strides, half, (4, 4));
-        cfg.phase_linking.ministack_size = 3;
-        cfg.phase_linking.max_num_compressed = 2;
-        cfg.phase_linking.shp_method = ShpMethod::Rect;
-        cfg.phase_linking.use_evd = true;
-        let stack = Array3::from_shape_fn((6, dims.0, dims.1), |(date, row, col)| {
-            let amplitude = 1.0 + 0.07 * date as f64 + 0.01 * (row + col) as f64;
-            let phase = 0.11 * date as f64 + 0.017 * row as f64 - 0.013 * col as f64;
-            Cf64::from_polar(amplitude, phase)
-        });
-        let engine = ComputeEngine::new(ComputeBackend::Cpu);
-        let expected = phase_link_tiled(
-            &cfg,
-            dims,
-            6,
-            &engine,
-            |block| Ok(stack.slice(s![.., block.rows(), block.cols()]).to_owned()),
-            |_| Ok(None),
-        )
-        .unwrap();
-
-        let source_manifest_digest = [3; 32];
-        let source_model_version_digest = [4; 32];
-        let mut blocks = Vec::new();
-        let mut replay_tiles = Vec::new();
-        let captured = phase_link_tiled_impl(
-            &cfg,
-            dims,
-            6,
-            &engine,
-            |block| Ok(stack.slice(s![.., block.rows(), block.cols()]).to_owned()),
-            |_| Ok(None),
-            Some(TileCovarianceCapture {
-                burst_id: "fixture-burst".to_owned(),
-                source_origin: (0, 0),
-                source_manifest_digest,
-                source_model_version_digest,
-                member_indices: (0..6).collect(),
-                processed_shape: dims,
-                source_resolver: None,
-                replay_tiles: &mut replay_tiles,
-                sink: &mut blocks,
-            }),
-        )
-        .unwrap();
-
-        assert_c64_eq(
-            captured.output.cpx_phase.view(),
-            expected.output.cpx_phase.view(),
-            "captured cpx_phase",
-        );
-        let tile_count = plan_tiles(dims, strides, half, 2, (2, 2)).len();
-        assert_eq!(blocks.len(), tile_count * 2);
-        assert_eq!(replay_tiles.len(), tile_count);
-        assert!(replay_tiles.iter().all(
-            |tile| tile.num_real_dates == 6 && tile.native_validity.iter().all(|valid| *valid)
-        ));
-        assert!(blocks.iter().all(|block| {
-            block.burst_id == "fixture-burst"
-                && block.owned_output_grid.rows > 0
-                && block.owned_output_grid.cols > 0
-        }));
-        let mut source_ids = BTreeMap::new();
-        let mut shared_overlap = false;
-        for block in blocks.iter().filter(|block| block.generation == 0) {
-            let columns = block.native_grid.cols as usize;
-            for (local, &source_id) in block.source_ids.iter().enumerate() {
-                let key = (
-                    block.native_grid.row_start + (local / columns) as u64,
-                    block.native_grid.col_start + (local % columns) as u64,
-                );
-                if let Some(previous) = source_ids.insert(key, source_id) {
-                    assert_eq!(previous, source_id, "overlap source identity drifted");
-                    shared_overlap = true;
-                }
-            }
-        }
-        assert!(
-            shared_overlap,
-            "fixture must exercise an overlapping tile halo"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    #[ignore = "run through the isolated wrapper to avoid GDAL/HDF5 process-global races"]
-    fn tiled_covariance_capture_accepts_all_masked_nonfinite_tiles_with_production_resolver_isolated(
-    ) {
-        let dims = (8, 16);
-        let mut cfg = tiled_cfg(Strides { y: 1, x: 1 }, HalfWindow { y: 1, x: 1 }, (4, 4));
-        cfg.phase_linking.ministack_size = 2;
-        cfg.phase_linking.max_num_compressed = 1;
-        cfg.phase_linking.shp_method = ShpMethod::Rect;
-        cfg.phase_linking.use_evd = true;
-        cfg.phase_linking.empirical_source_factor.half_window = HalfWindow { y: 1, x: 1 };
-        let mut raw = Array3::from_shape_fn((4, dims.0, dims.1), |(date, row, col)| {
-            Cf32::new(
-                1.0 + date as f32 * 0.1 + row as f32 * 0.01,
-                0.5 + col as f32 * 0.02,
-            )
-        });
-        raw.slice_mut(s![.., .., ..8])
-            .fill(Cf32::new(f32::NAN, f32::NAN));
-        let stack = raw.mapv(|value| Cf64::new(f64::from(value.re), f64::from(value.im)));
-        let mut validity = Array2::from_elem(dims, true);
-        validity.slice_mut(s![.., ..8]).fill(false);
-        struct TestValidity<'a>(&'a Array2<bool>);
-        impl CslcCovarianceValidityReader for TestValidity<'_> {
-            fn read_validity(
-                &self,
-                block: BlockIndices,
-            ) -> std::result::Result<
-                Array2<bool>,
-                crate::sequential_covariance::SequentialReplayError,
-            > {
-                Ok(self.0.slice(s![block.rows(), block.cols()]).to_owned())
-            }
-        }
-        let root = std::env::temp_dir().join(format!(
-            "dolphin_displacement_masked_source_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let paths = (0..4)
-            .map(|date| root.join(format!("source_{date}.h5")))
-            .collect::<Vec<_>>();
-        for (date, path) in paths.iter().enumerate() {
-            let file = hdf5::File::create(path).unwrap();
-            file.new_dataset_builder()
-                .with_data(&raw.index_axis(Axis(0), date))
-                .create("data")
-                .unwrap();
-        }
-        let manifest =
-            CslcCovarianceManifest::capture(InputType::OperaCslc, "/data", &paths).unwrap();
-        let source_model_version_digest = covariance_source_model_identity_digest(
-            CSLC_COVARIANCE_SOURCE_PROVIDER,
-            CSLC_COVARIANCE_SOURCE_PROVIDER_VERSION,
-            CSLC_COVARIANCE_SOURCE_MODEL,
-            CSLC_COVARIANCE_SOURCE_MODEL_VERSION,
-        );
-        let initial_grid = CovarianceOperatorGrid {
-            row_start: 0,
-            col_start: 0,
-            rows: dims.0 as u32,
-            cols: dims.1 as u32,
-            stride_y: 1,
-            stride_x: 1,
-        };
-        let test_validity = TestValidity(&validity);
-        let source_resolver = manifest
-            .resolver(
-                &[0, 1, 2, 3],
-                "masked-fixture",
-                (0, 0),
-                dims,
-                initial_grid,
-                &cfg.phase_linking.empirical_source_factor,
-                source_model_version_digest,
-                Some(&test_validity),
-            )
-            .unwrap();
-        let engine = ComputeEngine::new(ComputeBackend::Cpu);
-        let mut blocks = Vec::new();
-        let mut replay_tiles = Vec::new();
-        let captured = phase_link_tiled_impl(
-            &cfg,
-            dims,
-            4,
-            &engine,
-            |block| Ok(stack.slice(s![.., block.rows(), block.cols()]).to_owned()),
-            |block| {
-                Ok(Some(
-                    validity.slice(s![block.rows(), block.cols()]).to_owned(),
-                ))
-            },
-            Some(TileCovarianceCapture {
-                burst_id: "masked-fixture".to_owned(),
-                source_origin: (0, 0),
-                source_manifest_digest: manifest.digest(),
-                source_model_version_digest,
-                member_indices: vec![0, 1, 2, 3],
-                processed_shape: dims,
-                source_resolver: Some(source_resolver),
-                replay_tiles: &mut replay_tiles,
-                sink: &mut blocks,
-            }),
-        )
-        .unwrap();
-
-        assert!(captured.validity_mask.iter().any(|valid| !*valid));
-        assert!(captured.validity_mask.iter().any(|valid| *valid));
-        assert!(replay_tiles
-            .iter()
-            .any(|tile| tile.native_validity.iter().any(|valid| !*valid)));
-        assert!(blocks.iter().any(|block| {
-            block
-                .status
-                .iter()
-                .all(|status| *status == dolphin_io::CovarianceOperatorStatus::Masked)
-        }));
-        assert!(blocks.iter().all(|block| block
-            .source_factor_digests
-            .chunks_exact(32)
-            .all(|receipt| receipt.iter().any(|byte| *byte != 0))));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn tiled_covariance_capture_accepts_all_masked_nonfinite_tiles_with_production_resolver() {
-        run_isolated_hdf5_test(
-            "displacement::tests::tiled_covariance_capture_accepts_all_masked_nonfinite_tiles_with_production_resolver_isolated",
         );
     }
 
@@ -10114,7 +8846,6 @@ mod tests {
             velocity_diagnostics: None,
             interferogram_pairs: vec![(0, 1)],
             unwrap_connected_components: Array3::zeros((0, 2, 2)),
-            production_covariance: None,
         };
         let scaled = scale_outputs(&cfg, &spatial);
         write_outputs(
@@ -10268,155 +8999,6 @@ mod tests {
             .interpolation_cor_threshold = 1.5;
         let error = validate_config(&cfg).unwrap_err().to_string();
         assert!(error.contains("interpolation_cor_threshold"), "{error}");
-    }
-
-    #[test]
-    fn covariance_operator_rejects_unsupported_producer_scope_before_io() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.phase_linking.write_covariance_operator = true;
-        cfg.timeseries_options.method = TimeseriesMethod::L2;
-        cfg.phase_linking.shp_method = ShpMethod::Rect;
-        for method in [ShpMethod::Rect, ShpMethod::Glrt, ShpMethod::Ks] {
-            cfg.phase_linking.shp_method = method;
-            validate_config(&cfg)
-                .expect("Rect, GLRT, and KS capture share the frozen source-factor identity");
-        }
-
-        cfg.phase_linking.max_num_compressed = 0;
-        assert!(validate_config(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("max_num_compressed > 0"));
-        cfg.phase_linking.max_num_compressed = 10;
-
-        cfg.worker_settings.compute_backend = ComputeBackend::Gpu;
-        assert!(validate_config(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("CPU f64"));
-        cfg.worker_settings.compute_backend = ComputeBackend::Cpu;
-
-        cfg.phase_linking.output_reference_idx = Some(1);
-        assert!(validate_config(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("output_reference_idx unset"));
-        cfg.phase_linking.output_reference_idx = Some(0);
-        assert!(validate_config(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("output_reference_idx unset"));
-        cfg.phase_linking.output_reference_idx = None;
-
-        cfg.phase_linking.compressed_slc_plan = CompressedSlcPlan::FirstPerMinistack;
-        assert!(validate_config(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("compressed_slc_plan = always_first"));
-        cfg.phase_linking.compressed_slc_plan = CompressedSlcPlan::AlwaysFirstLegacy;
-        validate_config(&cfg).expect("the replay follows either always_first reference rule");
-        cfg.phase_linking.compressed_slc_plan = CompressedSlcPlan::AlwaysFirst;
-
-        cfg.phase_linking.correct_phase_bias = true;
-        assert!(validate_config(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("correct_phase_bias = false"));
-        cfg.phase_linking.correct_phase_bias = false;
-
-        cfg.timeseries_options.method = TimeseriesMethod::L1;
-        assert!(validate_config(&cfg)
-            .unwrap_err()
-            .to_string()
-            .contains("timeseries_options.method = l2"));
-    }
-
-    #[test]
-    #[ignore = "run through the isolated wrapper to avoid GDAL/HDF5 process-global races"]
-    fn covariance_finalization_rehashes_original_manifest_before_commit_isolated() {
-        let root = std::env::temp_dir().join(format!(
-            "dolphin_covariance_final_manifest_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let paths = (0..3)
-            .map(|date| root.join(format!("source_{date}.h5")))
-            .collect::<Vec<_>>();
-        for (date, path) in paths.iter().enumerate() {
-            let values = Array2::from_shape_fn((5, 5), |(row, col)| {
-                Cf32::new(1.0 + date as f32 + row as f32 * 0.1, col as f32 * 0.2)
-            });
-            let file = hdf5::File::create(path).unwrap();
-            file.new_dataset_builder()
-                .with_data(&values)
-                .create("data")
-                .unwrap();
-        }
-        let mut cfg = DisplacementWorkflow {
-            work_directory: root.join("work"),
-            cslc_file_list: paths.clone(),
-            ..DisplacementWorkflow::default()
-        };
-        cfg.input_options.subdataset = Some("/data".to_owned());
-        cfg.phase_linking.half_window = HalfWindow { y: 1, x: 1 };
-        cfg.phase_linking.empirical_source_factor.half_window = HalfWindow { y: 1, x: 1 };
-        cfg.output_options.strides = Strides { y: 1, x: 1 };
-        let groups = BTreeMap::from([("burst".to_owned(), vec![0, 1, 2])]);
-        let artifact = CovarianceCaptureArtifact::create(&cfg, &groups, None).unwrap();
-
-        let changed = Array2::from_elem((5, 5), Cf32::new(99.0, -3.0));
-        let file = hdf5::File::create(&paths[1]).unwrap();
-        file.new_dataset_builder()
-            .with_data(&changed)
-            .create("data")
-            .unwrap();
-        drop(file);
-
-        let error = artifact
-            .finish(BTreeMap::new())
-            .err()
-            .expect("manifest mutation must fail")
-            .to_string();
-        assert!(error.contains("immutable CSLC members"), "{error}");
-        assert!(!cfg
-            .work_directory
-            .join(crate::covariance_artifact::COVARIANCE_OPERATOR_FILENAME)
-            .exists());
-        assert!(!cfg
-            .work_directory
-            .join(crate::covariance_artifact::COVARIANCE_OPERATOR_MANIFEST_FILENAME)
-            .exists());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn covariance_finalization_rehashes_original_manifest_before_commit() {
-        run_isolated_hdf5_test(
-            "displacement::tests::covariance_finalization_rehashes_original_manifest_before_commit_isolated",
-        );
-    }
-
-    #[test]
-    fn covariance_operator_rejects_groundpulse_and_resumable_modes_before_source_io() {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.phase_linking.write_covariance_operator = true;
-        cfg.phase_linking.shp_method = ShpMethod::Rect;
-        cfg.timeseries_options.method = TimeseriesMethod::L2;
-        cfg.cslc_file_list = vec![PathBuf::from("definitely-missing-covariance-source.h5")];
-
-        let error =
-            run_displacement_with_output_policy(&cfg, DisplacementOutputPolicy::GroundPulse)
-                .err()
-                .expect("GroundPulse covariance capture must fail")
-                .to_string();
-        assert!(error.contains("GroundPulse output policy"), "{error}");
-
-        let error = run_displacement_resumable(&cfg)
-            .err()
-            .expect("resumable covariance capture must fail")
-            .to_string();
-        assert!(error.contains("full batch"), "{error}");
     }
 
     /// Issue #192: an unset output reference plans dolphin v0.42.9's
@@ -11490,7 +10072,6 @@ mod tests {
             velocity_diagnostics: None,
             interferogram_pairs: Vec::new(),
             unwrap_connected_components: Array3::zeros((0, 4, 4)),
-            production_covariance: None,
         };
         let target = BlockIndices {
             row_start: 1,
@@ -11546,9 +10127,6 @@ mod polarimetry_contract {
         let mut adaptive = polarimetric_cfg();
         adaptive.phase_linking.shp_method = ShpMethod::Glrt;
         assert!(validate_polarimetry(&adaptive).is_err());
-        let mut operator = polarimetric_cfg();
-        operator.phase_linking.write_covariance_operator = true;
-        assert!(validate_polarimetry(&operator).is_err());
         let mut no_iterations = polarimetric_cfg();
         no_iterations.polarimetry.max_iterations = 0;
         assert!(validate_polarimetry(&no_iterations).is_err());
