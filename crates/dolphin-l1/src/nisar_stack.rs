@@ -255,9 +255,8 @@ fn window_geometry(rslc: &Rslc, window: [usize; 4], frequency: char) -> Result<R
         range_pixel_spacing: band.range_spacing,
         lines: rows,
         samples: cols,
-        valid_lines: (0, rows - 1),
-        valid_samples: (0, cols - 1),
         look: rslc.look_side,
+        whole: false,
     })
 }
 
@@ -280,8 +279,6 @@ fn pass_geometry(pass: &Pass, windows: &[[usize; 4]], frequency: char) -> Result
         geometry.lines =
             (seconds_since(start, end) / geometry.azimuth_time_interval).round() as usize + 1;
         geometry.samples = ((far - near) / geometry.range_pixel_spacing).round() as usize + 1;
-        geometry.valid_lines = (0, geometry.lines - 1);
-        geometry.valid_samples = (0, geometry.samples - 1);
     }
     Ok(geometry)
 }

@@ -2,10 +2,11 @@
 
     s1_cslc.py reference --raw DIR --dem DEM.tif --grid GRID.sqlite3 --burst T020-041087-IW2 --work DIR
     s1_cslc.py compare   --reference REF.h5 --ours OURS.h5
+    s1_cslc.py static    --reference REF_STATIC.h5 --ours OURS_STATIC.h5
 
 `reference` runs COMPASS 0.5.7 on `--raw` (`bursts/*/*.SAFE`, `orbits/*.EOF`,
-`ionex/*.INX`, `parent`), keeping full float32 output. `compare` prints one JSON
-line. Run with the pinned environment (validation/nasa/README.md).
+`ionex/*.INX`, `parent`), keeping full float32 output, or its static layers with `--static`. `compare`
+and `static` print JSON. Run with the pinned environment (validation/nasa/README.md).
 """
 
 import argparse
@@ -44,7 +45,7 @@ def one_subswath(runconfig, burst):
 
 def reference(args):
     prepare_libraries()
-    from compass.s1_geocode_slc import run
+    from compass import s1_geocode_slc, s1_static_layers
     from compass.utils import runconfig
     from compass.utils.geo_runconfig import GeoRunConfig
     from ruamel.yaml import YAML
@@ -77,7 +78,9 @@ def reference(args):
                     "scratch_path": str(work / "scratch"),
                     "sas_output_file": str(work / "out"),
                 },
-                "primary_executable": {"product_type": "CSLC_S1"},
+                "primary_executable": {
+                    "product_type": "CSLC_S1_STATIC" if args.static else "CSLC_S1"
+                },
                 "processing": {
                     "polarization": "co-pol",
                     "geocoding": {"flatten": True, "x_posting": 5, "y_posting": 10},
@@ -95,7 +98,8 @@ def reference(args):
         YAML().dump(config, f)
     (work / "out").mkdir(exist_ok=True)
     (work / "scratch").mkdir(exist_ok=True)
-    run(GeoRunConfig.load_from_yaml(str(run_yaml), "s1_cslc_geo"))
+    workflow = s1_static_layers if args.static else s1_geocode_slc
+    workflow.run(GeoRunConfig.load_from_yaml(str(run_yaml), "s1_cslc_geo"))
     print(next((work / "out").rglob("*.h5")))
 
 
@@ -134,6 +138,23 @@ def compare(args):
         "relative_amplitude": spread(np.abs(b[bright]) / np.abs(a[bright]) - 1),
         **{name: spread(wrap(y[both] - x[both])) for name, (x, y) in layers.items()},
     }, indent=1))
+
+
+def static(args):
+    """Compare the static layers; `masks` counts pixels as [COMPASS value][our value]."""
+    with h5py.File(args.reference) as r, h5py.File(args.ours) as o:
+        ref, ours = r["data/layover_shadow_mask"][()], o["data/layover_shadow_mask"][()]
+        both = (ref != 127) & (ours != 127)
+        out = {
+            "pixels": int(both.sum()),
+            "only_reference": int(((ref != 127) & (ours == 127)).sum()),
+            "only_ours": int(((ours != 127) & (ref == 127)).sum()),
+            "masks": [[int((both & (ref == i) & (ours == j)).sum()) for j in range(4)]
+                      for i in range(4)],
+        }
+        for name in ("los_east", "los_north"):
+            out[name] = spread(o[f"data/{name}"][()][both].astype(float) - r[f"data/{name}"][()][both])
+    print(json.dumps(out, indent=1))
 
 
 def interferogram(args):
@@ -186,15 +207,13 @@ def main():
     p = sub.add_parser("reference")
     for name in ("raw", "dem", "grid", "burst", "work"):
         p.add_argument(f"--{name}", required=True)
+    p.add_argument("--static", action="store_true")
     p.set_defaults(run=reference)
-    p = sub.add_parser("compare")
-    p.add_argument("--reference", required=True)
-    p.add_argument("--ours", required=True)
-    p.set_defaults(run=compare)
-    p = sub.add_parser("corrections")
-    p.add_argument("--reference", required=True)
-    p.add_argument("--ours", required=True)
-    p.set_defaults(run=corrections)
+    for name, run in (("compare", compare), ("static", static), ("corrections", corrections)):
+        p = sub.add_parser(name)
+        p.add_argument("--reference", required=True)
+        p.add_argument("--ours", required=True)
+        p.set_defaults(run=run)
     p = sub.add_parser("interferogram")
     p.add_argument("--reference", nargs=2, required=True)
     p.add_argument("--ours", nargs=2, required=True)
