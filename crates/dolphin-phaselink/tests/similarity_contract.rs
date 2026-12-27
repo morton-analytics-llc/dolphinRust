@@ -71,6 +71,7 @@ fn similarity_drops_at_planted_discontinuity() {
         SEARCH_RADIUS,
         PhaseSimilaritySummary::Median,
         None,
+        None,
     );
 
     let interior: f64 = sim
@@ -96,6 +97,7 @@ fn similarity_is_one_for_a_spatially_constant_field() {
         SEARCH_RADIUS,
         PhaseSimilaritySummary::Median,
         None,
+        None,
     );
     let worst = sim.iter().fold(0.0_f64, |m, &v| m.max((v - 1.0).abs()));
     assert!(
@@ -117,6 +119,7 @@ fn zero_amplitude_pixels_are_invalid() {
         stack.view(),
         SEARCH_RADIUS,
         PhaseSimilaritySummary::Median,
+        None,
         None,
     );
     assert!(sim[[4, 4]].is_nan(), "all-zero pixel should be NaN");
@@ -158,6 +161,7 @@ fn median_similarity_matches_oracle() {
         SEARCH_RADIUS,
         PhaseSimilaritySummary::Median,
         None,
+        None,
     );
     let worst = max_abs_diff(&got, &want);
     assert!(
@@ -174,6 +178,7 @@ fn max_similarity_matches_oracle() {
         SEARCH_RADIUS,
         PhaseSimilaritySummary::Max,
         None,
+        None,
     );
     let worst = max_abs_diff(&got, &want);
     assert!(worst < TOL, "max similarity differs from oracle by {worst}");
@@ -189,6 +194,7 @@ fn masked_similarity_matches_oracle() {
         load_stack().view(),
         SEARCH_RADIUS,
         PhaseSimilaritySummary::Median,
+        None,
         Some(mask.view()),
     );
     let worst = max_abs_diff(&got, &want);
@@ -196,4 +202,31 @@ fn masked_similarity_matches_oracle() {
         worst < TOL,
         "masked median similarity differs from oracle by {worst}"
     );
+}
+
+/// Nearest-`n` similarity is the similarity of the pairs it stands for, formed
+/// over the layers and the zero-phase reference before them.
+#[test]
+fn nearest_pairs_match_explicit_differences() {
+    let stack = Array3::from_shape_fn((5, 14, 16), |(k, r, c)| {
+        Cf64::from_polar(1.0, ((k * 7 + 3) * (r * 5 + c * 11 + 1)) as f64 * 0.37)
+    });
+    let layer = |k: usize, r: usize, c: usize| match k {
+        0 => Cf64::new(1.0, 0.0),
+        _ => stack[(k - 1, r, c)],
+    };
+    let pairs: Vec<(usize, usize)> = (0..6)
+        .flat_map(|i| (i + 1..(i + 4).min(6)).map(move |j| (i, j)))
+        .collect();
+    let formed = Array3::from_shape_fn((pairs.len(), 14, 16), |(p, r, c)| {
+        layer(pairs[p].1, r, c) * layer(pairs[p].0, r, c).conj()
+    });
+    let summary = PhaseSimilaritySummary::Median;
+    let nearest = estimate_phase_similarity(stack.view(), SEARCH_RADIUS, summary, Some(3), None);
+    let explicit = estimate_phase_similarity(formed.view(), SEARCH_RADIUS, summary, None, None);
+    let worst = nearest
+        .iter()
+        .zip(&explicit)
+        .fold(0.0_f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(worst < 1e-12, "worst difference {worst}");
 }

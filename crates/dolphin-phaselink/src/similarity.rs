@@ -102,9 +102,25 @@ fn push_octants(x: i64, y: i64, offsets: &mut Vec<(i32, i32)>) {
 }
 
 /// Mean cosine of the phase difference between two unit-modulus phase vectors.
-fn phase_similarity(a: ArrayView1<Cf64>, b: ArrayView1<Cf64>) -> f64 {
-    let sum: f64 = a.iter().zip(b.iter()).map(|(x, y)| (x * y.conj()).re).sum();
-    sum / a.len() as f64
+///
+/// With `nearest`, the vectors are first re-formed into nearest-`n` pairs over the
+/// layers and their implicit zero-phase reference, dolphin's `_calc_nearest_diffs`.
+fn phase_similarity(a: ArrayView1<Cf64>, b: ArrayView1<Cf64>, nearest: Option<usize>) -> f64 {
+    let Some(nearest) = nearest else {
+        let sum: f64 = a.iter().zip(b.iter()).map(|(x, y)| (x * y.conj()).re).sum();
+        return sum / a.len() as f64;
+    };
+    let difference: Vec<Cf64> = std::iter::once(Cf64::new(1.0, 0.0))
+        .chain(a.iter().zip(b.iter()).map(|(x, y)| x * y.conj()))
+        .collect();
+    let (mut sum, mut count) = (0.0, 0_usize);
+    for (first, x) in difference.iter().enumerate() {
+        for y in difference.iter().skip(first + 1).take(nearest) {
+            sum += (y * x.conj()).re;
+            count += 1;
+        }
+    }
+    sum / count as f64
 }
 
 /// Median of already-finite values, averaging the middle pair on an even count
@@ -129,11 +145,16 @@ fn median(values: &mut [f64]) -> f64 {
 /// Neighbour coordinates are **clamped** to the raster edge rather than dropped,
 /// matching dolphin, so border pixels compare against the edge repeatedly instead
 /// of losing their neighbourhood.
+///
+/// `nearest` compares the nearest-`n` pairs of the layers in place of the layers
+/// themselves; dolphin passes 3 unless the network is single-reference
+/// (`workflows/wrapped_phase.py`).
 #[must_use]
 pub fn estimate_phase_similarity(
     ifg_stack: ArrayView3<Cf64>,
     search_radius: usize,
     summary: PhaseSimilaritySummary,
+    nearest: Option<usize>,
     mask: Option<ArrayView2<bool>>,
 ) -> Array2<f64> {
     let (n_ifg, rows, cols) = ifg_stack.dim();
@@ -163,8 +184,8 @@ pub fn estimate_phase_similarity(
                 &included,
                 &offsets,
                 summary,
-                idx / cols,
-                idx % cols,
+                nearest,
+                (idx / cols, idx % cols),
             )
         })
         .collect();
@@ -193,8 +214,8 @@ fn pixel_summary(
     included: &Array2<bool>,
     offsets: &[(i32, i32)],
     summary: PhaseSimilaritySummary,
-    r0: usize,
-    c0: usize,
+    nearest: Option<usize>,
+    (r0, c0): (usize, usize),
 ) -> f64 {
     if !included[(r0, c0)] {
         return f64::NAN;
@@ -207,7 +228,7 @@ fn pixel_summary(
             let r = (r0 as i64 + i64::from(dr)).clamp(0, rows as i64 - 1) as usize;
             let c = (c0 as i64 + i64::from(dc)).clamp(0, cols as i64 - 1) as usize;
             let usable = (r, c) != (r0, c0) && included[(r, c)];
-            usable.then(|| phase_similarity(x0, unit.slice(ndarray::s![.., r, c])))
+            usable.then(|| phase_similarity(x0, unit.slice(ndarray::s![.., r, c]), nearest))
         })
         .collect();
     match (sims.is_empty(), summary) {

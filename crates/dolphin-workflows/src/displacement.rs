@@ -16,7 +16,7 @@ use dolphin_core::config::{
     CompressedSlcPlan, ComputeBackend, DisplacementWorkflow, InputType, ReferenceSelectionMethod,
     TimeseriesMethod, TimeseriesOptions, UnwrapMethod,
 };
-use dolphin_core::{BlockIndices, Cf32, Cf64, HalfWindow, Strides};
+use dolphin_core::{BlockIndices, Cf32, Cf64, HalfWindow, StridedBlockManager, Strides};
 use dolphin_io::{
     covariance_identity_index_peak_bytes, covariance_source_model_identity_digest,
     read_aligned_raster_window, read_cslc_shape, read_cslc_window, read_geotransform,
@@ -102,28 +102,8 @@ use dolphin_corrections::LosGeometry;
 /// Sentinel-1 C-band radar wavelength (m); used to express velocity in mm/yr
 /// when the config carries no explicit `input_options.wavelength`.
 const SENTINEL1_WAVELENGTH_M: f64 = 0.055_465_76;
-const MIN_SEAM_SUPPORT: usize = 4;
-const MIN_SEAM_COHERENCE: f64 = 0.5;
 const MASK_PREFLIGHT_STRIPE_ROWS: usize = 1_024;
 const COVARIANCE_BRANCH_TOLERANCE: f64 = 1e-10;
-
-/// Typed failure from multi-burst phase-offset reconciliation.
-#[derive(Debug, thiserror::Error)]
-pub enum StitchError {
-    /// A burst overlap exists geometrically but does not contain enough stable,
-    /// coherent, finite samples to estimate a phase offset for one acquisition.
-    #[error("burst {burst_index} acquisition {acquisition_index} has only {support} stable overlap samples; at least {required} are required")]
-    InsufficientOffsetSupport {
-        /// Zero-based burst index in stitch order.
-        burst_index: usize,
-        /// Zero-based acquisition index.
-        acquisition_index: usize,
-        /// Valid overlap sample count.
-        support: usize,
-        /// Required sample count.
-        required: usize,
-    },
-}
 
 /// Typed failure from a single burst's phase-linking stage. Distinguishing
 /// [`Self::GloballyAllNonfinite`] by type (rather than string-matching the
@@ -694,7 +674,7 @@ fn first_burst_days(
 #[allow(clippy::too_many_lines)]
 fn finish_displacement(
     cfg: &DisplacementWorkflow,
-    bursts: Vec<BurstLink>,
+    mut bursts: Vec<BurstLink>,
     excluded_bursts: &[ExcludedBurstProvenance],
     crop: Option<&BoundedPlan>,
     output_policy: DisplacementOutputPolicy,
@@ -705,6 +685,11 @@ fn finish_displacement(
     if output_policy == DisplacementOutputPolicy::Full {
         write_burst_ps_products(cfg, &groups, &bursts)?;
     }
+    timed("burst_quality", || {
+        bursts
+            .iter_mut()
+            .for_each(|burst| finish_burst_quality(cfg, burst));
+    });
     let stitched = timed("stitch", || {
         stitch_bursts(
             bursts,
@@ -724,23 +709,7 @@ fn finish_displacement(
     if cfg.phase_linking.correct_phase_bias {
         apply_phase_bias(&mut pl, stitched.closure_phase.as_ref())?;
     }
-    // Spatial neighbour-phase agreement, computed on the stitched linked phase
-    // (single-reference ifgs) the way dolphin runs `create_similarities` on its
-    // stitched rasters, not per-burst.
-    // Pre-unwrap interpolation reads the same layer, as dolphin's workflow passes
-    // its stitched similarity raster to the unwrap stage.
-    let needs_similarity =
-        cfg.phase_linking.write_phase_similarity || interpolation_uses_similarity(cfg);
-    let phase_similarity = needs_similarity.then(|| {
-        timed("phase_similarity", || {
-            dolphin_phaselink::estimate_phase_similarity(
-                pl.view(),
-                cfg.phase_linking.phase_similarity_search_radius,
-                dolphin_phaselink::PhaseSimilaritySummary::Median,
-                Some(validity_mask.view()),
-            )
-        })
-    });
+    let phase_similarity = stitched.phase_similarity;
     let temporal_coherence = stitched.temp_coh;
     let epsg = (stitched.geo.epsg != 0).then_some(stitched.geo.epsg);
     let geotransform = stitched.geo.geotransform;
@@ -3129,6 +3098,9 @@ struct BurstLink {
     ministack_temporal_coherence: Vec<Array2<f64>>,
     /// Distinct phase-linking coherence `(out_rows, out_cols)`, if enabled.
     phase_linking_coherence: Option<Array2<f64>>,
+    /// Spatial phase similarity `(out_rows, out_cols)`, filled by
+    /// [`finish_burst_quality`] when something reads it.
+    phase_similarity: Option<Array2<f64>>,
     /// Per-date CRLB σ `(n_dates, out_rows, out_cols)`, if enabled.
     crlb_sigma: Option<Array3<f64>>,
     /// Per-triplet closure phase (band-major), if enabled.
@@ -4809,6 +4781,7 @@ fn burst_link(
         ministack_lengths: out.ministack_lengths,
         ministack_temporal_coherence: out.ministack_temporal_coherence,
         phase_linking_coherence: out.phase_linking_coherence,
+        phase_similarity: None,
         crlb_sigma: out.crlb_sigma,
         closure_phase: out.closure_phase,
         validity_mask: out.validity_mask,
@@ -5431,6 +5404,8 @@ struct Stitched {
     temp_coh: Array2<f64>,
     /// Distinct phase-linking coherence `(rows, cols)`, if enabled.
     phase_linking_coherence: Option<Array2<f64>>,
+    /// Mosaicked spatial phase similarity, if anything reads it.
+    phase_similarity: Option<Array2<f64>>,
     /// Per-date CRLB σ `(n_dates, rows, cols)`, if enabled.
     crlb_sigma: Option<Array3<f64>>,
     /// Per-triplet closure phase (band-major), if enabled.
@@ -5445,6 +5420,65 @@ struct Stitched {
     coverage: Vec<BurstCoverageProvenance>,
     /// Frame grid georeferencing.
     geo: GeoInfo,
+}
+
+/// Finish a burst's quality layers the way dolphin writes them before stitching:
+/// spatial phase similarity on the burst's own linked phase, without the search
+/// radius at the raster's edge (`similarity.py:create_similarities` never writes
+/// that margin), and temporal coherence zeroed within two pixels of nodata
+/// (`workflows/single.py`, `grow_nodata_region`).
+fn finish_burst_quality(cfg: &DisplacementWorkflow, burst: &mut BurstLink) {
+    if cfg.phase_linking.write_phase_similarity || interpolation_uses_similarity(cfg) {
+        let radius = similarity_search_radius(burst.days.len(), cfg.phase_linking.ministack_size);
+        let mut similarity = dolphin_phaselink::estimate_phase_similarity(
+            burst.pl.view(),
+            radius,
+            dolphin_phaselink::PhaseSimilaritySummary::Median,
+            (!is_single_reference_network(cfg)).then_some(3),
+            Some(burst.validity_mask.view()),
+        );
+        let (rows, cols) = similarity.dim();
+        for ((row, col), value) in similarity.indexed_iter_mut() {
+            let margin = row.min(col).min(rows - 1 - row).min(cols - 1 - col);
+            if margin < radius {
+                *value = f64::NAN;
+            }
+        }
+        burst.phase_similarity = Some(similarity);
+    }
+    let shape = burst.temp_coh.dim();
+    let (border_rows, border_cols) = StridedBlockManager::new(
+        shape,
+        shape,
+        cfg.output_options.strides,
+        cfg.phase_linking.half_window,
+    )
+    .output_margin();
+    for layer in std::iter::once(&mut burst.temp_coh).chain(&mut burst.ministack_temporal_coherence)
+    {
+        let (rows, cols) = (border_rows.min(shape.0), border_cols.min(shape.1));
+        let interior = layer.slice_mut(s![
+            rows..shape.0.saturating_sub(rows).max(rows),
+            cols..shape.1.saturating_sub(cols).max(cols)
+        ]);
+        grow_nodata(interior);
+    }
+}
+
+/// dolphin's `grow_nodata_region`: no coherence within two pixels of a pixel
+/// that has none. dolphin applies it inside the image border it never writes.
+fn grow_nodata(mut coherence: ArrayViewMut2<f64>) {
+    const GROWTH: usize = 2;
+    let (rows, cols) = coherence.dim();
+    let missing = coherence.mapv(|value| value.is_nan() || value == 0.0);
+    for ((row, col), _) in missing.indexed_iter().filter(|(_, &missing)| missing) {
+        coherence
+            .slice_mut(s![
+                row.saturating_sub(GROWTH)..(row + GROWTH + 1).min(rows),
+                col.saturating_sub(GROWTH)..(col + GROWTH + 1).min(cols)
+            ])
+            .mapv_inplace(|value| if value.is_nan() { value } else { 0.0 });
+    }
 }
 
 /// Mosaic the per-burst phase-linking products onto the frame grid. A single
@@ -5502,6 +5536,7 @@ fn stitch_bursts(
             pl: b.pl,
             temp_coh: b.temp_coh,
             phase_linking_coherence: b.phase_linking_coherence,
+            phase_similarity: b.phase_similarity,
             crlb_sigma: b.crlb_sigma,
             closure_phase: b.closure_phase,
             validity_mask: b.validity_mask,
@@ -5534,26 +5569,13 @@ fn stitch_bursts(
     let mut seam_rotations = retain_covariance_lineage.then(|| Vec::with_capacity(bursts.len()));
     let mut burst_output_mappings =
         retain_covariance_lineage.then(|| Vec::with_capacity(bursts.len()));
-    for (burst_index, b) in bursts.iter_mut().enumerate() {
+    for b in &bursts {
         anyhow::ensure!(b.pl.dim().0 == nslc, "bursts have differing date counts");
         let off = burst_offset(&frame, &b.geo);
-        let rotations = if burst_index > 0 {
-            level_burst_offsets(
-                &pl,
-                &temp_coh,
-                &covered,
-                b,
-                off,
-                burst_index,
-                retain_covariance_lineage,
-            )?
-        } else {
-            retain_covariance_lineage.then(|| vec![Cf64::new(1.0, 0.0); nslc])
-        };
         let owner =
             u32::try_from(b.coverage.burst_index).context("source burst index exceeds u32")?;
-        if let (Some(seams), Some(rotations)) = (seam_rotations.as_mut(), rotations) {
-            seams.push((owner, rotations));
+        if let Some(seams) = seam_rotations.as_mut() {
+            seams.push((owner, vec![Cf64::new(1.0, 0.0); nslc]));
         }
         if let Some(mappings) = burst_output_mappings.as_mut() {
             mappings.push(BurstOutputMapping {
@@ -5617,10 +5639,12 @@ fn stitch_bursts(
     let closure_phase = stitch_layer(&bursts, &frame, |b| b.closure_phase.as_ref());
     let phase_linking_coherence =
         stitch_optional_2d(&bursts, &frame, |b| b.phase_linking_coherence.as_ref());
+    let phase_similarity = stitch_optional_2d(&bursts, &frame, |b| b.phase_similarity.as_ref());
     Ok(Stitched {
         pl,
         temp_coh,
         phase_linking_coherence,
+        phase_similarity,
         crlb_sigma,
         closure_phase,
         validity_mask: covered,
@@ -5678,66 +5702,6 @@ fn paste3_finite_complex(frame: &mut Array3<Cf64>, burst: &Array3<Cf64>, offset:
                 *dst = src;
             }
         });
-}
-
-/// Rotate every acquisition of `burst` onto the phase datum already established
-/// in `frame`. The circular mean uses only finite, nonzero samples whose temporal
-/// coherence is stable on both sides of the seam.
-fn level_burst_offsets(
-    frame: &Array3<Cf64>,
-    frame_coherence: &Array2<f64>,
-    covered: &Array2<bool>,
-    burst: &mut BurstLink,
-    offset: (usize, usize),
-    burst_index: usize,
-    capture_rotations: bool,
-) -> std::result::Result<Option<Vec<Cf64>>, StitchError> {
-    let (_, rows, cols) = burst.pl.dim();
-    let mut rotations = capture_rotations.then(|| Vec::with_capacity(burst.pl.dim().0));
-    for acquisition_index in 0..burst.pl.dim().0 {
-        let mut sum = Cf64::new(0.0, 0.0);
-        let mut support = 0;
-        for row in 0..rows {
-            for col in 0..cols {
-                let global = (offset.0 + row, offset.1 + col);
-                let existing = frame[(acquisition_index, global.0, global.1)];
-                let candidate = burst.pl[(acquisition_index, row, col)];
-                let stable = covered[global]
-                    && frame_coherence[global].is_finite()
-                    && frame_coherence[global] >= MIN_SEAM_COHERENCE
-                    && burst.temp_coh[(row, col)].is_finite()
-                    && burst.temp_coh[(row, col)] >= MIN_SEAM_COHERENCE;
-                if stable
-                    && existing.re.is_finite()
-                    && existing.im.is_finite()
-                    && candidate.re.is_finite()
-                    && candidate.im.is_finite()
-                    && existing.norm_sqr() > 0.0
-                    && candidate.norm_sqr() > 0.0
-                {
-                    sum += (existing * candidate.conj()) / (existing.norm() * candidate.norm());
-                    support += 1;
-                }
-            }
-        }
-        if support < MIN_SEAM_SUPPORT || sum.norm_sqr() == 0.0 {
-            return Err(StitchError::InsufficientOffsetSupport {
-                burst_index,
-                acquisition_index,
-                support,
-                required: MIN_SEAM_SUPPORT,
-            });
-        }
-        let rotation = Cf64::from_polar(1.0, sum.arg());
-        if let Some(rotations) = rotations.as_mut() {
-            rotations.push(rotation);
-        }
-        burst
-            .pl
-            .index_axis_mut(Axis(0), acquisition_index)
-            .mapv_inplace(|value| value * rotation);
-    }
-    Ok(rotations)
 }
 
 /// Mosaic an optional per-burst 2D layer onto the frame grid.
@@ -6046,8 +6010,26 @@ fn unwrap_network(
     Ok(unwrapped)
 }
 
-/// Whether pre-unwrap interpolation tests phase similarity (dolphin v0.35.0: a
-/// nonzero similarity threshold replaces the correlation test).
+/// Whether every interferogram shares one reference date, dolphin
+/// `workflows/wrapped_phase.py:_is_single_reference_network`.
+fn is_single_reference_network(cfg: &DisplacementWorkflow) -> bool {
+    let network = &cfg.interferogram_network;
+    network.max_bandwidth.is_none() && network.max_temporal_baseline.is_none()
+}
+
+/// Neighbourhood radius of the similarity layer: `create_similarities`' default of
+/// 7 for a single ministack, and the 11 that dolphin's `workflows/sequential.py`
+/// passes for the layer it makes over several.
+fn similarity_search_radius(dates: usize, ministack_size: usize) -> usize {
+    if dates > ministack_size {
+        11
+    } else {
+        7
+    }
+}
+
+/// Whether pre-unwrap interpolation tests phase similarity as well as correlation
+/// (dolphin `unwrap/_unwrap.py`: a nonzero similarity threshold).
 fn interpolation_uses_similarity(cfg: &DisplacementWorkflow) -> bool {
     cfg.unwrap_options.run_interpolation
         && cfg
@@ -6066,18 +6048,16 @@ fn interpolation_plan<'a>(
         return Ok(None);
     }
     let options = &cfg.unwrap_options.preprocess_options;
-    if !interpolation_uses_similarity(cfg) {
-        return Ok(Some(InterpolationPlan {
-            similarity: None,
-            cutoff: options.interpolation_cor_threshold,
-            max_radius: options.max_radius,
-        }));
-    }
-    let similarity =
-        phase_similarity.context("pre-unwrap interpolation requires the phase-similarity layer")?;
+    let similarity = interpolation_uses_similarity(cfg)
+        .then(|| {
+            phase_similarity
+                .context("pre-unwrap interpolation requires the phase-similarity layer")
+                .map(|layer| (layer, options.interpolation_similarity_threshold))
+        })
+        .transpose()?;
     Ok(Some(InterpolationPlan {
-        similarity: Some(similarity),
-        cutoff: options.interpolation_similarity_threshold,
+        similarity,
+        correlation_cutoff: options.interpolation_cor_threshold,
         max_radius: options.max_radius,
     }))
 }
@@ -6196,6 +6176,7 @@ fn unwrap_config(cfg: &DisplacementWorkflow, grid: (usize, usize)) -> UnwrapConf
         init: init_method(&snaphu.init_method),
         ntiles,
         tile_overlap: snaphu.tile_overlap,
+        single_tile_reoptimize: snaphu.single_tile_reoptimize,
         nproc,
         snaphu_path: "snaphu".to_string(),
         // dolphin v0.42 `workflows/displacement.py:run` passes the phase-linking
@@ -6948,6 +6929,7 @@ mod tests {
             ministack_lengths: vec![2],
             ministack_temporal_coherence: vec![Array2::from_elem((3, 3), coherence)],
             phase_linking_coherence: None,
+            phase_similarity: None,
             crlb_sigma: None,
             closure_phase: None,
             validity_mask: Array2::from_elem((3, 3), true),
@@ -7152,47 +7134,14 @@ mod tests {
         std::fs::remove_dir_all(&cfg.work_directory).unwrap();
     }
 
+    /// dolphin's burst mosaic lets a later burst replace an earlier one unchanged.
     #[test]
-    fn multiburst_leveling_removes_injected_phase_offset() {
-        let frame = Array3::from_shape_fn((2, 3, 3), |(date, _, _)| {
-            Cf64::from_polar(1.0, date as f64 * 0.2)
-        });
-        let coherence = Array2::from_elem((3, 3), 0.9);
-        let covered = Array2::from_elem((3, 3), true);
-        let mut burst = seam_burst(0.7, 0.9);
-        level_burst_offsets(&frame, &coherence, &covered, &mut burst, (0, 0), 1, false).unwrap();
-        for (actual, expected) in burst.pl.iter().zip(frame.iter()) {
-            assert!((*actual - *expected).norm() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn multiburst_leveling_fails_typed_when_stable_support_is_insufficient() {
-        let frame = Array3::from_elem((2, 3, 3), Cf64::new(1.0, 0.0));
-        let coherence = Array2::from_elem((3, 3), 0.9);
-        let covered = Array2::from_elem((3, 3), true);
-        let mut burst = seam_burst(0.7, 0.1);
-        let error = level_burst_offsets(&frame, &coherence, &covered, &mut burst, (0, 0), 1, false)
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            StitchError::InsufficientOffsetSupport { support: 0, .. }
-        ));
-    }
-
-    #[test]
-    fn multiburst_leveling_skips_nodata_but_uses_remaining_overlap() {
-        let mut frame = Array3::from_shape_fn((2, 3, 3), |(date, _, _)| {
-            Cf64::from_polar(1.0, date as f64 * 0.2)
-        });
-        frame[(0, 0, 0)] = Cf64::new(f64::NAN, f64::NAN);
-        let coherence = Array2::from_elem((3, 3), 0.9);
-        let covered = Array2::from_elem((3, 3), true);
-        let mut burst = seam_burst(-0.4, 0.9);
-        burst.pl[(1, 0, 1)] = Cf64::new(0.0, 0.0);
-        level_burst_offsets(&frame, &coherence, &covered, &mut burst, (0, 0), 1, false).unwrap();
-        assert!((burst.pl[(0, 1, 1)] - frame[(0, 1, 1)]).norm() < 1e-12);
-        assert!((burst.pl[(1, 1, 1)] - frame[(1, 1, 1)]).norm() < 1e-12);
+    fn a_later_burst_replaces_the_overlap_without_rotation() {
+        let mut second = seam_burst(0.7, 0.9);
+        second.coverage.burst_index = 1;
+        let expected = second.pl.clone();
+        let stitched = stitch_bursts(vec![seam_burst(0.0, 0.9), second], false, false).unwrap();
+        assert_eq!(stitched.pl, expected);
     }
 
     #[test]
@@ -7227,7 +7176,6 @@ mod tests {
             Array2::from_elem((3, 3), 0.8),
             Array2::from_elem((3, 3), f64::NAN),
         ];
-        // Keep enough shared pixels to establish the unchanged scalar seam gauge.
         second.pl[(1, 0, 0)] = Cf64::new(f64::NAN, f64::NAN);
         second.ministack_temporal_coherence[1].fill(0.8);
         second.ministack_temporal_coherence[1][(0, 0)] = f64::NAN;
@@ -10292,11 +10240,10 @@ mod tests {
         assert_eq!(acquisition_days(&cfg, &files).unwrap(), vec![0.0, 15.0]);
     }
 
-    /// `run_interpolation` is accepted and takes pinned dolphin v0.35.0's mask
-    /// choice: a nonzero similarity threshold replaces the correlation test, and
-    /// zero falls back to per-interferogram correlation.
+    /// Interpolation keeps pixels that pass the correlation cutoff and, when its
+    /// threshold is not zero, the similarity cutoff as well.
     #[test]
-    fn run_interpolation_maps_to_pinned_mask_choice() {
+    fn run_interpolation_maps_to_both_cutoffs() {
         let mut cfg = DisplacementWorkflow::default();
         assert!(interpolation_plan(&cfg, None).unwrap().is_none());
         assert!(!interpolation_uses_similarity(&cfg));
@@ -10307,15 +10254,15 @@ mod tests {
         let plan = interpolation_plan(&cfg, Some(similarity.view()))
             .unwrap()
             .unwrap();
-        assert!(plan.similarity.is_some());
-        assert_eq!((plan.cutoff, plan.max_radius), (0.3, 51));
+        assert_eq!(plan.similarity.map(|(_, cutoff)| cutoff), Some(0.3));
+        assert_eq!((plan.correlation_cutoff, plan.max_radius), (0.3, 51));
         assert!(interpolation_plan(&cfg, None).is_err());
         let options = &mut cfg.unwrap_options.preprocess_options;
         options.interpolation_similarity_threshold = 0.0;
         options.interpolation_cor_threshold = 0.25;
         let plan = interpolation_plan(&cfg, None).unwrap().unwrap();
         assert!(plan.similarity.is_none());
-        assert_eq!(plan.cutoff, 0.25);
+        assert_eq!(plan.correlation_cutoff, 0.25);
         cfg.unwrap_options
             .preprocess_options
             .interpolation_cor_threshold = 1.5;

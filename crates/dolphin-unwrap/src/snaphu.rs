@@ -43,6 +43,8 @@ pub struct UnwrapConfig {
     pub ntiles: (usize, usize),
     /// Tile overlap in pixels as `(row_overlap, col_overlap)`.
     pub tile_overlap: (usize, usize),
+    /// Re-optimize the tiled solution as one tile (`SINGLETILEREOPTIMIZE`).
+    pub single_tile_reoptimize: bool,
     /// Number of parallel tile-solving processes (`--nproc`).
     pub nproc: usize,
     /// Path to (or name of) the SNAPHU executable.
@@ -62,6 +64,7 @@ impl Default for UnwrapConfig {
             init: InitMethod::Mcf,
             ntiles: (1, 1),
             tile_overlap: (0, 0),
+            single_tile_reoptimize: false,
             nproc: 1,
             snaphu_path: "snaphu".to_string(),
             ncorrlooks: None,
@@ -272,6 +275,9 @@ fn add_tiling(cmd: &mut Command, cfg: &UnwrapConfig) {
     cmd.args(["--nproc", &cfg.nproc.to_string()]);
     cmd.args(["-C", "TILECOSTTHRESH 500"]);
     cmd.args(["-C", "MINREGIONSIZE 300"]);
+    if cfg.single_tile_reoptimize {
+        cmd.args(["-C", "SINGLETILEREOPTIMIZE TRUE"]);
+    }
 }
 
 fn cost_flag(cost: CostMode) -> &'static str {

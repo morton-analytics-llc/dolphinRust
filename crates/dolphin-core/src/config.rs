@@ -330,11 +330,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "phase_linking.write_phase_similarity is true"
     ),
     conditional!(
-        "phase_linking.phase_similarity_search_radius",
-        "CFG-PHASE-LINK",
-        "phase_linking.write_phase_similarity is true"
-    ),
-    conditional!(
         "phase_linking.correct_phase_bias",
         "CFG-PHASE-LINK",
         "phase_linking.correct_phase_bias is true"
@@ -484,9 +479,10 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "CFG-UNWRAP-BACKEND",
         "unwrap_method is snaphu; native accepts only smooth"
     ),
-    compatibility_only!(
+    conditional!(
         "unwrap_options.snaphu_options.single_tile_reoptimize",
-        "the SNAPHU wrapper has no post-tile re-optimization pass"
+        "CFG-UNWRAP-BACKEND",
+        "unwrap_method is snaphu and ntiles is more than one tile"
     ),
     conditional!(
         "unwrap_options.snaphu_options.auto_tile",
@@ -912,9 +908,6 @@ pub struct PhaseLinkingOptions {
     /// eq. 5, dolphin `similarity.median_similarity`) from the stitched linked
     /// phase and emit `phase_similarity.tif`. Off by default.
     pub write_phase_similarity: bool,
-    /// Neighbourhood radius in pixels for [`Self::write_phase_similarity`],
-    /// matching dolphin's `create_similarities` default.
-    pub phase_similarity_search_radius: usize,
     /// Apply the phase-bias / non-closure correction (Michaelides et al. 2022) to
     /// the linked-phase series before the interferogram network. **Off by default**
     /// (this leads Python dolphin, which has no such correction; enabling it changes
@@ -943,7 +936,6 @@ impl Default for PhaseLinkingOptions {
             write_closure_phase: false,
             calc_average_coh: false,
             write_phase_similarity: false,
-            phase_similarity_search_radius: 7,
             correct_phase_bias: false,
         }
     }
@@ -1207,8 +1199,8 @@ pub struct SnaphuOptions {
     pub init_method: String,
     /// SNAPHU statistical cost mode (`defo` or `smooth`).
     pub cost: String,
-    /// Dolphin YAML compatibility only; must remain `false` because the SNAPHU
-    /// wrapper has no post-tile re-optimization pass.
+    /// Re-optimize the tiled solution as one tile (`SINGLETILEREOPTIMIZE`). No
+    /// effect on a single tile.
     pub single_tile_reoptimize: bool,
     /// **dolphinRust-only, opt-in.** When set, derive `ntiles`/`n_parallel_tiles`
     /// from the grid size and available cores instead of the explicit values
@@ -1268,11 +1260,10 @@ pub struct PreprocessOptions {
     /// Pre-unwrap interpolation: maximum search radius (pixels) for neighbours.
     pub max_radius: usize,
     /// Pre-unwrap interpolation: per-interferogram correlation below this is
-    /// interpolated. Used only when no phase similarity applies (dolphin v0.35.0:
-    /// a nonzero `interpolation_similarity_threshold` *replaces* this test).
+    /// interpolated.
     pub interpolation_cor_threshold: f64,
-    /// Pre-unwrap interpolation: phase similarity below this is interpolated.
-    /// `0` falls back to `interpolation_cor_threshold`.
+    /// Pre-unwrap interpolation: phase similarity below this is interpolated
+    /// too. `0` leaves the correlation test alone.
     pub interpolation_similarity_threshold: f64,
     /// Dolphin v0.42-only; non-default values are rejected because the pinned
     /// v0.35.0 interpolation leaves the unwrapper's correlation unchanged.
@@ -2242,11 +2233,6 @@ impl DisplacementWorkflow {
             unwrap_options
                 .preprocess_options
                 .zero_correlation_where_interpolating
-        );
-        require_compatibility_default!(
-            self,
-            defaults,
-            unwrap_options.snaphu_options.single_tile_reoptimize
         );
         require_compatibility_default!(self, defaults, timeseries_options.run_inversion);
         require_compatibility_default!(self, defaults, timeseries_options.run_velocity);
