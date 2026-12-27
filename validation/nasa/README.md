@@ -155,6 +155,39 @@ is 0.998 in all four polarisations. No GUNW pixel is on another cycle. The
 published runs use ISCE3 0.25.21 and NASA's edited Copernicus DEM; ours uses the
 public one. Our GUNW comparison grid starts 21 m from theirs.
 
+## Sentinel-1 rates against the published DISP-S1
+
+`disp_public.py` chains the published DISP-S1 products to one series and compares
+rates pixel by pixel. Houston, frame F08882, 91 dates from 2022-01-11 to
+2025-01-31, a 19.5 × 5 km strip of burst T034-071054-IW3, 86,958 pixels that
+NASA's mask trusts on 90% of the dates:
+
+| | Median | 95th percentile | 99th percentile |
+|---|---|---|---|
+| Rate difference, median removed (mm/yr) | 0.42 | 1.47 | 2.53 |
+
+The two 30 m grids are 10 m apart in x. Our run also fits the DEM error.
+
+## Sentinel-1 rates against GNSS
+
+`ground_rates.py` applies the station and pair rules JPL validates DISP-S1 with.
+On the same strip six pairs of four stations pass (100% within 5 mm/yr, median
+0.6). **This is weak evidence**: JPL calls fewer than 20 pairs sparse, and these
+four stations lie together and move alike. The two stations with a different rate
+fail JPL's 10 mm scatter limit. Relative to HSMN, along the line of sight, mm/yr:
+
+| Station | GNSS | Published DISP-S1 | Ours |
+|---|---|---|---|
+| NETP (scatter 10.6 mm) | +8.5 | +1.7 | +2.1 |
+| TSFT (scatter 37.5 mm) | −22.3 | −0.9 | −0.8 |
+| RDCT | −0.1 | −1.7 | −1.6 |
+| CSTE | 0.0 | −1.9 | −1.7 |
+| SPBH | −0.5 | −2.1 | −1.9 |
+
+At TSFT 126 coherent pixels within about 200 m do not show the station's movement.
+The gap at NETP is unexplained; NASA's product has it too. A ground-truth verdict needs more
+stations with different rates than this strip holds.
+
 ## Heights against lidar
 
 Neither satellite has a NASA/JPL tomography product, so the heights are held to
