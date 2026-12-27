@@ -6697,10 +6697,7 @@ mod tests {
             assert_eq!(valid, !outside.contains(&point), "validity at {point:?}");
         }
         assert!(out.velocity[(0, 0)].is_nan() && out.velocity[(3, 3)].is_nan());
-        assert!(cfg
-            .work_directory
-            .join("velocity_validity_mask.tif")
-            .is_file());
+        assert!(cfg.work_directory.join("velocity.tif").is_file());
         std::fs::remove_dir_all(&cfg.work_directory).unwrap();
     }
 
