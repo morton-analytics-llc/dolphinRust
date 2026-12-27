@@ -101,6 +101,14 @@ pixel when the grid is flipped.
 
 The interferogram's ionosphere layer is not ported yet.
 
+## NISAR terrain-corrected covariance against GCOV
+
+`nisar_gcov.py reference` runs `nisar.workflows.gcov` with its default settings
+at 20 m and `backscatter_rslc` runs ours, on the four polarisations of the same
+window: 1.01 million pixels and all ten covariance terms. Footprints are
+identical. Relative error over the ten terms, 99th percentile: at most 6.2e-5,
+largest 3.5e-3; looks 3.9e-5; gamma-to-sigma factor 4.8e-7.
+
 ## NISAR ionosphere in displacement against DISP-NI
 
 `nisar_ionosphere.py` runs `estimate_pair_ionosphere` of disp-nisar v0.4.0 on two
