@@ -175,7 +175,12 @@ Western Houston, burst T034-071054-IW2, 25 × 14 km, the same 91 dates, settings
 fixed before the run: **45 pairs of ten stations, 80% within 5 mm/yr (JPL asks for
 more than 68.3%), median 1.2 mm/yr**. The stations' own rates run from −12.4 to
 +6.2 mm/yr. The nine pairs beyond 5 mm/yr are the nine that include ADKS, which
-rises 6 mm/yr where the radar and the stations around it do not.
+rises 6 mm/yr where the radar and the stations around it do not. ADKS and NETP
+are mounted on borehole extensometers ([HGSD 2019 report, appendix
+B](https://hgsubsidence.org/wp-content/uploads/2020/06/2019-HGSD-2020-001-AGR-Appendix-B.pdf)),
+whose inner pipe stands on a plug at the bottom of the hole, so they likely follow
+the deep ground and not the sinking surface the radar sees. ADKS stays in the score:
+the rule was fixed before the run.
 
 The first strip, further east, cannot settle it: its four usable stations lie
 together and move alike (six pairs, all within 5 mm/yr). Its other two fail JPL's
@@ -190,7 +195,7 @@ together and move alike (six pairs, all within 5 mm/yr). Its other two fail JPL'
 | SPBH | −0.5 | −2.1 | −1.9 |
 
 At TSFT 126 coherent pixels within about 200 m do not show the station's movement. The gap at
-NETP is unexplained; NASA's product has it too.
+NETP, an extensometer station, is in NASA's product too.
 
 ## Heights against lidar
 
