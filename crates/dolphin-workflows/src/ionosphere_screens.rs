@@ -121,6 +121,7 @@ fn side_band_config(cfg: &DisplacementWorkflow) -> Result<DisplacementWorkflow> 
     side.polarimetry = Default::default();
     side.timeseries_options.reference_point = None;
     side.timeseries_options.estimate_dem_error = false;
+    side.timeseries_options.separate_scatterers = false;
     side.timeseries_options.write_velocity_uncertainty = false;
     side.output_options.min_reference_component_fraction = None;
     Ok(side)

@@ -134,8 +134,8 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
     },
     ConfigBehaviorContract {
         id: "CFG-POLARIMETRY",
-        reader: "dolphin-workflows::displacement::{read_linking_tile, validate_config} and dolphin-workflows::scattering::write_scattering_products",
-        evidence: "dolphin-workflows::displacement::polarimetry_contract plus dolphin-phaselink::polarimetric unit contracts",
+        reader: "dolphin-workflows::displacement::run_displacement_with_output_policy and dolphin-workflows::scattering::write_scattering_products",
+        evidence: "dolphin-workflows::scattering unit contracts",
     },
     ConfigBehaviorContract {
         id: "CFG-COMPUTE-BACKEND",
@@ -233,22 +233,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "ps_options.enabled is true"
     ),
     consumed!("polarimetry", "CFG-POLARIMETRY"),
-    consumed!("polarimetry.channels", "CFG-POLARIMETRY"),
-    conditional!(
-        "polarimetry.method",
-        "CFG-POLARIMETRY",
-        "polarimetry.channels is nonempty"
-    ),
-    conditional!(
-        "polarimetry.max_lag",
-        "CFG-POLARIMETRY",
-        "polarimetry.channels is nonempty"
-    ),
-    conditional!(
-        "polarimetry.max_iterations",
-        "CFG-POLARIMETRY",
-        "polarimetry.channels is nonempty and polarimetry.method is esm"
-    ),
     consumed!("polarimetry.write_scattering_products", "CFG-POLARIMETRY"),
     consumed!("phase_linking.ministack_size", "CFG-PHASE-LINK"),
     consumed!("phase_linking.max_num_compressed", "CFG-PHASE-LINK"),
@@ -378,6 +362,11 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "timeseries_options.estimate_dem_error",
         "CFG-VELOCITY-MODEL",
         "timeseries_options.estimate_dem_error is true"
+    ),
+    conditional!(
+        "timeseries_options.separate_scatterers",
+        "CFG-VELOCITY-MODEL",
+        "timeseries_options.separate_scatterers is true"
     ),
     conditional!(
         "unwrap_options.snaphu_options.ntiles",
@@ -912,6 +901,11 @@ pub struct TimeseriesOptions {
     /// burst's range edges). Needs OPERA CSLC orbit metadata and
     /// `input_options.wavelength`. dolphinRust-only; off by default.
     pub estimate_dem_error: bool,
+    /// Look for a second scatterer in each output pixel and write its height
+    /// over the dominant one and its relative power
+    /// (`second_scatterer_height.tif`, `second_scatterer_power.tif`). Same
+    /// inputs as `estimate_dem_error`; not in dolphin, off by default.
+    pub separate_scatterers: bool,
 }
 
 impl Default for TimeseriesOptions {
@@ -933,6 +927,7 @@ impl Default for TimeseriesOptions {
             velocity_step_dates: Vec::new(),
             velocity_relaxation: Vec::new(),
             estimate_dem_error: false,
+            separate_scatterers: false,
         }
     }
 }
@@ -1563,57 +1558,20 @@ pub struct DisplacementWorkflow {
     /// Dolphin YAML compatibility only; the Rust CLI configures logging
     /// independently and rejects a nonempty value.
     pub log_file: Option<PathBuf>,
-    /// Polarimetric phase linking and scattering products (not in dolphin).
+    /// Scattering products (not in dolphin).
     pub polarimetry: PolarimetryOptions,
 }
 
-/// How the scattering mechanism feeding phase linking is chosen per pixel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolarimetricMethod {
-    /// Multibaseline equal-scattering-mechanism coherence optimisation
-    /// (Neumann et al. 2008; Navarro-Sanchez et al. 2014).
-    #[default]
-    Esm,
-    /// The single channel with the highest windowed coherence per pixel.
-    Best,
-}
-
-/// Polarimetric options. Not part of dolphin; defaults leave a run
-/// single-channel and unchanged.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Polarimetric options. Not part of dolphin; displacement always comes from
+/// the one channel `input_options.subdataset` names, as in DISP-S1 and DISP-NI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolarimetryOptions {
-    /// Polarisation channels phase-linked together with the one
-    /// `input_options.subdataset` names, as dataset names in the same HDF5
-    /// group: `[HV]` for NISAR DHDH (`…/frequencyA/HV`), `[VH]` for
-    /// Sentinel-1 IW (`/data/VH`), `[HV, VH, VV]` for NISAR quad-pol. Empty
-    /// (default): single-channel phase linking.
-    pub channels: Vec<String>,
-    /// Scattering-mechanism selection when `channels` is nonempty.
-    pub method: PolarimetricMethod,
-    /// Largest epoch lag whose pairs enter the coherence objective; unset
-    /// uses `phase_linking.ministack_size - 1`.
-    pub max_lag: Option<usize>,
-    /// Fixed-point iterations of the ESM optimisation.
-    pub max_iterations: usize,
     /// Write per-date scattering products (calibrated backscatter per
     /// channel, cross/co ratio, span, H/A/alpha, Pauli and Yamaguchi powers
     /// by acquisition mode) on the displacement grid under
     /// `<work_directory>/scattering/`.
     pub write_scattering_products: bool,
-}
-
-impl Default for PolarimetryOptions {
-    fn default() -> Self {
-        Self {
-            channels: Vec::new(),
-            method: PolarimetricMethod::Esm,
-            max_lag: None,
-            max_iterations: 20,
-            write_scattering_products: false,
-        }
-    }
 }
 
 impl Default for DisplacementWorkflow {
@@ -1841,13 +1799,14 @@ impl DisplacementWorkflow {
         }
         // The DEM-error sensitivity reads each file's orbit: the S1 CSLC
         // `/metadata/orbit` or the NISAR GSLC `/science/LSAR/GSLC/metadata/orbit`.
-        if self.timeseries_options.estimate_dem_error
+        if (self.timeseries_options.estimate_dem_error
+            || self.timeseries_options.separate_scatterers)
             && (self.input_options.wavelength.is_none()
                 || !(self.input_options.input_type.is_s1_cslc()
                     || self.input_options.input_type.is_nisar()))
         {
             return Err(CoreError::InvalidConfig(
-                "timeseries_options.estimate_dem_error requires CSLC inputs that carry orbits (l1_cslc, opera_cslc, l1_nisar or nisar_gslc) and input_options.wavelength".into(),
+                "timeseries_options.estimate_dem_error and separate_scatterers require CSLC inputs that carry orbits (l1_cslc, opera_cslc, l1_nisar or nisar_gslc) and input_options.wavelength".into(),
             ));
         }
         if self.correction_options.split_spectrum_ionosphere

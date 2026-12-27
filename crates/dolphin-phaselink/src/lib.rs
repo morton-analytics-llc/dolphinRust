@@ -19,7 +19,6 @@ pub mod fused;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod interpolation;
-pub mod polarimetric;
 pub mod quality;
 pub mod similarity;
 pub mod tomography;

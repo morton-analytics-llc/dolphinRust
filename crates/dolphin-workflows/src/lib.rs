@@ -19,6 +19,7 @@ pub mod provenance;
 pub mod scattering;
 pub mod sequential;
 pub mod tiling;
+pub mod tomography;
 pub mod unwrap_backend;
 
 pub use baseline::{orbit_pair_baseline, pair_baseline, PairBaseline};
@@ -41,7 +42,7 @@ pub use provenance::{
     ReferenceSelectionProvenance, GEOMETRY_PROVENANCE_FILENAME, INPUT_COVERAGE_POLICY_VERSION,
 };
 pub use sequential::{
-    run_sequential, run_sequential_masked, run_sequential_polarimetric, run_sequential_resumable,
+    run_sequential, run_sequential_masked, run_sequential_resumable,
     run_sequential_resumable_masked, run_sequential_resumable_with_ps, update_sequential,
     update_sequential_masked, update_sequential_with_ps, NodataBorder, PlacedConfig, PsSelection,
     SequentialConfig, SequentialOutput, SequentialState, SequentialUpdate,

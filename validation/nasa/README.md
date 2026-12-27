@@ -39,6 +39,13 @@ T020-041087-IW2, VV, 36.5 million pixels per date:
 
 Phase and amplitude are taken over the brighter half of the pixels.
 
+## Static layers against COMPASS
+
+`s1_cslc.py reference --static` runs COMPASS's static workflow and
+`static_safe` runs ours. T020-041087-IW2, 41.1 million pixels: the footprints
+are identical, the layover/shadow masks differ at 33 pixels, and the line of
+sight differs by at most 5.2e-6 at the 99th percentile.
+
 ## Terrain correction and covariance against ISCE3
 
 `covariance.py reference` runs ISCE3's area-projection geocoding with terrain
@@ -79,6 +86,19 @@ the pixels of an interferogram on another cycle, 1.2e-5 on average: its
 integer costs turn the last digits of the input into a different choice at
 isolated pixels.
 
+The same comparison on the forested Lolo Creek crop of `oracle_parity.json`, 57 dates and
+80 × 200 output pixels, shows how far low coherence spreads those last digits. dolphin is
+compared with itself, with and without its rounding of the rasters it saves:
+
+| | Ours against dolphin | dolphin against dolphin |
+|---|---|---|
+| Displacement, median (m) | 4.3e-7 | 0 |
+| Displacement, 95th percentile (m) | 3.3e-4 | 1.6e-4 |
+| Displacement more than a quarter cycle apart | 1.0 % | 0.6 % |
+| Temporal coherence, 95th percentile | 9.1e-4 | 1.2e-3 |
+
+`oracle_parity.py gate` holds both Montana crops to that in CI.
+
 ## NISAR interferogram against the InSAR workflow
 
 `nisar_insar.py reference` runs `nisar.workflows` with its default settings and
@@ -116,3 +136,39 @@ synthetic dates with the bands on different grids, one date without side-band da
 the reference pixel. `ionosphere_screens::tests::matches_disp_ni` holds ours to within
 1e-4 rad of it on every pixel. The bands' own displacement is the workflow checked
 above.
+
+## NISAR against the published products
+
+`nisar_public.py` compares with the products NASA publishes, made by its own
+production runs. Track 142 frame 69, 2025-11-20, quad-pol, a 16 × 16 km window
+of `dolphin nisar`'s output from the same RSLC:
+
+| | Median | 95th percentile | 99th percentile |
+|---|---|---|---|
+| GSLC phase, HH (rad) | 0.055 | 0.14 | 0.23 |
+| GCOV, largest of ten terms, 60 m cells (relative) | 0.0055 | 0.030 | 0.057 |
+| GUNW unwrapped phase, 2025-11-20 to 2025-12-14 (rad) | 0.084 | 0.33 | 0.56 |
+| GUNW coherence | 0.035 | 0.13 | 0.21 |
+
+The GSLC grids and footprints are identical and the coherence between the two
+is 0.998 in all four polarisations. No GUNW pixel is on another cycle. The
+published runs use ISCE3 0.25.21 and NASA's edited Copernicus DEM; ours uses the
+public one. Our GUNW comparison grid starts 21 m from theirs.
+
+## Heights against lidar
+
+Neither satellite has a NASA/JPL tomography product, so the heights are held to
+USGS 3DEP lidar (`heights.py`). A scatterer above the DEM is imaged nearer the
+satellite than it stands; each height is moved to where it must stand first.
+Downtown Houston, T034-071054-IW3, 91 OPERA CSLCs, vertical resolution 50 m,
+survey TX_Coastal_B1_2018, coherence at least 0.6:
+
+| | Result | By chance |
+|---|---|---|
+| Spread on open ground (m) | 4.2 | |
+| Dominant scatterers over 20 m standing on a surface that high | 99 % | 66 % |
+| Upper of two scatterers over 20 m standing on a surface that high | 83 % | 47 % |
+| Pixels with a second scatterer, surface over 60 m | 10.8 % | |
+| Pixels with a second scatterer, surface under 10 m | 1.3 % | |
+
+On the forested Lolo Creek crop one pixel in 8000 has one.

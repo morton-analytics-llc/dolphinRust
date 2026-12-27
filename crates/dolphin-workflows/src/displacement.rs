@@ -20,7 +20,6 @@ use dolphin_io::{
     read_aligned_raster_window, read_cslc_shape, read_cslc_window, read_geotransform,
     read_nisar_geotransform, read_nisar_window, write_raster, write_raster_with_metadata, GeoInfo,
 };
-use dolphin_phaselink::polarimetric::{PolarimetricMethod, PolarimetricParams};
 use dolphin_phaselink::{all_non_finite_acquisition_indices, ComputeEngine};
 use dolphin_ps::PsResult;
 
@@ -47,9 +46,8 @@ use crate::provenance::{
     ReferenceSelectionProvenance, INPUT_COVERAGE_POLICY_VERSION,
 };
 use crate::sequential::{
-    run_sequential_polarimetric, run_sequential_resumable_with_ps, update_sequential_with_ps,
-    NodataBorder, PlacedConfig, PsSelection, SequentialConfig, SequentialOutput, SequentialState,
-    SequentialUpdate,
+    run_sequential_resumable_with_ps, update_sequential_with_ps, NodataBorder, PlacedConfig,
+    PsSelection, SequentialConfig, SequentialOutput, SequentialState, SequentialUpdate,
 };
 use crate::tiling::{plan_tiles, TilePlan};
 use crate::unwrap_backend::{
@@ -481,16 +479,20 @@ pub fn run_displacement_with_output_policy(
         Ok((bursts, excluded_bursts))
     })?;
     let output = finish_displacement(cfg, bursts, &excluded_bursts, crop.as_ref(), output_policy)?;
+    let grid = crate::scattering::OutputGrid {
+        epsg: output.epsg,
+        geotransform: output.geotransform,
+        shape: output.temporal_coherence.dim(),
+    };
     if cfg.polarimetry.write_scattering_products {
         timed("scattering_products", || {
-            crate::scattering::write_scattering_products(
-                cfg,
-                crate::scattering::OutputGrid {
-                    epsg: output.epsg,
-                    geotransform: output.geotransform,
-                    shape: output.temporal_coherence.dim(),
-                },
-            )
+            crate::scattering::write_scattering_products(cfg, grid)
+        })?;
+    }
+    if cfg.timeseries_options.separate_scatterers {
+        timed("second_scatterers", || {
+            let linked = output.temporal_coherence.mapv(f64::is_finite);
+            crate::tomography::write_second_scatterers(cfg, grid, &linked)
         })?;
     }
     Ok(output)
@@ -2307,8 +2309,8 @@ fn link_one_burst(
         files.len(),
         engine,
         |block| {
-            read_linking_tile(
-                cfg,
+            read_burst_tile(
+                cfg.input_options.input_type,
                 &files,
                 &subdataset,
                 offset_block(block, source.row_start, source.col_start),
@@ -2463,10 +2465,7 @@ fn phase_link_tiled(
         let all_masked = tile_mask
             .as_ref()
             .is_some_and(|mask| !mask.iter().any(|valid| *valid));
-        let missing = record_finite_acquisitions(
-            primary_channel(cfg, stack.view()),
-            &mut stats.acquisition_has_finite,
-        );
+        let missing = record_finite_acquisitions(stack.view(), &mut stats.acquisition_has_finite);
         let (rss_kib, peak_rss_kib) = memory_kib();
         tracing::debug!(
             stage = "phase_linking_tile",
@@ -2532,86 +2531,6 @@ fn record_finite_acquisitions(stack: ArrayView3<Cf64>, seen: &mut [bool]) -> Vec
         *global |= local;
     }
     missing
-}
-
-/// Polarimetric options the workflow can honour.
-fn validate_polarimetry(cfg: &DisplacementWorkflow) -> Result<()> {
-    let polarimetry = &cfg.polarimetry;
-    if polarimetry.channels.is_empty() {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        polarimetry.max_iterations > 0,
-        "polarimetry.max_iterations must be at least 1"
-    );
-    anyhow::ensure!(
-        cfg.phase_linking.shp_method == dolphin_core::config::ShpMethod::Rect,
-        "polarimetry.channels requires phase_linking.shp_method = rect"
-    );
-    let primary = cfg
-        .input_options
-        .subdataset
-        .as_deref()
-        .and_then(|s| s.rsplit('/').next())
-        .unwrap_or_default();
-    let mut seen = std::collections::BTreeSet::from([primary]);
-    for channel in &polarimetry.channels {
-        anyhow::ensure!(
-            seen.insert(channel.as_str()),
-            "polarimetry.channels repeats {channel} (or the input_options.subdataset channel)"
-        );
-    }
-    Ok(())
-}
-
-/// The phase-linking input of one tile: the configured channel, or, with
-/// `polarimetry.channels`, every channel stacked channel-major along the date
-/// axis (`(channels · nslc, h, w)`, co-pol first) for [`phase_link`] to split.
-fn read_linking_tile(
-    cfg: &DisplacementWorkflow,
-    files: &[PathBuf],
-    subdataset: &str,
-    block: BlockIndices,
-) -> Result<Array3<Cf64>> {
-    let input_type = cfg.input_options.input_type;
-    let mut channels = vec![read_burst_tile(input_type, files, subdataset, block)?];
-    for channel in &cfg.polarimetry.channels {
-        let dataset = channel_subdataset(subdataset, channel)?;
-        channels.push(
-            read_burst_tile(input_type, files, &dataset, block)
-                .with_context(|| format!("reading polarimetric channel {dataset}"))?,
-        );
-    }
-    match channels.len() {
-        1 => Ok(channels.remove(0)),
-        _ => {
-            let views: Vec<ArrayView3<Cf64>> = channels.iter().map(Array3::view).collect();
-            Ok(ndarray::concatenate(Axis(0), &views)?)
-        }
-    }
-}
-
-/// Number of channels [`read_linking_tile`] stacks.
-fn channel_count(cfg: &DisplacementWorkflow) -> usize {
-    1 + cfg.polarimetry.channels.len()
-}
-
-/// The co-pol (first) channel of a [`read_linking_tile`] stack.
-fn primary_channel<'a>(
-    cfg: &DisplacementWorkflow,
-    stack: ArrayView3<'a, Cf64>,
-) -> ArrayView3<'a, Cf64> {
-    let nslc = stack.dim().0 / channel_count(cfg);
-    stack.slice_move(s![..nslc, .., ..])
-}
-
-/// `subdataset` with its last path component replaced by `channel`
-/// (`/data/VV` + `VH` → `/data/VH`).
-pub(crate) fn channel_subdataset(subdataset: &str, channel: &str) -> Result<String> {
-    let (group, _) = subdataset
-        .rsplit_once('/')
-        .with_context(|| format!("subdataset {subdataset} has no group to find {channel} in"))?;
-    Ok(format!("{group}/{channel}"))
 }
 
 /// Read one tile's input (`block`, including halo) across all `files` epochs as a
@@ -3447,10 +3366,6 @@ fn link_one_burst_resumable(
         .context("input_options.subdataset is required to read CSLC HDF5")?;
     let source = burst_source_window(&files[0], subdataset, bounded)?;
     let mask_state = mask.map(PreparedBurstMask::resumable_state).transpose()?;
-    anyhow::ensure!(
-        cfg.polarimetry.channels.is_empty(),
-        "polarimetry.channels is unsupported for resumable runs: run the stack in batch"
-    );
     let stack = read_burst_tile(cfg.input_options.input_type, &files, subdataset, source)?;
     let native_validity = mask
         .as_ref()
@@ -3738,13 +3653,6 @@ pub fn update_displacement(
     cfg: &DisplacementWorkflow,
 ) -> Result<(DisplacementOutput, DisplacementState)> {
     validate_config(cfg)?;
-    // The carried compressed SLCs were formed from the earlier stack projected
-    // onto mechanisms estimated without the new epochs; projecting the new
-    // epochs onto re-estimated mechanisms would break the datum between them.
-    anyhow::ensure!(
-        cfg.polarimetry.channels.is_empty(),
-        "polarimetry.channels is unsupported for incremental updates: rerun the stack in batch"
-    );
     let groups = workflow_groups(cfg)?;
     validate_common_burst_dates(cfg, &groups)?;
     let masks = resolve_layover_shadow_masks(
@@ -3882,7 +3790,6 @@ fn update_one_burst(
 
 fn validate_config(cfg: &DisplacementWorkflow) -> Result<()> {
     cfg.validate_supported_options()?;
-    validate_polarimetry(cfg)?;
     Ok(())
 }
 
@@ -4243,38 +4150,9 @@ fn phase_link(
     engine: &ComputeEngine,
     valid_mask: Option<ArrayView2<bool>>,
 ) -> Result<SequentialOutput> {
-    if !cfg.polarimetry.channels.is_empty() {
-        let nslc = stack.dim().0 / channel_count(cfg);
-        let channels: Vec<ArrayView3<Cf64>> = (0..channel_count(cfg))
-            .map(|p| stack.slice(s![p * nslc..(p + 1) * nslc, .., ..]))
-            .collect();
-        return run_sequential_polarimetric(
-            &channels,
-            valid_mask,
-            seq_cfg,
-            polarimetric_params(cfg),
-            ps_selection(cfg),
-        )
-        .map_err(anyhow::Error::msg);
-    }
     run_sequential_resumable_with_ps(stack, valid_mask, seq_cfg, ps_selection(cfg), engine)
         .map(|(output, _)| output)
         .map_err(anyhow::Error::msg)
-}
-
-/// The workflow's polarimetric mechanism-selection parameters.
-fn polarimetric_params(cfg: &DisplacementWorkflow) -> PolarimetricParams {
-    let polarimetry = &cfg.polarimetry;
-    PolarimetricParams {
-        method: match polarimetry.method {
-            dolphin_core::config::PolarimetricMethod::Esm => PolarimetricMethod::Esm,
-            dolphin_core::config::PolarimetricMethod::Best => PolarimetricMethod::Best,
-        },
-        max_lag: polarimetry
-            .max_lag
-            .unwrap_or_else(|| cfg.phase_linking.ministack_size.saturating_sub(1)),
-        max_iterations: polarimetry.max_iterations,
-    }
 }
 
 /// Map the workflow config onto the sequential-estimator config (shared by the
@@ -4347,23 +4225,18 @@ fn ensure_connected_network(pairs: &[(usize, usize)], days: &[f64]) -> Result<()
 /// Build the interferogram index pairs from the config and real baselines.
 fn network(cfg: &DisplacementWorkflow, days: &[f64]) -> Vec<(usize, usize)> {
     let configured = &cfg.interferogram_network;
-    // An entirely unconfigured network means single-reference on date 0, not "no
-    // interferograms" — parity with pinned dolphin v0.35.0's
-    // `InterferogramNetwork._check_zero_parameters`. Without the fallback a bare
-    // config produces zero pairs and the run fails where dolphin's would succeed.
-    // v0.42.0 moved this fallback to nearest-3 (`max_bandwidth = 3`), an
-    // output-changing default change tracked as issue #25 / PLAYBOOK §Elevated
-    // questions; dolphinRust holds the pinned behavior until that is decided.
+    // An entirely unconfigured network is nearest-3, as in dolphin 0.43.1
+    // (`workflows/config/_displacement.py:149`).
     let unconfigured = configured.reference_idx.is_none()
         && configured.max_bandwidth.is_none()
         && configured.max_temporal_baseline.is_none()
         && configured.indexes.is_none();
     let net = NetworkConfig {
-        reference_idx: match unconfigured {
-            true => Some(0),
-            false => configured.reference_idx,
+        reference_idx: configured.reference_idx,
+        max_bandwidth: match unconfigured {
+            true => Some(3),
+            false => configured.max_bandwidth,
         },
-        max_bandwidth: configured.max_bandwidth,
         max_temporal_baseline: configured.max_temporal_baseline,
         indexes: configured.indexes.clone(),
     };
@@ -7697,20 +7570,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #25, found by diffing dolphin v0.35.0's and v0.42.0's config
-    /// defaults: an unconfigured `interferogram_network` produced **zero pairs**
-    /// and failed the run, where dolphin falls back to a network. dolphinRust
-    /// holds the pinned v0.35.0 behavior — single-reference on date 0.
+    /// dolphin 0.43.1 fills in an unconfigured network rather than failing.
     #[test]
-    fn unconfigured_network_falls_back_to_single_reference() {
+    fn unconfigured_network_is_nearest_three() {
         let cfg = DisplacementWorkflow::default();
         assert_eq!(cfg.interferogram_network, Default::default());
-        let pairs = network(&cfg, &[0.0, 12.0, 24.0, 36.0]);
-        assert_eq!(pairs, vec![(0, 1), (0, 2), (0, 3)]);
+        let pairs = network(&cfg, &[0.0, 12.0, 24.0, 36.0, 48.0]);
+        let expected = [
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (2, 3),
+            (2, 4),
+            (3, 4),
+        ];
+        assert_eq!(pairs, expected);
     }
 
     /// The fallback must not fire when any option is set — a config asking for
-    /// nearest-2 must not silently also get the single-reference pairs.
+    /// nearest-2 must not silently get nearest-3.
     #[test]
     fn configured_network_does_not_get_the_fallback() {
         let mut cfg = DisplacementWorkflow::default();
@@ -8676,90 +8557,5 @@ mod tests {
             (rate_gradient - 0.01 * 365.25).abs() < 1e-9,
             "rate gradient {rate_gradient} — the step must not leak into it"
         );
-    }
-}
-
-#[cfg(test)]
-mod polarimetry_contract {
-    use super::*;
-    use dolphin_core::config::ShpMethod;
-
-    fn polarimetric_cfg() -> DisplacementWorkflow {
-        let mut cfg = DisplacementWorkflow::default();
-        cfg.input_options.subdataset = Some("/science/LSAR/GSLC/grids/frequencyA/HH".into());
-        cfg.phase_linking.shp_method = ShpMethod::Rect;
-        cfg.polarimetry.channels = vec!["HV".into()];
-        cfg
-    }
-
-    /// The configurations the polarimetric path cannot honour are refused up
-    /// front, not silently run single-channel.
-    #[test]
-    fn unsupported_polarimetric_configurations_are_rejected() {
-        assert!(validate_polarimetry(&polarimetric_cfg()).is_ok());
-        let mut repeated = polarimetric_cfg();
-        repeated.polarimetry.channels = vec!["HH".into()];
-        assert!(validate_polarimetry(&repeated).is_err());
-        let mut adaptive = polarimetric_cfg();
-        adaptive.phase_linking.shp_method = ShpMethod::Glrt;
-        assert!(validate_polarimetry(&adaptive).is_err());
-        let mut no_iterations = polarimetric_cfg();
-        no_iterations.polarimetry.max_iterations = 0;
-        assert!(validate_polarimetry(&no_iterations).is_err());
-    }
-
-    /// The channel dataset path swaps only the polarisation component.
-    #[test]
-    fn channel_subdataset_replaces_the_polarisation() {
-        assert_eq!(
-            channel_subdataset("/science/LSAR/GSLC/grids/frequencyA/HH", "HV").unwrap(),
-            "/science/LSAR/GSLC/grids/frequencyA/HV"
-        );
-        assert_eq!(channel_subdataset("/data/VV", "VH").unwrap(), "/data/VH");
-    }
-
-    /// One channel through the polarimetric driver is the single-channel
-    /// sequential estimator, ministack by ministack, so enabling the path
-    /// changes nothing until a second channel is added.
-    #[test]
-    fn single_channel_polarimetric_run_matches_sequential() {
-        let (nslc, rows, cols) = (8, 12, 12);
-        let mut state = 7u64;
-        let stack = Array3::from_shape_fn((nslc, rows, cols), |_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let a = (state >> 11) as f64 / (1u64 << 53) as f64;
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let b = (state >> 11) as f64 / (1u64 << 53) as f64;
-            Cf64::from_polar(1.0 + a, 6.0 * b)
-        });
-        let mut cfg = polarimetric_cfg();
-        cfg.phase_linking.ministack_size = 4;
-        cfg.phase_linking.half_window = dolphin_core::HalfWindow { y: 2, x: 2 };
-        cfg.output_options.strides = dolphin_core::Strides { y: 1, x: 1 };
-        let seq = sequential_config(&cfg);
-        let engine = ComputeEngine::new(dolphin_core::config::ComputeBackend::Cpu);
-        let single = crate::sequential::run_sequential(stack.view(), &seq, &engine).unwrap();
-        let polar = run_sequential_polarimetric(
-            &[stack.view()],
-            None,
-            &seq,
-            polarimetric_params(&cfg),
-            None,
-        )
-        .unwrap();
-        let phase = (&single.cpx_phase - &polar.cpx_phase)
-            .iter()
-            .map(|z| z.norm())
-            .fold(0.0, f64::max);
-        assert!(phase < 1e-9, "phase diff {phase}");
-        let coherence = (&single.temporal_coherence - &polar.temporal_coherence)
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0, f64::max);
-        assert!(coherence < 1e-9, "temporal coherence diff {coherence}");
     }
 }

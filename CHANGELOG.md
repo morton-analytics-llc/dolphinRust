@@ -21,6 +21,13 @@ All notable changes to dolphinRust are documented here. The format follows
 - **Backscatter and scattering products are terrain corrected.** `dolphin cslc` and `dolphin nisar`
   add each date's covariance, in GCOV's layout, to its file (`/backscatter`); `scattering_products`
   reads it and writes gamma0 and sigma0. beta0 and the uncorrected averages are gone.
+- **Static layers carry ISCE3's layover/shadow mask over the whole burst**, as CSLC-S1-STATIC does.
+  `layover_shadow_mask` is 0, 1 (shadow), 2 (layover), 3 (both) or 127 (not imaged);
+  `layover_shadow_mask_area` and `area_normalization_factor` are gone.
+- **A run that configures no interferogram network uses nearest-3**, as dolphin 0.43.1 does;
+  it was single-reference.
+- **Parity with dolphin is judged on every date's displacement** (`validation/oracle_parity.py`),
+  with DISP-S1's settings on both sides.
 
 ### Removed
 - **NISAR residual coregistration.** Dates are geocoded from the orbit, DEM and timing corrections
@@ -36,18 +43,10 @@ All notable changes to dolphinRust are documented here. The format follows
   ambiguities, earthquake steps, temporal smoothness and the fixed-cube bundle. A config that
   still sets one of these options loads, and the option does nothing.
 
+- **Phase linking over several polarisations** (`polarimetry.channels` and the options with it).
+  Displacement uses the co-polarised channel, as DISP-S1 and DISP-NI do.
+
 ### Fixed
-- **The area-projection mask's passive shadow follows true zero-Doppler profiles** (issue #292).
-  `dolphin_l1::terrain::passive_shadow` grouped ground cells by *rounded* radar line, so cells
-  up to a line apart in azimuth were compared as if on one profile, and ordinary along-track
-  relief read as scattered single-cell shadow (eo#1037: 7% / 22% of cells on real Lolo bursts
-  against 0.02% / 0.2% for the profile mask). It now traces the profile at every integer radar
-  line through the ground grid (cells on the line plus row/column edge crossings, interpolated
-  linearly), keeps the running maximum look angle along range, and tests each cell against
-  the two bracketing profiles' horizons interpolated linearly in azimuth. On a rotated-heading
-  ridge plus 15 m along-track undulation, false shadow drops from 9406 of 86271 scored cells
-  to 0 with no misses (`passive_shadow_follows_true_azimuth_profiles`). Only
-  `layover_shadow_mask_area` changes; the production profile mask is untouched.
 - **A run whose bursts are all excluded fails with a typed error that names them** (issue #294).
   When every burst was dropped as `globally_all_nonfinite` (no finite pixel in the processing
   window), `run_displacement` reported `cslc_file_list is empty`, which points at the stack
@@ -85,6 +84,10 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **A second scatterer in the same pixel** (`timeseries_options.separate_scatterers`).
+  `second_scatterer_height.tif` is its height above the dominant one and
+  `second_scatterer_power.tif` its relative power, from the second eigenvector of the pixel's
+  covariance (CAESAR), with its own rate and yearly cycle fitted beside its height. The dominant scatterer's own height over the DEM is `dem_error.tif`.
 - **Spatial phase coherence and adaptive neighborhood sizing kernels, a research layer** (issue
   #269; Heimpel, Hajnsek & Frey, arXiv:2611.20125). `spatial_coherence` in `dolphin-shp` gives
   the corrected spatial phase coherence `Q = (N·S − 1)/(N − 1)` of two pixels' unit-phasor series,

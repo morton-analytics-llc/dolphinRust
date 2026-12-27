@@ -370,6 +370,9 @@ and its ten support/status/diagnostic rasters require `write_velocity_uncertaint
 |---|---|---|
 | `velocity.tif` | linear velocity; `VELOCITY_ESTIMATOR` identifies the point fit | `UNITTYPE=m/yr` or `rad/yr` |
 | `velocity_sigma.tif` | IID-conditional residual slope SE (opt-in, uncalibrated) | `UNITTYPE=m/yr` or `rad/yr` |
+| `dem_error.tif` | dominant scatterer's height over the DEM (`estimate_dem_error`) | m |
+| `second_scatterer_height.tif` | second scatterer's height over the dominant one (`separate_scatterers`) | m |
+| `second_scatterer_power.tif` | its power relative to the dominant one | ratio |
 | `velocity_valid_date_count.tif` | finite post-gauge dates used | count |
 | `velocity_regression_rank.tif` | intercept-plus-slope design rank | count |
 | `velocity_regression_dof.tif` | residual regression DOF | count |

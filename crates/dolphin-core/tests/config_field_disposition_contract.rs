@@ -38,10 +38,6 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "ps_options.enabled",
     "ps_options.amp_dispersion_threshold",
     "polarimetry",
-    "polarimetry.channels",
-    "polarimetry.method",
-    "polarimetry.max_lag",
-    "polarimetry.max_iterations",
     "polarimetry.write_scattering_products",
     "phase_linking.ministack_size",
     "phase_linking.max_num_compressed",
@@ -80,6 +76,7 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "timeseries_options.velocity_step_dates",
     "timeseries_options.velocity_relaxation",
     "timeseries_options.estimate_dem_error",
+    "timeseries_options.separate_scatterers",
     "unwrap_options.snaphu_options.ntiles",
     "unwrap_options.snaphu_options.tile_overlap",
     "unwrap_options.snaphu_options.n_parallel_tiles",
@@ -348,6 +345,7 @@ fn audit_timeseries(value: TimeseriesOptions, paths: &mut Vec<&'static str>) {
             velocity_step_dates,
             velocity_relaxation,
             estimate_dem_error,
+            separate_scatterers,
         ]
     );
     let _ = (
@@ -367,6 +365,7 @@ fn audit_timeseries(value: TimeseriesOptions, paths: &mut Vec<&'static str>) {
         velocity_step_dates,
         velocity_relaxation,
         estimate_dem_error,
+        separate_scatterers,
     );
 }
 
@@ -511,21 +510,9 @@ fn audit_polarimetry(value: PolarimetryOptions, paths: &mut Vec<&'static str>) {
         PolarimetryOptions,
         paths,
         "polarimetry.",
-        [
-            channels,
-            method,
-            max_lag,
-            max_iterations,
-            write_scattering_products,
-        ]
+        [write_scattering_products]
     );
-    let _ = (
-        channels,
-        method,
-        max_lag,
-        max_iterations,
-        write_scattering_products,
-    );
+    let _ = write_scattering_products;
 }
 
 fn audit_worker(value: WorkerSettings, paths: &mut Vec<&'static str>) {
