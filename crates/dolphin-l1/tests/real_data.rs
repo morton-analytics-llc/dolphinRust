@@ -418,6 +418,7 @@ fn houston_iw3_interferogram_matches_opera() {
         keep_raw: false,
         phase_layers: false,
         ionosphere: true,
+        backscatter_looks: None,
     };
     let mut cdse = CdseClient::from_env().unwrap();
     let outputs = process_stack(&mut cdse, &request).unwrap();

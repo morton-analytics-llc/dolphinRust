@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 pub mod backscatter;
+pub mod backscatter_h5;
 pub mod cdse;
 mod cf_grid;
 pub mod coregistration;
@@ -28,7 +29,6 @@ pub mod nisar_geocode;
 pub mod nisar_h5;
 pub mod nisar_stack;
 pub mod nisar_tec;
-pub mod offsets;
 pub mod orbit;
 pub mod pair;
 pub mod pixel_offsets;

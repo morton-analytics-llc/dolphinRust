@@ -32,31 +32,25 @@
 //! the mode whose granules alone image every 40 m lattice cell the date's
 //! granules image, the first in sensing order on a tie; when no mode does,
 //! the date fails. `l1SlcImagingMode` records the mode used.
-//!
-//! **Residual coregistration.** With a reference date's file in the request,
-//! each other date's geometric frequency-A amplitude is correlated with the
-//! reference's ([`crate::offsets`]), the shift becomes one azimuth-time and
-//! slant-range offset, and every band is geocoded once from the RSLC with it
-//! (`processingInformation/coregistration` records it).
 
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
+use dolphin_core::Strides;
 
+use crate::backscatter::nisar_backscatter;
+use crate::backscatter_h5::{has_backscatter, write_backscatter};
+use crate::covariance::Covariance;
 use crate::dem::{Dem, LonLatBounds};
 use crate::error::{L1Error, Result};
 use ndarray::Array2;
 use num_complex::Complex32;
 
-use crate::cslc_h5::time_string;
 use crate::geometry::{norm, sub};
 use crate::grid::{GeoGrid, Projection};
-use crate::nisar_geocode::{
-    geocode_band, imaged_cells, los_cube, sampling_jacobian, GeocodedBand, RadarOffset, MASK_FILL,
-};
-use crate::nisar_h5::{read_reference_amplitude, write_nisar, Coregistration, NisarProvenance};
+use crate::nisar_geocode::{geocode_band, imaged_cells, los_cube, GeocodedBand, MASK_FILL};
+use crate::nisar_h5::{write_nisar, NisarProvenance};
 use crate::nisar_tec::{tec_corrections, TecCorrections};
-use crate::offsets::estimate_shift;
 use crate::orbit::{duration_from_seconds, seconds_since, Orbit, Vec3};
 use crate::rslc::{
     rslc_mode, side_band_polarizations, AsfClient, Attitude, GranuleRecord, NisarFrame, Rslc,
@@ -92,8 +86,7 @@ pub struct NisarStackRequest {
     pub bounds: [f64; 4],
     /// Bands, e.g. `['A', 'B']`.
     pub frequencies: Vec<char>,
-    /// Polarisations of the first band, e.g. `["HH"]`, first one first (it
-    /// drives coregistration). Every other band is geocoded in those of them
+    /// Polarisations of the first band, e.g. `["HH"]`. Every other band is geocoded in those of them
     /// that all its frames carry, which must include the first.
     pub polarizations: Vec<String>,
     /// Ancillary cache (TEC files).
@@ -102,12 +95,10 @@ pub struct NisarStackRequest {
     pub output_dir: PathBuf,
     /// Apply the NISAR TEC ionospheric timing corrections.
     pub ionosphere: bool,
-    /// The stack's reference date: its CSLC-NISAR file, already written on
-    /// this request's grid. Every other date's residual shift against its
-    /// frequency-A amplitude is estimated and folded into that date's
-    /// sampling. `None`, or the reference date itself, leaves the geometry
-    /// as is.
-    pub reference: Option<PathBuf>,
+    /// Also write the date's terrain-corrected covariance
+    /// ([`crate::backscatter`]), on the output grid decimated by these looks,
+    /// from frequency A.
+    pub backscatter_looks: Option<Strides>,
 }
 
 /// x posting (m) of a band with `range_bandwidth` Hz, as JPL's GSLC posts it.
@@ -595,7 +586,7 @@ fn imaging_pass(
 }
 
 /// Geocode `polarizations` of `frequency` of every frame of `pass` onto
-/// `grid`, sampled at `offset`, and mosaic them ([`fill`]). Also returns
+/// `grid` and mosaic them ([`fill`]). Also returns
 /// each frame's RSLC window.
 fn geocode_pass(
     pass: &Pass,
@@ -604,7 +595,6 @@ fn geocode_pass(
     dem: &Dem,
     grid: &GeoGrid,
     tec_file: Option<&Path>,
-    offset: RadarOffset,
 ) -> Result<(GeocodedBand, Vec<[usize; 4]>)> {
     let mut mosaic: Option<GeocodedBand> = None;
     let mut windows = Vec::with_capacity(pass.rslcs.len());
@@ -613,7 +603,7 @@ fn geocode_pass(
         let tec: Option<TecCorrections> = tec_file
             .map(|p| tec_corrections(p, rslc, band))
             .transpose()?;
-        let geocoded = geocode_band(rslc, band, polarizations, dem, grid, tec.as_ref(), offset)?;
+        let geocoded = geocode_band(rslc, band, polarizations, dem, grid, tec.as_ref())?;
         windows.push(geocoded.radar_window);
         match mosaic.as_mut() {
             None => mosaic = Some(geocoded),
@@ -634,7 +624,6 @@ fn geocode_bands(
     pass: &Pass,
     dem: &Dem,
     tec_file: Option<&Path>,
-    offset: RadarOffset,
 ) -> Result<(Bands, Vec<[usize; 4]>)> {
     let mut bands: Bands = Vec::with_capacity(request.frequencies.len());
     let mut windows = Vec::new();
@@ -660,15 +649,8 @@ fn geocode_bands(
                 ))
             })?
         };
-        let (mosaic, frame_windows) = geocode_pass(
-            pass,
-            frequency,
-            &polarizations,
-            dem,
-            &grid,
-            tec_file,
-            offset,
-        )?;
+        let (mosaic, frame_windows) =
+            geocode_pass(pass, frequency, &polarizations, dem, &grid, tec_file)?;
         if bands.is_empty() {
             windows = frame_windows;
         }
@@ -677,87 +659,39 @@ fn geocode_bands(
     Ok((bands, windows))
 }
 
-/// Residual coregistration of `pass` against the `reference` file: the
-/// geometric frequency-A mosaic of the first polarisation is correlated
-/// with the reference's amplitude ([`estimate_shift`]) and the grid shift is
-/// taken to an azimuth-time and slant-range offset through the lead frame's
-/// sampling Jacobian at the middle retained chip. A grid shift `s` (this
-/// date's content sits `s` pixels from the reference's) is undone by
-/// sampling pixel `p` where the geometry puts `p + s`, i.e. by adding
-/// `J · s`. `None` when `reference` is this date's own file.
-///
-/// # Errors
-/// Read failures, or a reference on another grid.
-fn coregister(
+/// Add the terrain-corrected frequency-A covariance of `pass` to its file at
+/// `path`, a cell taking the first frame that images it.
+fn write_covariance(
     request: &NisarStackRequest,
     pass: &Pass,
     dem: &Dem,
     tec_file: Option<&Path>,
-    reference: &Path,
-) -> Result<Option<Coregistration>> {
-    let lead = &pass.rslcs[0];
-    let polarization = request
-        .polarizations
-        .first()
-        .ok_or_else(|| L1Error::Product("no polarisations requested".into()))?;
-    let reference = read_reference_amplitude(reference, polarization)?;
-    if reference.zero_doppler_start == time_string(lead.sensing_start()) {
-        return Ok(None);
-    }
-    let band = lead.band('A')?;
-    let grid = band_grid(request.epsg, request.bounds, band.range_bandwidth)?;
-    let same_axis = |a: &[f64], b: &[f64]| {
-        a.len() == b.len() && a.iter().zip(b).all(|(u, v)| (u - v).abs() < 1e-6)
+    path: &Path,
+) -> Result<()> {
+    let Some(looks) = request.backscatter_looks else {
+        return Ok(());
     };
-    if !same_axis(&reference.x, &grid.x_coordinates())
-        || !same_axis(&reference.y, &grid.y_coordinates())
-    {
-        return Err(L1Error::Product(format!(
-            "reference {} is not on this request's frequencyA grid",
-            reference.granule_id
-        )));
-    }
-    let (geometric, _) = geocode_pass(
-        pass,
-        'A',
-        std::slice::from_ref(polarization),
-        dem,
-        &grid,
-        tec_file,
-        RadarOffset::default(),
-    )?;
-    let amplitude = geometric.layers[0].mapv(Complex32::norm);
-    let estimate = estimate_shift(reference.amplitude.view(), amplitude.view())?;
-    let offset = match (estimate.shift, estimate.centre) {
-        (Some([rows, cols]), Some([row, col])) => {
-            let tec = tec_file
-                .map(|p| tec_corrections(p, lead, band))
-                .transpose()?;
-            let [[t_row, t_col], [r_row, r_col]] =
-                sampling_jacobian(lead, band, dem, &grid, tec.as_ref(), (row, col))?.ok_or_else(
-                    || L1Error::Geometry(format!("no sampling geometry at pixel {row}, {col}")),
-                )?;
-            RadarOffset {
-                azimuth_time: t_row * rows + t_col * cols,
-                slant_range: r_row * rows + r_col * cols,
-            }
+    let bandwidth = pass.rslcs[0].band('A')?.range_bandwidth;
+    let grid = band_grid(request.epsg, request.bounds, bandwidth)?.decimated(looks);
+    let mut mosaic: Option<Covariance> = None;
+    for rslc in &pass.rslcs {
+        let band = rslc.band('A')?;
+        let tec = tec_file
+            .map(|p| tec_corrections(p, rslc, band))
+            .transpose()?;
+        let polarizations = &request.polarizations;
+        let Some(next) = nisar_backscatter(rslc, band, polarizations, dem, &grid, tec.as_ref())?
+        else {
+            continue;
+        };
+        match mosaic.as_mut() {
+            None => mosaic = Some(next),
+            Some(mosaic) => mosaic.fill(&next),
         }
-        _ => RadarOffset::default(),
-    };
-    tracing::info!(
-        reference = %reference.granule_id,
-        shift = ?estimate.shift,
-        used = estimate.chips_used,
-        rejected = estimate.chips_rejected,
-        ?offset,
-        "residual coregistration"
-    );
-    Ok(Some(Coregistration {
-        reference_granule: reference.granule_id,
-        estimate,
-        offset,
-        spacing: [lead.line_spacing, band.range_spacing],
-    }))
+    }
+    let mosaic = mosaic
+        .ok_or_else(|| L1Error::NotImaged(format!("{} on its grid", pass.rslcs[0].granule_id)))?;
+    write_backscatter(path, &mosaic, &request.polarizations, &grid)
 }
 
 /// Process one date: the acquisitions of one pass (`entries`, sorted by
@@ -802,16 +736,7 @@ fn process_date(
             client.download(&tec, &request.cache_dir.join("tec"))
         })
         .transpose()?;
-    let coregistration = request
-        .reference
-        .as_deref()
-        .map(|reference| coregister(request, &pass, dem, tec_file.as_deref(), reference))
-        .transpose()?
-        .flatten();
-    let offset = coregistration
-        .as_ref()
-        .map_or_else(RadarOffset::default, |c| c.offset);
-    let (bands, windows) = geocode_bands(request, &pass, dem, tec_file.as_deref(), offset)?;
+    let (bands, windows) = geocode_bands(request, &pass, dem, tec_file.as_deref())?;
     let (first_frequency, _, first) = bands
         .first()
         .ok_or_else(|| L1Error::Product("no frequencies requested".into()))?;
@@ -847,9 +772,10 @@ fn process_date(
             zero_doppler_end: pass.sensing_stop(),
             orbit: &pass.orbit,
             attitude: &pass.attitude,
-            coregistration: coregistration.as_ref(),
         },
     )?;
+    drop(bands);
+    write_covariance(request, &pass, dem, tec_file.as_deref(), &part)?;
     std::fs::rename(&part, &path)?;
     tracing::info!(file = %path.display(), rslc = ?granules, "wrote NISAR CSLC");
     Ok(StackOutput {
@@ -872,32 +798,6 @@ pub fn process_nisar_stack(
     client: &AsfClient,
     request: &NisarStackRequest,
 ) -> Result<Vec<StackOutput>> {
-    run_stack(client, request, false)
-}
-
-/// [`process_nisar_stack`] coregistered to its own reference: when
-/// `request.reference` is `None`, the earliest date of the window is
-/// geocoded from geometry alone (or its file reused when already written)
-/// and every later date takes that file as its reference.
-///
-/// # Errors
-/// As [`process_nisar_stack`].
-pub fn process_coregistered_stack(
-    client: &AsfClient,
-    request: &NisarStackRequest,
-) -> Result<Vec<StackOutput>> {
-    run_stack(client, request, true)
-}
-
-/// The stack loop; with `own_reference` the first output becomes the
-/// reference of the rest when the request names none.
-fn run_stack(
-    client: &AsfClient,
-    request: &NisarStackRequest,
-    own_reference: bool,
-) -> Result<Vec<StackOutput>> {
-    let mut request = request.clone();
-    let request = &mut request;
     let label = stack_label(request)?;
     let mut records = Vec::new();
     for &frame in &request.frames {
@@ -932,7 +832,12 @@ fn run_stack(
     let mut outputs = Vec::with_capacity(passes.len());
     for pass in &passes {
         let start = pass[0].1.start;
-        let output = match existing(&request.output_dir, &label, start)? {
+        let current = existing(&request.output_dir, &label, start)?;
+        let complete = match &current {
+            Some(path) => request.backscatter_looks.is_none() || has_backscatter(path)?,
+            None => false,
+        };
+        let output = match current.filter(|_| complete) {
             Some(path) => StackOutput {
                 sensing_start: start,
                 path,
@@ -941,10 +846,6 @@ fn run_stack(
             },
             None => process_date(client, request, &label, pass, &mut dem)?,
         };
-        if own_reference && request.reference.is_none() {
-            tracing::info!(reference = %output.path.display(), "stack reference date");
-            request.reference = Some(output.path.clone());
-        }
         outputs.push(output);
     }
     Ok(outputs)

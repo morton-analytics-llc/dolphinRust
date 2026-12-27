@@ -6,6 +6,7 @@
 //! centres. Using the same grid keeps the in-house CSLC stack interchangeable
 //! with the OPERA backtest reference and with the phase-linking path.
 
+use dolphin_core::Strides;
 use gdal::spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef};
 use gdal::vector::LayerAccess;
 
@@ -123,6 +124,21 @@ impl GeoGrid {
             cols,
             ..*self
         })
+    }
+
+    /// The grid of this one's whole `looks.y` × `looks.x` cells.
+    #[must_use]
+    pub fn decimated(&self, looks: Strides) -> Self {
+        let centre = |n: usize| (n as f64 - 1.0) / 2.0;
+        Self {
+            x0: self.x0 + centre(looks.x) * self.dx,
+            y0: self.y0 + centre(looks.y) * self.dy,
+            dx: self.dx * looks.x as f64,
+            dy: self.dy * looks.y as f64,
+            cols: self.cols / looks.x,
+            rows: self.rows / looks.y,
+            ..*self
+        }
     }
 
     /// Pixel-centre x coordinates.

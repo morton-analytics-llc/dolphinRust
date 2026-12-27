@@ -24,6 +24,10 @@ impl Default for HalfWindow {
     }
 }
 
+/// HDF5 group of an in-house CSLC file holding its date's terrain-corrected
+/// covariance, laid out as a NISAR GCOV grid group.
+pub const BACKSCATTER_GROUP: &str = "backscatter";
+
 /// Decimation/striding factor in the y (row) and x (column) directions.
 ///
 /// Mirrors dolphin's `Strides` namedtuple. Default `(1, 1)` = no decimation.

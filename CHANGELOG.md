@@ -18,8 +18,14 @@ All notable changes to dolphinRust are documented here. The format follows
   displacements are split into their dispersive and non-dispersive parts, smoothed over 5 pixels.
   The per-pair 10 km low-pass, its options, its summary file and the uncertainty it added to
   `velocity_sigma` are gone.
+- **Backscatter and scattering products are terrain corrected.** `dolphin cslc` and `dolphin nisar`
+  add each date's covariance, in GCOV's layout, to its file (`/backscatter`); `scattering_products`
+  reads it and writes gamma0 and sigma0. beta0 and the uncorrected averages are gone.
 
 ### Removed
+- **NISAR residual coregistration.** Dates are geocoded from the orbit, DEM and timing corrections
+  alone, as NISAR GSLC is. `process_coregistered_stack`, `NisarStackRequest::reference`,
+  `offsets.rs` and `processingInformation/coregistration` are gone.
 - **Steps dolphin and DISP-S1 do not have.** Acquisition screening
   (`input_options.screen_incoherent_acquisitions`), ministack-junction and per-date cycle-step
   detection (`timeseries_options.write_cycle_step_diagnostics`), loop-closure masking and

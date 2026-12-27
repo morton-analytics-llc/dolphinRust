@@ -475,6 +475,32 @@ pub struct Covariance {
     pub gamma_to_sigma: Array2<f32>,
 }
 
+impl Covariance {
+    /// Fill the cells no radar sample reached with `next`'s, on the same grid.
+    pub fn fill(&mut self, next: &Self) {
+        let empty = self.looks.mapv(f32::is_nan);
+        fill_where(&empty, &mut self.looks, &next.looks);
+        fill_where(&empty, &mut self.gamma_to_sigma, &next.gamma_to_sigma);
+        for (to, from) in self.power.iter_mut().zip(&next.power) {
+            fill_where(&empty, to, from);
+        }
+        for (to, from) in self.cross.iter_mut().zip(&next.cross) {
+            fill_where(&empty, to, from);
+        }
+    }
+}
+
+fn fill_where<T: Copy>(empty: &Array2<bool>, to: &mut Array2<T>, from: &Array2<T>) {
+    ndarray::Zip::from(to)
+        .and(from)
+        .and(empty)
+        .for_each(|to, &from, &empty| {
+            if empty {
+                *to = from;
+            }
+        });
+}
+
 /// One averaged output cell.
 struct Cell {
     power: Vec<f32>,

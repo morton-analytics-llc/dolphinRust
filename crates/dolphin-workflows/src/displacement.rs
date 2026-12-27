@@ -490,7 +490,6 @@ pub fn run_displacement_with_output_policy(
                     geotransform: output.geotransform,
                     shape: output.temporal_coherence.dim(),
                 },
-                output.los_geometry.as_ref(),
             )
         })?;
     }

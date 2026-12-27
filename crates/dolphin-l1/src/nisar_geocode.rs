@@ -77,7 +77,7 @@ impl LayerPositions {
         grid: &GeoGrid,
         tec: Option<&TecCorrections>,
     ) -> Result<Self> {
-        let locator = Locator::new(rslc, band, dem, tec, RadarOffset::default());
+        let locator = Locator::new(rslc, band, dem, tec);
         let projection = Projection::new(grid.epsg)?;
         let x = grid.x_coordinates();
         let shape = (grid.rows, grid.cols);
@@ -183,16 +183,6 @@ pub struct GeocodedBand {
     pub radar_window: [usize; 4],
 }
 
-/// A residual offset added to every pixel's sampling position, from
-/// data-driven coregistration ([`crate::offsets`]); zero for geometry alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RadarOffset {
-    /// Azimuth time (s).
-    pub azimuth_time: f64,
-    /// Slant range (m).
-    pub slant_range: f64,
-}
-
 /// Where one output pixel samples the RSLC.
 #[derive(Clone, Copy)]
 struct Located {
@@ -211,7 +201,6 @@ struct Locator<'a> {
     tec: Option<&'a TecCorrections>,
     tide: TideBodies,
     t_mid: f64,
-    offset: RadarOffset,
 }
 
 impl<'a> Locator<'a> {
@@ -220,7 +209,6 @@ impl<'a> Locator<'a> {
         band: &'a RslcBand,
         dem: &'a Dem,
         tec: Option<&'a TecCorrections>,
-        offset: RadarOffset,
     ) -> Self {
         let mid: DateTime<Utc> = rslc.datetime(rslc.line_time(0.5 * rslc.lines as f64));
         Self {
@@ -230,7 +218,6 @@ impl<'a> Locator<'a> {
             tec,
             tide: tide_bodies(mid.naive_utc()),
             t_mid: rslc.orbit.seconds(mid),
-            offset,
         }
     }
 
@@ -261,11 +248,10 @@ impl<'a> Locator<'a> {
             }
             None => (0.0, 0.0),
         };
-        let time = radar.azimuth_time + azimuth_shift + self.offset.azimuth_time;
+        let time = radar.azimuth_time + azimuth_shift;
         Some(Located {
             line: (time - self.rslc.first_line_time) / self.rslc.line_spacing,
-            sample: (range + range_shift + tide_range + self.offset.slant_range
-                - self.band.starting_range)
+            sample: (range + range_shift + tide_range - self.band.starting_range)
                 / self.band.range_spacing,
             geometric_range: range,
         })
@@ -352,8 +338,7 @@ fn locate_tile(
 }
 
 /// Geocode `polarizations` of `band` onto `grid`. `tec` is the date's
-/// ionospheric correction (`None` leaves it out of the sampling); `offset`
-/// is added to every sampling position (zero leaves the geometry as is).
+/// ionospheric correction (`None` leaves it out of the sampling).
 ///
 /// The grid is processed in [`TILE`] × [`TILE`] tiles: each tile's pixels
 /// are located, its own RSLC window (the tile's chips plus the sinc pad) is
@@ -370,9 +355,8 @@ pub fn geocode_band(
     dem: &Dem,
     grid: &GeoGrid,
     tec: Option<&TecCorrections>,
-    offset: RadarOffset,
 ) -> Result<GeocodedBand> {
-    let locator = Locator::new(rslc, band, dem, tec, offset);
+    let locator = Locator::new(rslc, band, dem, tec);
     let projection = Projection::new(grid.epsg)?;
     let x = grid.x_coordinates();
     let kernel = SincKernel::new();
@@ -477,7 +461,7 @@ pub fn images_grid(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> R
 /// # Errors
 /// Projection failures.
 pub fn imaged_cells(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> Result<Vec<bool>> {
-    let locator = Locator::new(rslc, band, dem, None, RadarOffset::default());
+    let locator = Locator::new(rslc, band, dem, None);
     let (node_rows, node_cols) = (grid.rows + 1, grid.cols + 1);
     let mut lon = Vec::with_capacity(node_rows * node_cols);
     let mut lat = Vec::with_capacity(node_rows * node_cols);
@@ -537,39 +521,6 @@ fn cell_imaged(
                 (extent[3].ceil() as i64).saturating_add(FOOTPRINT_PAD),
             ),
         )
-}
-
-/// The sampling Jacobian at pixel `(row, col)` of `grid`: azimuth time (s)
-/// and slant range (m) per grid row (`[0]`) and per grid column (`[1]`),
-/// `[[∂t/∂row, ∂t/∂col], [∂R/∂row, ∂R/∂col]]`, by one-pixel finite
-/// differences of the sampling position. `None` where the geometry does not
-/// solve.
-///
-/// # Errors
-/// Projection failures.
-pub fn sampling_jacobian(
-    rslc: &Rslc,
-    band: &RslcBand,
-    dem: &Dem,
-    grid: &GeoGrid,
-    tec: Option<&TecCorrections>,
-    (row, col): (usize, usize),
-) -> Result<Option<[[f64; 2]; 2]>> {
-    let locator = Locator::new(rslc, band, dem, tec, RadarOffset::default());
-    let (r, c) = (row as f64, col as f64);
-    let mut x: Vec<f64> = [c, c, c + 1.0].map(|c| grid.x0 + c * grid.dx).to_vec();
-    let mut y: Vec<f64> = [r, r + 1.0, r].map(|r| grid.y0 + r * grid.dy).to_vec();
-    Projection::new(grid.epsg)?.to_lonlat(&mut x, &mut y)?;
-    let located: Option<Vec<Located>> = x
-        .iter()
-        .zip(&y)
-        .map(|(&lo, &la)| locator.locate(lo, la))
-        .collect();
-    Ok(located.map(|at| {
-        let time = |k: usize| (at[k].line - at[0].line) * rslc.line_spacing;
-        let range = |k: usize| (at[k].sample - at[0].sample) * band.range_spacing;
-        [[time(1), time(2)], [range(1), range(2)]]
-    }))
 }
 
 /// Cube node spacing (m).
