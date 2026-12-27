@@ -21,7 +21,7 @@
 //! [`crate::correction_grid`] adds them up, with the solid earth tide and the
 //! ionosphere, and applies them.
 
-use crate::correction_grid::axes;
+use crate::correction_grid::{axes, AZIMUTH_STEP};
 use crate::error::{L1Error, Result};
 use crate::geometry::{dot, norm, sub};
 use crate::orbit::{Orbit, PlatformState, Vec3};
@@ -195,7 +195,7 @@ impl TimingCorrections {
         let first_line_time = orbit.seconds(burst.sensing_start);
         // s1-reader takes the burst middle from the grid the correction is
         // evaluated on, and range times from the FM-rate reference time.
-        let (times, ranges) = axes(burst, orbit);
+        let (times, ranges) = axes(burst, orbit, AZIMUTH_STEP);
         let burst_mid_time = 0.5 * (times[0] + times[times.len() - 1]);
         let mid_row = times[(times.len() as f64 / 2.0 + 0.5) as usize];
         let mid_tau =
@@ -372,7 +372,7 @@ mod tests {
         let epoch = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let (burst, orbit) = synthetic_burst(epoch);
         let corrections = TimingCorrections::new(&burst, &orbit).unwrap();
-        let (times, _) = axes(&burst, &orbit);
+        let (times, _) = axes(&burst, &orbit, AZIMUTH_STEP);
         let t_mid = 0.5 * (times[0] + times[times.len() - 1]);
         let speed = RADIUS * OMEGA;
         let ks = 2.0 * speed / SPEED_OF_LIGHT * burst.radar_frequency * burst.azimuth_steering_rate;

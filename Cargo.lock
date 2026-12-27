@@ -720,8 +720,10 @@ version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "delaunator",
  "dolphin-core",
  "dolphin-corrections",
+ "dolphin-unwrap",
  "flate2",
  "gdal",
  "gdal-sys",

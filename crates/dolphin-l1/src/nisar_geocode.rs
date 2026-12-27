@@ -51,6 +51,126 @@ const FOOTPRINT_PAD: i64 = 16;
 /// and sampled on its own, so memory follows the tile, not the grid (#247).
 const TILE: usize = 1024;
 
+/// Rows and columns the sinc kernel must keep from the edge of a layer
+/// (`interp_margin` of ISCE3's `geocodeInterp`).
+const SINC_MARGIN: f64 = 5.0;
+
+/// Where each output pixel falls in the layers of a multilooked radar grid, for
+/// geocoding interferogram layers as the NISAR workflow does (`geocode_insar.py`,
+/// ISCE3 `Geocode::geocodeInterp`). NaN outside the grid.
+pub struct LayerPositions {
+    rows: Array2<f64>,
+    cols: Array2<f64>,
+}
+
+impl LayerPositions {
+    /// Positions of `grid` in the layers of `band` after `looks`
+    /// (azimuth, range), with the timing corrections of [`geocode_band`].
+    ///
+    /// # Errors
+    /// Projection failures.
+    pub fn new(
+        rslc: &Rslc,
+        band: &RslcBand,
+        looks: (usize, usize),
+        dem: &Dem,
+        grid: &GeoGrid,
+        tec: Option<&TecCorrections>,
+    ) -> Result<Self> {
+        let locator = Locator::new(rslc, band, dem, tec, RadarOffset::default());
+        let projection = Projection::new(grid.epsg)?;
+        let x = grid.x_coordinates();
+        let shape = (grid.rows, grid.cols);
+        let mut out = Self {
+            rows: Array2::from_elem(shape, f64::NAN),
+            cols: Array2::from_elem(shape, f64::NAN),
+        };
+        // The first looked sample sits at the centre of its looks.
+        let looked = |at: f64, looks: usize, size: usize| {
+            let at = (at - 0.5 * (looks - 1) as f64) / looks as f64;
+            (0.0..=(size / looks - 1) as f64)
+                .contains(&at)
+                .then_some(at)
+        };
+        for row in 0..grid.rows {
+            let line = row..row + 1;
+            let located = locate_tile(&locator, &projection, grid, &x, (line, 0..grid.cols))?;
+            for (col, at) in located.iter().enumerate() {
+                let Some(at) = at else { continue };
+                let (Some(r), Some(c)) = (
+                    looked(at.line, looks.0, rslc.lines),
+                    looked(at.sample, looks.1, band.samples),
+                ) else {
+                    continue;
+                };
+                out.rows[(row, col)] = r;
+                out.cols[(row, col)] = c;
+            }
+        }
+        Ok(out)
+    }
+
+    fn sample<T: Copy + Send + Sync>(
+        &self,
+        fill: T,
+        value: impl Fn(f64, f64) -> Option<T> + Sync + Send,
+    ) -> Array2<T> {
+        let mut out = Array2::from_elem(self.rows.dim(), fill);
+        ndarray::Zip::from(&mut out)
+            .and(&self.rows)
+            .and(&self.cols)
+            .par_for_each(|out, &row, &col| {
+                if !row.is_nan() {
+                    *out = value(row, col).unwrap_or(fill);
+                }
+            });
+        out
+    }
+
+    /// Bilinear, for coherence, unwrapped phase and offsets.
+    pub fn bilinear(&self, layer: &Array2<f32>) -> Array2<f32> {
+        self.sample(f32::NAN, |row, col| {
+            let (r0, c0) = (row.floor() as usize, col.floor() as usize);
+            let (r1, c1) = (row.ceil() as usize, col.ceil() as usize);
+            // A corner with no weight is not read, so it cannot spread its NaN.
+            let across = |r: usize| {
+                let w = (col - c0 as f64) as f32;
+                if c0 == c1 {
+                    layer[(r, c0)]
+                } else {
+                    layer[(r, c0)] * (1.0 - w) + layer[(r, c1)] * w
+                }
+            };
+            let w = (row - r0 as f64) as f32;
+            Some(if r0 == r1 {
+                across(r0)
+            } else {
+                across(r0) * (1.0 - w) + across(r1) * w
+            })
+        })
+    }
+
+    /// Nearest neighbour, for component labels and masks.
+    pub fn nearest<T: Copy + Send + Sync>(&self, layer: &Array2<T>, fill: T) -> Array2<T> {
+        self.sample(fill, |row, col| {
+            Some(layer[(row.round() as usize, col.round() as usize)])
+        })
+    }
+
+    /// Sinc, for the wrapped interferogram.
+    pub fn sinc(&self, layer: &Array2<Complex32>) -> Array2<Complex32> {
+        let kernel = SincKernel::new();
+        let (rows, cols) = layer.dim();
+        let within =
+            |at: f64, size: usize| (SINC_MARGIN..=size as f64 - 1.0 - SINC_MARGIN).contains(&at);
+        self.sample(Complex32::new(f32::NAN, f32::NAN), |row, col| {
+            (within(row, rows) && within(col, cols))
+                .then(|| kernel.interpolate(layer.view(), row, col, 0.0))
+                .flatten()
+        })
+    }
+}
+
 /// One band geocoded onto a grid.
 pub struct GeocodedBand {
     /// The grid.
@@ -114,15 +234,14 @@ impl<'a> Locator<'a> {
         }
     }
 
-    fn locate(&self, lon: f64, lat: f64) -> Option<Located> {
-        let at = self.locate_unbounded(lon, lat)?;
-        let inside = (0.0..=(self.rslc.lines - 1) as f64).contains(&at.line)
-            && (0.0..=(self.band.samples - 1) as f64).contains(&at.sample);
-        inside.then_some(at)
+    /// Whether a position lies in the swath.
+    fn inside(&self, at: &Located) -> bool {
+        (0.0..=(self.rslc.lines - 1) as f64).contains(&at.line)
+            && (0.0..=(self.band.samples - 1) as f64).contains(&at.sample)
     }
 
-    /// [`Self::locate`] without the swath bounds check.
-    fn locate_unbounded(&self, lon: f64, lat: f64) -> Option<Located> {
+    /// Where the pixel falls, inside the swath or not.
+    fn locate(&self, lon: f64, lat: f64) -> Option<Located> {
         let height = self.dem.height(lon, lat).ok().filter(|h| h.is_finite())?;
         let (la, lo) = (lat.to_radians(), lon.to_radians());
         let target = llh_to_ecef(la, lo, height);
@@ -206,7 +325,7 @@ fn wrap(phase: f64) -> f32 {
         as f32
 }
 
-/// Locate the pixels of `grid` in `rows` × `cols`, row-major.
+/// Locate the pixels of `grid` in `rows` × `cols`, row-major, in the swath or not.
 fn locate_tile(
     locator: &Locator,
     projection: &Projection,
@@ -271,7 +390,10 @@ pub fn geocode_band(
             );
             let tile = ndarray::s![rows.clone(), cols.clone()];
             let tile_shape = (rows.len(), cols.len());
-            let located = locate_tile(&locator, &projection, grid, &x, (rows, cols))?;
+            let located: Vec<_> = locate_tile(&locator, &projection, grid, &x, (rows, cols))?
+                .into_iter()
+                .map(|at| at.filter(|at| locator.inside(at)))
+                .collect();
             let tile_extent = grow_extent(EMPTY_EXTENT, &located);
             extent = grow_extent(extent, &located);
             let Some([row0, col0, win_rows, win_cols]) = radar_window(tile_extent, rslc, band)
@@ -369,11 +491,7 @@ pub fn imaged_cells(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> 
     let corners: Vec<Option<(f64, f64)>> = lon
         .par_iter()
         .zip(lat.par_iter())
-        .map(|(&lo, &la)| {
-            locator
-                .locate_unbounded(lo, la)
-                .map(|at| (at.line, at.sample))
-        })
+        .map(|(&lo, &la)| locator.locate(lo, la).map(|at| (at.line, at.sample)))
         .collect();
     Ok((0..grid.rows * grid.cols)
         .into_par_iter()
@@ -445,7 +563,7 @@ pub fn sampling_jacobian(
     let located: Option<Vec<Located>> = x
         .iter()
         .zip(&y)
-        .map(|(&lo, &la)| locator.locate_unbounded(lo, la))
+        .map(|(&lo, &la)| locator.locate(lo, la))
         .collect();
     Ok(located.map(|at| {
         let time = |k: usize| (at[k].line - at[0].line) * rslc.line_spacing;

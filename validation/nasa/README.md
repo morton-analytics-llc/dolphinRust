@@ -46,3 +46,57 @@ correction to gamma0, and `covariance_safe` runs ours, on 30 × 12 km of
 mountains in the same burst. Footprints are identical. Relative error, 99th
 percentile: area factor 3.9e-6, power 2.5e-5, off-diagonal term 2.1e-5, looks
 3.5e-5, gamma-to-sigma factor 2.8e-6.
+
+## Terrain-corrected backscatter against OPERA RTC-S1
+
+`s1_rtc.py reference` runs RTC-S1 with its default settings and
+`backscatter_safe` runs ours, from the raw burst to 30 m gamma0. T020-041087-IW2
+VV, 2025-05-24, 2.03 million pixels: identical footprint, relative error 5.1e-6
+at the median, 2.6e-5 at the 99th percentile and 5.0e-3 at worst.
+
+The shadow and layover mask agrees with ISCE3's `Rdr2Geo.topo` on all but 6 of
+40.6 million radar samples. RTC-S1 does not leave shadow out of its averages,
+although `apply_shadow_masking` is on: ISCE3 skips that test when it is also
+given the valid samples.
+
+## Displacement against dolphin
+
+`displacement.py reference` runs dolphin with OPERA DISP-S1's production
+parameters, the `dolphin` binary runs ours, and `displacement.py compare`
+compares them. T034-071054-IW3 over Houston, 20 dates, one ministack, one
+SNAPHU tile, 233 × 666 output pixels, dolphin's rounding of intermediate
+rasters turned off:
+
+| | Median | 99th percentile | Largest |
+|---|---|---|---|
+| Linked phase, last date (rad) | 7.1e-5 | 1.5e-4 | |
+| Temporal coherence | 1.1e-4 | 2.4e-4 | 0.12 |
+| Phase similarity | 1.9e-6 | 1.1e-5 | 0.25 |
+| Displacement, last date (m) | 5.9e-8 | 3.3e-7 | 0.038 |
+
+The 27,190 persistent scatterers are the same. SNAPHU puts at most 3.6e-5 of
+the pixels of an interferogram on another cycle, 1.2e-5 on average: its
+integer costs turn the last digits of the input into a different choice at
+isolated pixels.
+
+## NISAR interferogram against the InSAR workflow
+
+`nisar_insar.py reference` runs `nisar.workflows` with its default settings and
+`interferogram_rslc` runs ours, from two RSLCs to the layers of RIFG, RUNW and
+GUNW. Track 142 frame 69, frequency A HH, 3000 × 3000 samples:
+
+| | Median | 99th percentile | Largest |
+|---|---|---|---|
+| Geometric offsets (px) | 2.3e-6 | 2.5e-6 | 1.7e-5 |
+| Refined offsets (px) | 2.3e-6 | 3.1e-4 | 9.4e-4 |
+| Wrapped phase (rad) | 5.1e-6 | 1.2e-3 | 4.3e-3 |
+| Coherence | 6.0e-7 | 3.3e-5 | 2.8e-4 |
+| Unwrapped phase, geocoded (rad) | 4.8e-6 | 1.2e-3 | 3.9e-3 |
+
+Footprints, connected components and sub-swath masks are identical and no
+pixel is on another cycle. The refined offsets differ where templates were
+filled by triangulation: a regular grid can be
+split along either diagonal, and the workflow's own values move by up to 0.012
+pixel when the grid is flipped.
+
+The interferogram's ionosphere layer is not ported yet.

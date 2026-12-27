@@ -34,6 +34,14 @@ def prepare_libraries():
     s1_reader.get_burst_centers_and_boundaries = of_burst
 
 
+def one_subswath(runconfig, burst):
+    """COMPASS and RTC open all three subswaths of a SAFE; a one-burst SAFE holds one."""
+    subswath, load_bursts = int(burst[-1]), runconfig.load_bursts
+    runconfig.load_bursts = lambda safe, orbit, i, *rest, **options: (
+        load_bursts(safe, orbit, i, *rest, **options) if i == subswath else []
+    )
+
+
 def reference(args):
     prepare_libraries()
     from compass.s1_geocode_slc import run
@@ -41,12 +49,7 @@ def reference(args):
     from compass.utils.geo_runconfig import GeoRunConfig
     from ruamel.yaml import YAML
 
-    # COMPASS opens all three subswaths of a SAFE; a one-burst SAFE holds one.
-    subswath, load_bursts = int(args.burst[-1]), runconfig.load_bursts
-    runconfig.load_bursts = lambda safe, orbit, i, *rest: (
-        load_bursts(safe, orbit, i, *rest) if i == subswath else []
-    )
-
+    one_subswath(runconfig, args.burst)
     raw, work = Path(args.raw).resolve(), Path(args.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     safe = work / f"{(raw / 'parent').read_text().strip().removesuffix('.SAFE')}.SAFE"

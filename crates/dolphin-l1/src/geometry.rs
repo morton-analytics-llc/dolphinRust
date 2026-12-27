@@ -226,11 +226,12 @@ const TOPO_ITERATIONS: usize = 25;
 const TOPO_EXTRA_ITERATIONS: usize = 10;
 
 /// The ground points one zero-Doppler line images at `ranges` (increasing),
-/// right looking: ISCE3 `Topo` for a line. Each solve starts from the height
+/// on the `look` side: ISCE3 `Topo` for a line. Each solve starts from the height
 /// of the point before it, or from `reference` after one that did not
 /// converge, which decides the surface found where terrain lays over.
 pub fn topo_row(
     platform: &PlatformState,
+    look: LookSide,
     ranges: &[f64],
     height: impl Fn(f64, f64) -> f64,
     reference: f64,
@@ -239,7 +240,7 @@ pub fn topo_row(
     ranges
         .iter()
         .map(|&range| {
-            let (point, converged) = topo_point(platform, range, &height, start);
+            let (point, converged) = topo_point(platform, look, range, &height, start);
             start = if converged { point.height } else { reference };
             if point.ecef.iter().all(|v| v.is_finite()) {
                 Ok(point)
@@ -257,6 +258,7 @@ pub fn topo_row(
 /// the surface lies at `range`.
 fn topo_point(
     platform: &PlatformState,
+    look: LookSide,
     range: f64,
     height: &impl Fn(f64, f64) -> f64,
     start: f64,
@@ -275,13 +277,17 @@ fn topo_point(
             platform.position[2] / semi_minor,
         ]);
     let radius = eta * distance;
+    let side = match look {
+        LookSide::Right => 1.0,
+        LookSide::Left => -1.0,
+    };
     let locate = |h: f64| {
         let b = radius + h;
         let cos_t = 0.5 * (distance / range + range / distance - (b / distance) * (b / range));
         let sin_t = (1.0 - cos_t * cos_t).sqrt();
         let gamma = range * cos_t;
         let alpha = -gamma * n_dot_v / v_dot_t;
-        let beta = ((range * sin_t).powi(2) - alpha * alpha).sqrt();
+        let beta = side * ((range * sin_t).powi(2) - alpha * alpha).sqrt();
         let ecef: Vec3 = std::array::from_fn(|k| {
             platform.position[k] + alpha * along_track[k] + beta * cross_track[k] + gamma * nadir[k]
         });

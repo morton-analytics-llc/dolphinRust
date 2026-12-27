@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use crate::dem::Dem;
 use crate::error::{L1Error, Result};
-use crate::geometry::{dot, enu_basis, geo2rdr, norm, sub, topo_row, GroundPoint};
+use crate::geometry::{dot, enu_basis, geo2rdr, norm, sub, topo_row, GroundPoint, LookSide};
 use crate::orbit::Orbit;
 use crate::rslc::Lut2d;
 use crate::safe::S1Burst;
@@ -49,13 +49,13 @@ pub struct CorrectionGrid {
 }
 
 /// Azimuth times and slant ranges of the grid (s1-reader `_steps_to_vecs`).
-pub(crate) fn axes(burst: &S1Burst, orbit: &Orbit) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn axes(burst: &S1Burst, orbit: &Orbit, azimuth_step: f64) -> (Vec<f64>, Vec<f64>) {
     let start = orbit.seconds(burst.sensing_start);
-    let rows = (burst.lines as f64 * burst.azimuth_time_interval / AZIMUTH_STEP) as usize;
+    let rows = (burst.lines as f64 * burst.azimuth_time_interval / azimuth_step) as usize;
     let cols = (burst.samples as f64 * burst.range_pixel_spacing() / RANGE_STEP) as usize;
     let near = burst.starting_range();
     (
-        (0..rows).map(|i| start + i as f64 * AZIMUTH_STEP).collect(),
+        (0..rows).map(|i| start + i as f64 * azimuth_step).collect(),
         (0..cols).map(|j| near + j as f64 * RANGE_STEP).collect(),
     )
 }
@@ -69,7 +69,7 @@ impl CorrectionGrid {
         corrections: &TimingCorrections,
         ionosphere: Option<&IonexMaps>,
     ) -> Result<Self> {
-        let (times, ranges) = axes(burst, orbit);
+        let (times, ranges) = axes(burst, orbit, AZIMUTH_STEP);
         let shape = (times.len(), ranges.len());
         let reference = dem.mean_height();
         let ground: Vec<GroundPoint> = times
@@ -77,6 +77,7 @@ impl CorrectionGrid {
             .map(|&t| {
                 topo_row(
                     &orbit.state(t)?,
+                    LookSide::Right,
                     &ranges,
                     |lon, lat| dem.height(lon, lat).unwrap_or(reference),
                     reference,
@@ -148,7 +149,7 @@ impl CorrectionGrid {
     }
 }
 
-fn table(times: &[f64], ranges: &[f64]) -> Lut2d {
+pub(crate) fn table(times: &[f64], ranges: &[f64]) -> Lut2d {
     Lut2d {
         times: times.to_vec(),
         ranges: ranges.to_vec(),

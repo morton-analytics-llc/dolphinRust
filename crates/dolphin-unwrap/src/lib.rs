@@ -6,11 +6,13 @@
 //! components. Not a reimplementation target.
 #![warn(missing_docs)]
 
+mod bridge;
 pub mod native;
 pub mod snaphu;
 pub mod tophu;
 pub mod whirlwind;
 
+pub use bridge::{bridge, BridgeConfig};
 pub use snaphu::{
     regrow_conncomps, snaphu_available, unwrap, unwrap_with_corr, write_correlation, CostMode,
     InitMethod, UnwrapConfig, UnwrapError, UnwrapResult,

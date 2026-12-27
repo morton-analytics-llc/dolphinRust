@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gdal::cpl::CslStringList;
-use gdal::raster::MDArray;
+use gdal::raster::{GdalDataType, MDArray};
 use gdal::{Dataset, DatasetOptions, GdalOpenFlags};
 use ndarray::Array2;
 use num_complex::Complex32;
@@ -512,6 +512,8 @@ pub struct RslcBand {
     pub center_frequency: f64,
     /// Processed range bandwidth (Hz).
     pub range_bandwidth: f64,
+    /// Processed azimuth bandwidth (Hz).
+    pub azimuth_bandwidth: f64,
     /// Polarisations present, e.g. `["HH", "HV"]`.
     pub polarizations: Vec<String>,
     /// Native Doppler centroid (Hz).
@@ -738,6 +740,7 @@ fn read_band(dataset: &Dataset, frequency: char, epoch: DateTime<Utc>) -> Result
         samples: ranges.len(),
         center_frequency: read_scalar(dataset, &format!("{swath}/processedCenterFrequency"))?,
         range_bandwidth: read_scalar(dataset, &format!("{swath}/processedRangeBandwidth"))?,
+        azimuth_bandwidth: read_scalar(dataset, &format!("{swath}/processedAzimuthBandwidth"))?,
         polarizations: read_strings(dataset, &format!("{swath}/listOfPolarizations"))?,
         doppler: Lut2d {
             times: doppler_times,
@@ -881,6 +884,26 @@ impl Rslc {
         );
         read_complex_window(Path::new(&subdataset), row0, col0, rows, cols)
     }
+
+    /// `inputDataExceptionMask` of `frequency`: anomaly flags in the low byte,
+    /// polarisation validity in the high one. The flag tells whether the
+    /// product has the high byte; older ones store the low byte only.
+    ///
+    /// # Errors
+    /// An unknown frequency, or a product without a readable mask.
+    pub fn exception_mask(&self, frequency: char) -> Result<(Array2<u16>, bool)> {
+        let samples = self.band(frequency)?.samples;
+        let dataset = Dataset::open(format!(
+            "HDF5:\"{}\"://science/LSAR/RSLC/swaths/frequency{frequency}/inputDataExceptionMask",
+            self.source
+        ))?;
+        let band = dataset.rasterband(1)?;
+        let shape = (samples, self.lines);
+        let raw = band.read_as::<u16>((0, 0), shape, shape, None)?;
+        let mask =
+            Array2::from_shape_vec((self.lines, samples), raw.data().to_vec()).map_err(product)?;
+        Ok((mask, band.band_type() == GdalDataType::UInt16))
+    }
 }
 
 #[cfg(test)]
@@ -918,6 +941,7 @@ impl Rslc {
                 samples: 1000,
                 center_frequency: 1.2575e9,
                 range_bandwidth: 20e6,
+                azimuth_bandwidth: 1100.0,
                 polarizations: vec!["HH".into()],
                 doppler: Lut2d {
                     times: vec![0.0],
@@ -956,6 +980,7 @@ mod tests {
             samples: 100,
             center_frequency: 1.25e9,
             range_bandwidth: 20e6,
+            azimuth_bandwidth: 1100.0,
             polarizations: vec!["HH".into()],
             doppler: Lut2d {
                 times: vec![0.0],
