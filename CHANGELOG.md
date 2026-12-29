@@ -6,30 +6,47 @@ All notable changes to dolphinRust are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **The processing follows the NASA/JPL code stage by stage**, checked against it on the same
+  input (`validation/nasa/README.md` has the versions and the numbers): Sentinel-1 geocoding
+  with COMPASS's correction terms and signs, terrain-corrected backscatter as OPERA RTC-S1 and
+  NISAR GCOV make it, NISAR interferograms as `nisar.workflows` makes them, and phase linking,
+  unwrapping and inversion as dolphin 0.43.1 runs under DISP-S1. `DisplacementWorkflow::disp_s1`
+  and `disp_nisar` are OPERA's production settings.
+- **NISAR ionosphere in displacement runs is DISP-NI's.** `correction_options.split_spectrum_ionosphere`
+  is now a flag. The side band goes through the whole displacement workflow and each date's two
+  displacements are split into their dispersive and non-dispersive parts, smoothed over 5 pixels.
+  The per-pair 10 km low-pass, its options, its summary file and the uncertainty it added to
+  `velocity_sigma` are gone.
+- **Backscatter and scattering products are terrain corrected.** `dolphin cslc` and `dolphin nisar`
+  add each date's covariance, in GCOV's layout, to its file (`/backscatter`); `scattering_products`
+  reads it and writes gamma0 and sigma0. beta0 and the uncorrected averages are gone.
+- **Static layers carry ISCE3's layover/shadow mask over the whole burst**, as CSLC-S1-STATIC does.
+  `layover_shadow_mask` is 0, 1 (shadow), 2 (layover), 3 (both) or 127 (not imaged);
+  `layover_shadow_mask_area` and `area_normalization_factor` are gone.
+- **A run that configures no interferogram network uses nearest-3**, as dolphin 0.43.1 does;
+  it was single-reference.
+- **Parity with dolphin is judged on every date's displacement** (`validation/oracle_parity.py`),
+  with DISP-S1's settings on both sides.
+
+### Removed
+- **NISAR residual coregistration.** Dates are geocoded from the orbit, DEM and timing corrections
+  alone, as NISAR GSLC is. `process_coregistered_stack`, `NisarStackRequest::reference`,
+  `offsets.rs` and `processingInformation/coregistration` are gone.
+- **Steps dolphin and DISP-S1 do not have.** Acquisition screening
+  (`input_options.screen_incoherent_acquisitions`), ministack-junction and per-date cycle-step
+  detection (`timeseries_options.write_cycle_step_diagnostics`), loop-closure masking and
+  correction (`mask_unwrap_loop_errors`, `correct_unwrap_loop_errors`), the reference rules
+  `coherent_support` and `largest_component_centroid` (`reference_selection`,
+  `reference_coherence_floor`), phase-bias correction (`phase_linking.correct_phase_bias`), the
+  frame ramp (`correction_options.nonlinear_ramp`), COFI-PL, heuristic quality, integer
+  ambiguities, earthquake steps, temporal smoothness and the fixed-cube bundle. A config that
+  still sets one of these options loads, and the option does nothing.
+
+- **Phase linking over several polarisations** (`polarimetry.channels` and the options with it).
+  Displacement uses the co-polarised channel, as DISP-S1 and DISP-NI do.
+
 ### Fixed
-- **The area-projection mask's passive shadow follows true zero-Doppler profiles** (issue #292).
-  `dolphin_l1::terrain::passive_shadow` grouped ground cells by *rounded* radar line, so cells
-  up to a line apart in azimuth were compared as if on one profile, and ordinary along-track
-  relief read as scattered single-cell shadow (eo#1037: 7% / 22% of cells on real Lolo bursts
-  against 0.02% / 0.2% for the profile mask). It now traces the profile at every integer radar
-  line through the ground grid (cells on the line plus row/column edge crossings, interpolated
-  linearly), keeps the running maximum look angle along range, and tests each cell against
-  the two bracketing profiles' horizons interpolated linearly in azimuth. On a rotated-heading
-  ridge plus 15 m along-track undulation, false shadow drops from 9406 of 86271 scored cells
-  to 0 with no misses (`passive_shadow_follows_true_azimuth_profiles`). Only
-  `layover_shadow_mask_area` changes; the production profile mask is untouched.
-- **Sentinel-1 TOPS geolocation applies the Doppler range shift and the azimuth FM-rate mismatch
-  in ETAD's sign** (issue #313). `TimingCorrections::at` returned `slant_range = +doppler + tropo`
-  and `azimuth_time = −(bistatic + fm)`, the signs of COMPASS's correction LUTs. Both fields are
-  measured minus geometric, and in that convention (ETAD-DLR-PS-0002 §7.1) the Doppler term is
-  negative for positive Doppler and the FM-rate mismatch enters with the opposite sign to the
-  bistatic delay; burst-overlap targets, imaged twice with opposite Doppler, agree only with the
-  corrected range sign. It now returns `slant_range = tropo − doppler` and `azimuth_time = fm −
-  bistatic`; term sizes are unchanged. Absolute pixel placement moves by up to about 0.9 m in
-  slant range at burst edges (twice the term; the two views of a burst-overlap target, offset in
-  opposite directions, disagreed by about 1.6 m) and up to about 1 m along track; interferometric phase between dates is
-  barely affected, since the geometry repeats. `doppler_and_fm_rate_terms_carry_etad_sign` pins
-  both signs on a synthetic burst.
 - **A run whose bursts are all excluded fails with a typed error that names them** (issue #294).
   When every burst was dropped as `globally_all_nonfinite` (no finite pixel in the processing
   window), `run_displacement` reported `cslc_file_list is empty`, which points at the stack
@@ -38,12 +55,6 @@ All notable changes to dolphinRust are documented here. The format follows
   globally_all_nonfinite (2 burst(s): ...); 10 input file(s)`. `cslc_file_list is empty` is kept
   for a truly empty input list. Callers that matched the old message on this path need the new
   one.
-- **Regression test for DEM-error estimation on a screened stack** (issue #307). The panic
-  (`dem_error_sensitivity needs one value per date`) came from the velocity fit receiving the
-  post-gauge dates with the all-dates sensitivity; #301 fixed it by slicing the sensitivity with
-  the gauge date. `screened_run_estimates_dem_error_over_the_kept_dates` runs the reported
-  combination end to end (acquisition screen on, `estimate_dem_error`,
-  `write_velocity_uncertainty`) on CSLCs that carry orbit metadata.
 - **SNAPHU components are regrown after the ambiguity transfer, and tiled SNAPHU takes dolphin's
   region parameters** (issue #302). dolphin v0.42 regrows connected components on the
   ambiguity-transferred phase with `MINCONNCOMPFRAC 0.0001` (`unwrap/_unwrap.py:565-573`);
@@ -73,6 +84,10 @@ All notable changes to dolphinRust are documented here. The format follows
   is −9.0e-5 m/m (B⊥ ≈ −47 m).
 
 ### Added
+- **A second scatterer in the same pixel** (`timeseries_options.separate_scatterers`).
+  `second_scatterer_height.tif` is its height above the dominant one and
+  `second_scatterer_power.tif` its relative power, from the second eigenvector of the pixel's
+  covariance (CAESAR), with its own rate and yearly cycle fitted beside its height. The dominant scatterer's own height over the DEM is `dem_error.tif`.
 - **Spatial phase coherence and adaptive neighborhood sizing kernels, a research layer** (issue
   #269; Heimpel, Hajnsek & Frey, arXiv:2611.20125). `spatial_coherence` in `dolphin-shp` gives
   the corrected spatial phase coherence `Q = (N·S − 1)/(N − 1)` of two pixels' unit-phasor series,

@@ -78,24 +78,6 @@ pub struct Dem {
 }
 
 impl Dem {
-    /// A DEM from an explicit node grid (tests).
-    #[cfg(test)]
-    pub(crate) fn from_grid(
-        lon0: f64,
-        lat0: f64,
-        dlon: f64,
-        dlat: f64,
-        heights: ndarray::Array2<f32>,
-    ) -> Self {
-        Self {
-            lon0,
-            lat0,
-            dlon,
-            dlat,
-            heights,
-        }
-    }
-
     /// Mosaic the GLO-30 tiles covering `bounds` and convert to ellipsoidal
     /// heights.
     pub fn glo30(bounds: LonLatBounds) -> Result<Self> {
@@ -119,6 +101,23 @@ impl Dem {
         };
         dem.add_geoid()?;
         Ok(dem)
+    }
+
+    /// Read a whole geographic raster whose heights are already ellipsoidal,
+    /// such as the DEM a NASA/JPL run configuration names.
+    pub fn open(path: &Path) -> Result<Self> {
+        let dataset = Dataset::open(path)?;
+        let gt = dataset.geo_transform()?;
+        let (cols, rows) = dataset.raster_size();
+        Self::read_window(
+            &dataset,
+            LonLatBounds {
+                west: gt[0],
+                south: gt[3] + rows as f64 * gt[5],
+                east: gt[0] + cols as f64 * gt[1],
+                north: gt[3],
+            },
+        )
     }
 
     /// Read `bounds` (plus a 3-node border for the 6×6 interpolation window)
@@ -228,12 +227,24 @@ impl Dem {
         }
         let window = self.heights.slice(ndarray::s![i0..i0 + 6, j0..j0 + 6]);
         let (fx, fy) = (x - j0 as f64, y - i0 as f64);
-        let mut column = [0.0; 6];
+        let mut column = [0.0_f32; 6];
         for (value, row) in column.iter_mut().zip(window.outer_iter()) {
-            let nodes: [f64; 6] = std::array::from_fn(|k| f64::from(row[k]));
+            let nodes: [f32; 6] = std::array::from_fn(|k| row[k]);
             *value = natural_spline_6(&nodes, fx);
         }
-        Ok(natural_spline_6(&column, fy))
+        Ok(f64::from(natural_spline_6(&column, fy)))
+    }
+
+    /// Mean of the valid heights (m).
+    pub fn mean_height(&self) -> f64 {
+        let (sum, count) = self
+            .heights
+            .iter()
+            .filter(|h| h.is_finite())
+            .fold((0.0, 0_usize), |(sum, count), &h| {
+                (sum + f64::from(h), count + 1)
+            });
+        sum / count as f64
     }
 
     /// Write the grid as a GeoTIFF (EPSG:4326), for inspection.
@@ -260,11 +271,11 @@ impl Dem {
 }
 
 /// Natural cubic spline through `y[0..6]` at unit spacing, evaluated at `t`
-/// (0 at node 0). The second-derivative solve is ISCE3's `_initSpline`
-/// (Thomas algorithm with zero end curvature).
-fn natural_spline_6(y: &[f64; 6], t: f64) -> f64 {
+/// (0 at node 0): ISCE3's `_initSpline` and `_spline`, in the single
+/// precision its DEM interpolator works in.
+fn natural_spline_6(y: &[f32; 6], t: f64) -> f32 {
     const N: usize = 6;
-    let (mut q, mut r) = ([0.0; N], [0.0; N]);
+    let (mut q, mut r) = ([0.0_f32; N], [0.0_f32; N]);
     for i in 1..N - 1 {
         let p = 1.0 / (0.5 * q[i - 1] + 2.0);
         q[i] = -0.5 * p;
@@ -277,11 +288,10 @@ fn natural_spline_6(y: &[f64; 6], t: f64) -> f64 {
     // r holds the second derivatives; evaluate on the segment [j, j + 1]
     // that holds t.
     let j = (t.floor().max(0.0) as usize).min(N - 2);
-    let u = t - j as f64;
-    let (m0, m1) = (r[j], r[j + 1]);
-    y[j] + u * (y[j + 1] - y[j] - (2.0 * m0 + m1) / 6.0)
-        + u * u * m0 / 2.0
-        + u * u * u * (m1 - m0) / 6.0
+    let u = (t - j as f64) as f32;
+    let slope = y[j + 1] - y[j] - r[j] / 3.0 - r[j + 1] / 6.0;
+    let bend = u * (r[j] / 2.0 + u * ((r[j + 1] - r[j]) / 6.0));
+    y[j] + u * (slope + bend)
 }
 
 /// HEAD the tile: `true` if it exists, `false` on 404 (ocean), error on

@@ -7,31 +7,26 @@
 //!
 //! Per output pixel: grid (x, y) → lon/lat → DEM height → ECEF target →
 //! zero-Doppler `geo2rdr` → timing corrections → fractional burst line/sample
-//! → 8×8 sinc on the deramped burst → reramp → flatten: multiply by
+//! → 8×8 sinc on the deramped, Doppler-demodulated chip → reramp → flatten: multiply by
 //! `exp(+j4πR/λ)` with R the geometric (uncorrected) slant range, which
 //! removes the SLC's `exp(−j4πR/λ)` propagation phase. That is ISCE3
 //! `geocodeSlc` with `flatten = true`, `flattenWithCorrectedSRng = false`, as
 //! COMPASS calls it for OPERA CSLC-S1.
-//! Pixels whose kernel leaves the burst's valid window are NaN.
+//! Pixels sampled outside the burst's valid window are NaN.
 //!
-//! The sampling range also carries the line-of-sight solid-earth tide
-//! (IERS 2010 degree 2, at `sensing_start`), as COMPASS's range LUT does: the
-//! sample is taken where the tidally displaced target is imaged, and because
-//! flattening uses the geometric range the tide's phase stays in the CSLC for
-//! the downstream correction, as in OPERA CSLC-S1. The ionospheric range
-//! delay of the JPL GIM ([`crate::gim`]) is added the same way when a map is
-//! given.
+//! The corrections, solid earth tide and ionospheric delay included, move the
+//! sample only: flattening uses the geometric range, so their phase stays in
+//! the CSLC for the displacement workflow to remove, as in OPERA CSLC-S1.
 
-use chrono::{DateTime, Utc};
 use dolphin_corrections::ionosphere::IonexMaps;
-use dolphin_corrections::solid_earth_tide::{tide_bodies, tide_displacement_enu_at, BodyPosition};
 use ndarray::{Array2, ArrayView2, Axis};
 use num_complex::Complex32;
 use rayon::prelude::*;
 
+use crate::correction_grid::CorrectionGrid;
 use crate::dem::Dem;
 use crate::error::Result;
-use crate::geometry::{dot, enu_basis, geo2rdr, llh_to_ecef, norm, sub};
+use crate::geometry::{geo2rdr, llh_to_ecef};
 use crate::grid::{GeoGrid, Projection};
 use crate::interp::SincKernel;
 use crate::orbit::Orbit;
@@ -67,48 +62,31 @@ fn wrap(phase: f64) -> f32 {
         as f32
 }
 
-/// The valid window of a burst with the TOPS carrier removed.
+/// A burst with the TOPS carrier removed (ISCE3 `carrierPhaseDeramp`). The
+/// whole burst is held: samples outside the valid window are zeros that a
+/// kernel at its edge reads, as in COMPASS.
 pub struct DerampedBurst {
-    /// Deramped samples of the valid window.
+    /// Deramped samples, lines × samples.
     pub samples: Array2<Complex32>,
-    /// Burst line of the window's first row.
-    pub row0: usize,
-    /// Burst sample of the window's first column.
-    pub col0: usize,
 }
 
 impl DerampedBurst {
-    /// Read `burst`'s valid window, multiply by `exp(−jφ)` (deramp) and by
-    /// `exp(−j2π f_dc η)` (baseband).
+    /// Read `burst` and multiply by `exp(−jφ)`.
     pub fn read(burst: &S1Burst, carrier: &TopsCarrier) -> Result<Self> {
-        let (row0, col0) = (burst.first_valid_line, burst.first_valid_sample);
-        let rows = burst.last_valid_line + 1 - row0;
-        let cols = burst.last_valid_sample + 1 - col0;
-        let mut samples = burst.read_window(row0, col0, rows, cols)?;
+        let mut samples = burst.read_all()?;
         let spacing = burst.range_pixel_spacing();
-        let ranges: Vec<f64> = (0..cols)
-            .map(|c| carrier.starting_range() + (col0 + c) as f64 * spacing)
-            .collect();
-        let terms: Vec<(f64, f64)> = ranges.iter().map(|&r| carrier.range_terms(r)).collect();
         samples
             .axis_iter_mut(Axis(0))
             .into_par_iter()
             .enumerate()
             .for_each(|(r, mut line)| {
-                let line_index = (row0 + r) as f64;
-                let eta = carrier.eta(line_index);
-                for ((value, (kt, eta_ref)), &range) in line.iter_mut().zip(&terms).zip(&ranges) {
-                    let d = eta - eta_ref;
-                    let phase = -std::f64::consts::PI * kt * d * d
-                        - carrier.baseband_phase(line_index, range);
-                    *value *= Complex32::from_polar(1.0, wrap(phase));
+                for (c, value) in line.iter_mut().enumerate() {
+                    let range = carrier.starting_range() + c as f64 * spacing;
+                    let phase = carrier.compass_phase(r as f64, range);
+                    *value *= Complex32::from_polar(1.0, wrap(-phase));
                 }
             });
-        Ok(Self {
-            samples,
-            row0,
-            col0,
-        })
+        Ok(Self { samples })
     }
 
     fn view(&self) -> ArrayView2<'_, Complex32> {
@@ -125,9 +103,7 @@ struct PixelContext<'a> {
     deramped: &'a DerampedBurst,
     kernel: &'a SincKernel,
     t_mid: f64,
-    tide: [(BodyPosition, f64); 2],
-    ionosphere: Option<&'a IonexMaps>,
-    mid_time: DateTime<Utc>,
+    grid: &'a CorrectionGrid,
 }
 
 impl PixelContext<'_> {
@@ -138,49 +114,23 @@ impl PixelContext<'_> {
         let (la, lo) = (lat.to_radians(), lon.to_radians());
         let target = llh_to_ecef(la, lo, height);
         let radar = geo2rdr(target, self.orbit, self.t_mid).ok()?;
-        let look = sub(radar.platform.position, target);
-        let incidence = (dot(look, enu_basis(la, lo)[2]) / norm(look)).acos();
-        let tide_enu = tide_displacement_enu_at(&self.tide, lon, lat, height);
-        let basis = enu_basis(la, lo);
-        let tide_ecef: [f64; 3] =
-            std::array::from_fn(|k| (0..3).map(|a| tide_enu[a] * basis[a][k]).sum());
-        // Range change of the displaced target: −d·l̂, l̂ ground → platform.
-        let tide_range = -dot(tide_ecef, look) / norm(look);
-        let correction = self.corrections.at(
-            radar.azimuth_time,
-            radar.slant_range,
-            target,
-            &radar.platform,
-            height,
-            incidence,
-        );
-        let line = self
-            .corrections
-            .line(radar.azimuth_time + correction.azimuth_time);
-        let ionosphere = match self.ionosphere {
-            Some(maps) => crate::gim::slant_delay(
-                maps,
-                self.mid_time,
-                lat,
-                lon,
-                incidence,
-                self.burst.radar_frequency,
-            )?,
-            None => 0.0,
-        };
-        let range = radar.slant_range + correction.slant_range + tide_range + ionosphere;
+        let (t, range) = self.grid.apply(radar.azimuth_time, radar.slant_range);
+        let line = self.corrections.line(t);
         let carrier = self.corrections.carrier();
         let sample = (range - carrier.starting_range()) / self.burst.range_pixel_spacing();
-        let row = line - self.deramped.row0 as f64;
-        let col = sample - self.deramped.col0 as f64;
-        let value = self.kernel.interpolate(self.deramped.view(), row, col)?;
-        let carrier_phase = carrier.phase(line, range);
-        let rebaseband = Complex32::from_polar(1.0, wrap(carrier.baseband_phase(line, range)));
+        if !self.burst.images(line, sample) {
+            return None;
+        }
+        let doppler_step =
+            std::f64::consts::TAU * carrier.centroid(range) * self.burst.azimuth_time_interval;
+        let value = self
+            .kernel
+            .interpolate(self.deramped.view(), line, sample, doppler_step)?;
+        let carrier_phase = carrier.compass_phase(line, range);
         let flatten = 4.0 * std::f64::consts::PI * radar.slant_range / self.burst.wavelength();
         let (carrier_w, flatten_w) = (wrap(carrier_phase), wrap(flatten));
         Some(Pixel {
             value: value
-                * rebaseband
                 * Complex32::from_polar(1.0, carrier_w)
                 * Complex32::from_polar(1.0, flatten_w),
             carrier: carrier_w,
@@ -202,6 +152,7 @@ pub fn geocode_burst(
     ionosphere: Option<&IonexMaps>,
 ) -> Result<GeocodedBurst> {
     let corrections = TimingCorrections::new(burst, orbit)?;
+    let correction_grid = CorrectionGrid::new(burst, orbit, dem, &corrections, ionosphere)?;
     let deramped = DerampedBurst::read(burst, corrections.carrier())?;
     let kernel = SincKernel::new();
     let context = PixelContext {
@@ -212,9 +163,7 @@ pub fn geocode_burst(
         deramped: &deramped,
         kernel: &kernel,
         t_mid: orbit.seconds(burst.sensing_mid()),
-        tide: tide_bodies(burst.sensing_start.naive_utc()),
-        ionosphere,
-        mid_time: burst.sensing_mid(),
+        grid: &correction_grid,
     };
     let projection = Projection::new(grid.epsg)?;
     let nan = Complex32::new(f32::NAN, f32::NAN);

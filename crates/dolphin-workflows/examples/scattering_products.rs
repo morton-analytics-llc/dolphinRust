@@ -1,19 +1,18 @@
 //! Per-date scattering products of CSLC or GSLC files without a displacement run.
 //!
 //! The grid is the first file's own grid decimated by the strides, as a displacement
-//! run's output grid is; each output pixel averages the input samples whose centres
-//! fall inside it ([`dolphin_workflows::scattering`]). No LOS geometry, so σ⁰/γ⁰ are
-//! not written. The products are the input of a reference-implementation comparison,
-//! for example against SNAP's `Polarimetric-Decomposition` on the same multilooked
-//! coherency matrix.
+//! run's output grid is; each output pixel takes the terrain-corrected covariance the
+//! front end stored in the file ([`dolphin_workflows::scattering`]). The products are
+//! the input of a reference-implementation comparison, for example against SNAP's
+//! `Polarimetric-Decomposition` on the same coherency matrix.
 //!
 //! ```text
 //! cargo run --release -p dolphin-workflows --example scattering_products -- \
 //!     <out_dir> <subdataset> <stride_y> <stride_x> <file>...
 //! ```
 //!
-//! `subdataset` names the co-pol channel, e.g. `/science/LSAR/GSLC/grids/frequencyA/HH`
-//! (NISAR GSLC) or `/data/VV` (S1 CSLC). Writes `<out_dir>/scattering/*.tif` and
+//! `subdataset` names the co-pol channel, `/science/LSAR/GSLC/grids/frequencyA/HH` (NISAR)
+//! or `/data/VV` (Sentinel-1), of files the front end wrote. Writes `<out_dir>/scattering/*.tif` and
 //! `scattering.json`.
 
 use std::path::PathBuf;
@@ -67,7 +66,7 @@ fn main() -> Result<()> {
     } else {
         InputType::L1Cslc
     };
-    let products = write_scattering_products(&cfg, grid, None)?;
+    let products = write_scattering_products(&cfg, grid)?;
     println!("{}", serde_json::to_string_pretty(&products)?);
     Ok(())
 }

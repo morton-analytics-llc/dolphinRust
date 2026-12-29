@@ -68,24 +68,14 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
         evidence: "dolphin-workflows::{displacement_contract, nisar_e2e_contract} and displacement nondefault-date-format mapping contract",
     },
     ConfigBehaviorContract {
-        id: "CFG-ACQUISITION-SCREEN",
-        reader: "dolphin-workflows::{acquisition_screening::screen_inputs, displacement::validate_acquisition_screen}",
-        evidence: "dolphin-workflows::acquisition_screening_contract",
-    },
-    ConfigBehaviorContract {
         id: "CFG-BOUNDS-CROP",
         reader: "dolphin-workflows::{crop::plan_bounds, displacement::{phase_link_tiled, sequential_config, resolve_burst_geo}}",
         evidence: "dolphin-workflows::displacement_contract::bounded_target_trims_after_analysis_at_both_required_strides",
     },
     ConfigBehaviorContract {
         id: "CFG-PHASE-LINK",
-        reader: "dolphin-workflows::displacement::{phase_link_tiled, sequential_config, finish_displacement, apply_phase_bias}",
-        evidence: "dolphin-workflows::displacement workflow-to-sequential mapping and phase_bias_correction_runs_end_to_end contracts",
-    },
-    ConfigBehaviorContract {
-        id: "CFG-COVARIANCE-OPERATOR",
-        reader: "dolphin-workflows::displacement::{sequential_config, run_displacement_with_output_policy}",
-        evidence: "dolphin-workflows global covariance operator opt-in and output-policy contracts",
+        reader: "dolphin-workflows::displacement::{phase_link_tiled, sequential_config, finish_displacement}",
+        evidence: "dolphin-workflows::displacement workflow-to-sequential mapping contracts",
     },
     ConfigBehaviorContract {
         id: "CFG-SHP-WIRING",
@@ -124,18 +114,13 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
     },
     ConfigBehaviorContract {
         id: "CFG-TIMESERIES",
-        reader: "dolphin-workflows::displacement::{finish_displacement, sequential_config, invert_time_series, fit_velocity, apply_loop_closure_qc, validate_config}",
+        reader: "dolphin-workflows::displacement::{finish_displacement, sequential_config, invert_time_series, fit_velocity, validate_config}",
         evidence: "dolphin-workflows::{displacement_contract::l2_uncertainty_products_are_opt_in_and_unit_aligned, multiburst_contract} and displacement reference/correlation/loop-closure unit contracts",
     },
     ConfigBehaviorContract {
         id: "CFG-VELOCITY-MODEL",
         reader: "dolphin-workflows::displacement::{sequential_config, velocity_model, fit_velocity}",
         evidence: "dolphin-workflows::displacement velocity-model contracts",
-    },
-    ConfigBehaviorContract {
-        id: "CFG-TEMPORAL-UNCERTAINTY",
-        reader: "dolphin-workflows::temporal_covariance_product::write_temporal_covariance_products",
-        evidence: "dolphin-workflows::temporal_covariance_product_contract",
     },
     ConfigBehaviorContract {
         id: "CFG-CORRECTIONS",
@@ -149,8 +134,8 @@ pub const CONFIG_BEHAVIOR_CONTRACTS: &[ConfigBehaviorContract] = &[
     },
     ConfigBehaviorContract {
         id: "CFG-POLARIMETRY",
-        reader: "dolphin-workflows::displacement::{read_linking_tile, validate_config} and dolphin-workflows::scattering::write_scattering_products",
-        evidence: "dolphin-workflows::displacement::polarimetry_contract plus dolphin-phaselink::polarimetric unit contracts",
+        reader: "dolphin-workflows::displacement::run_displacement_with_output_policy and dolphin-workflows::scattering::write_scattering_products",
+        evidence: "dolphin-workflows::scattering unit contracts",
     },
     ConfigBehaviorContract {
         id: "CFG-COMPUTE-BACKEND",
@@ -248,22 +233,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "ps_options.enabled is true"
     ),
     consumed!("polarimetry", "CFG-POLARIMETRY"),
-    consumed!("polarimetry.channels", "CFG-POLARIMETRY"),
-    conditional!(
-        "polarimetry.method",
-        "CFG-POLARIMETRY",
-        "polarimetry.channels is nonempty"
-    ),
-    conditional!(
-        "polarimetry.max_lag",
-        "CFG-POLARIMETRY",
-        "polarimetry.channels is nonempty"
-    ),
-    conditional!(
-        "polarimetry.max_iterations",
-        "CFG-POLARIMETRY",
-        "polarimetry.channels is nonempty and polarimetry.method is esm"
-    ),
     consumed!("polarimetry.write_scattering_products", "CFG-POLARIMETRY"),
     consumed!("phase_linking.ministack_size", "CFG-PHASE-LINK"),
     consumed!("phase_linking.max_num_compressed", "CFG-PHASE-LINK"),
@@ -285,31 +254,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
     ),
     consumed!("phase_linking.compressed_slc_plan", "CFG-PHASE-LINK"),
     conditional!(
-        "phase_linking.empirical_source_factor",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.empirical_source_factor.half_window",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.empirical_source_factor.shrinkage_alpha",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.empirical_source_factor.relative_diagonal_floor",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
-        "phase_linking.write_covariance_operator",
-        "CFG-COVARIANCE-OPERATOR",
-        "phase_linking.write_covariance_operator is true"
-    ),
-    conditional!(
         "phase_linking.write_crlb",
         "CFG-PHASE-LINK",
         "phase_linking.write_crlb is true"
@@ -328,16 +272,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "phase_linking.write_phase_similarity",
         "CFG-PHASE-LINK",
         "phase_linking.write_phase_similarity is true"
-    ),
-    conditional!(
-        "phase_linking.phase_similarity_search_radius",
-        "CFG-PHASE-LINK",
-        "phase_linking.write_phase_similarity is true"
-    ),
-    conditional!(
-        "phase_linking.correct_phase_bias",
-        "CFG-PHASE-LINK",
-        "phase_linking.correct_phase_bias is true"
     ),
     conditional!(
         "interferogram_network.reference_idx",
@@ -382,16 +316,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "the Rust workflow always propagates its validity mask"
     ),
     consumed!("timeseries_options.correlation_threshold", "CFG-TIMESERIES"),
-    conditional!(
-        "timeseries_options.reference_selection",
-        "CFG-TIMESERIES",
-        "timeseries_options.reference_point is unset"
-    ),
-    conditional!(
-        "timeseries_options.reference_coherence_floor",
-        "CFG-TIMESERIES",
-        "timeseries_options.reference_selection is coherent_support and reference_point is unset"
-    ),
     compatibility_only!(
         "timeseries_options.block_shape",
         "timeseries inversion is not configured through block scheduling"
@@ -414,11 +338,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "timeseries_options.write_velocity_uncertainty",
         "CFG-VELOCITY-MODEL",
         "timeseries_options.write_velocity_uncertainty is true"
-    ),
-    conditional!(
-        "timeseries_options.temporal_uncertainty",
-        "CFG-TEMPORAL-UNCERTAINTY",
-        "timeseries_options.temporal_uncertainty.method is reml_covariance_parameter_adjusted_scalar"
     ),
     compatibility_only!(
         "timeseries_options.correct_velocity_temporal_correlation",
@@ -445,19 +364,9 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "timeseries_options.estimate_dem_error is true"
     ),
     conditional!(
-        "timeseries_options.mask_unwrap_loop_errors",
-        "CFG-TIMESERIES",
-        "timeseries_options.mask_unwrap_loop_errors is true"
-    ),
-    conditional!(
-        "timeseries_options.correct_unwrap_loop_errors",
-        "CFG-TIMESERIES",
-        "timeseries_options.correct_unwrap_loop_errors is true"
-    ),
-    conditional!(
-        "timeseries_options.write_cycle_step_diagnostics",
-        "CFG-TIMESERIES",
-        "timeseries_options.write_cycle_step_diagnostics is true"
+        "timeseries_options.separate_scatterers",
+        "CFG-VELOCITY-MODEL",
+        "timeseries_options.separate_scatterers is true"
     ),
     conditional!(
         "unwrap_options.snaphu_options.ntiles",
@@ -484,9 +393,10 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "CFG-UNWRAP-BACKEND",
         "unwrap_method is snaphu; native accepts only smooth"
     ),
-    compatibility_only!(
+    conditional!(
         "unwrap_options.snaphu_options.single_tile_reoptimize",
-        "the SNAPHU wrapper has no post-tile re-optimization pass"
+        "CFG-UNWRAP-BACKEND",
+        "unwrap_method is snaphu and ntiles is more than one tile"
     ),
     conditional!(
         "unwrap_options.snaphu_options.auto_tile",
@@ -581,11 +491,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
     consumed!("input_options.cslc_date_fmt", "CFG-INPUT-READ"),
     consumed!("input_options.wavelength", "CFG-INPUT-READ"),
     conditional!(
-        "input_options.screen_incoherent_acquisitions",
-        "CFG-ACQUISITION-SCREEN",
-        "input_options.screen_incoherent_acquisitions is true"
-    ),
-    conditional!(
         "correction_options.ionosphere_files",
         "CFG-CORRECTIONS",
         "correction_options.ionosphere_files is nonempty"
@@ -630,11 +535,6 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "correction_options.plate_motion_model",
         "CFG-CORRECTIONS",
         "correction_options.plate_motion_model is set"
-    ),
-    conditional!(
-        "correction_options.nonlinear_ramp",
-        "CFG-CORRECTIONS",
-        "correction_options.nonlinear_ramp is true"
     ),
     conditional!(
         "correction_options.split_spectrum_ionosphere",
@@ -814,31 +714,6 @@ pub enum TimeseriesMethod {
     L2,
 }
 
-/// Rule for the automatic spatial reference pixel, used when
-/// `timeseries_options.reference_point` is unset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ReferenceSelectionMethod {
-    /// dolphin v0.42 `timeseries.py:select_reference_point`, as dolphin's
-    /// displacement workflow calls it: temporal coherence above 0.95 inside the
-    /// largest region of the unwrap-component intersection; the pixel nearest the
-    /// centre of mass of the largest 8-connected candidate region, else the
-    /// temporal-coherence maximum.
-    #[default]
-    Dolphin,
-    /// The original dolphinRust rule: largest 4-connected region with temporal
-    /// coherence above `correlation_threshold`, pixel nearest its
-    /// coherence-weighted centroid. No high-coherence floor, so on a frame of
-    /// middling coherence it can land on decorrelated ground.
-    LargestComponentCentroid,
-    /// dolphin v0.42's candidate rule: temporal coherence above
-    /// `reference_coherence_floor`, valid on every date, inside the largest joint
-    /// unwrap component; the largest 8-connected region of those, ranked by
-    /// neighbourhood coherence. Falls back to `largest_component_centroid` when
-    /// no pixel qualifies, and records that it did.
-    CoherentSupport,
-}
-
 /// Persistent-scatterer selection. dolphin `PsOptions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -846,7 +721,6 @@ pub struct PsOptions {
     /// Run persistent-scatterer selection and fill during phase linking. **Off
     /// by default**, unlike dolphin, which always runs it: enabling it changes
     /// the linked phase and temporal coherence of PS cells. Forward divergence.
-    /// Not yet available with `phase_linking.write_covariance_operator`.
     pub enabled: bool,
     /// Amplitude dispersion below which a pixel is PS (read when `enabled`).
     pub amp_dispersion_threshold: f64,
@@ -896,11 +770,6 @@ pub struct PhaseLinkingOptions {
     pub baseline_lag: Option<i64>,
     /// Plan for which date each ministack's compressed SLC references.
     pub compressed_slc_plan: CompressedSlcPlan,
-    /// Frozen empirical proper-complex model used to resolve primitive source factors.
-    pub empirical_source_factor: EmpiricalSourceFactorOptions,
-    /// Persist the source-keyed sequential covariance replay operator. Off by
-    /// default and disconnected from downstream inference.
-    pub write_covariance_operator: bool,
     /// Write the Cramer-Rao lower bound raster.
     pub write_crlb: bool,
     /// Write the closure-phase raster.
@@ -912,14 +781,6 @@ pub struct PhaseLinkingOptions {
     /// eq. 5, dolphin `similarity.median_similarity`) from the stitched linked
     /// phase and emit `phase_similarity.tif`. Off by default.
     pub write_phase_similarity: bool,
-    /// Neighbourhood radius in pixels for [`Self::write_phase_similarity`],
-    /// matching dolphin's `create_similarities` default.
-    pub phase_similarity_search_radius: usize,
-    /// Apply the phase-bias / non-closure correction (Michaelides et al. 2022) to
-    /// the linked-phase series before the interferogram network. **Off by default**
-    /// (this leads Python dolphin, which has no such correction; enabling it changes
-    /// the output). Forces closure-phase computation when on. Forward divergence.
-    pub correct_phase_bias: bool,
 }
 
 impl Default for PhaseLinkingOptions {
@@ -937,36 +798,10 @@ impl Default for PhaseLinkingOptions {
             mask_input_ps: false,
             baseline_lag: None,
             compressed_slc_plan: CompressedSlcPlan::default(),
-            empirical_source_factor: EmpiricalSourceFactorOptions::default(),
-            write_covariance_operator: false,
             write_crlb: true,
             write_closure_phase: false,
             calc_average_coh: false,
             write_phase_similarity: false,
-            phase_similarity_search_radius: 7,
-            correct_phase_bias: false,
-        }
-    }
-}
-
-/// Frozen source-centered empirical proper-complex factor configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EmpiricalSourceFactorOptions {
-    /// Half-window of the canonical native support used for every source.
-    pub half_window: HalfWindow,
-    /// Shrinkage weight toward the empirical covariance diagonal.
-    pub shrinkage_alpha: f64,
-    /// Minimum component/pivot scale relative to the mean positive diagonal.
-    pub relative_diagonal_floor: f64,
-}
-
-impl Default for EmpiricalSourceFactorOptions {
-    fn default() -> Self {
-        Self {
-            half_window: HalfWindow { y: 7, x: 14 },
-            shrinkage_alpha: 0.1,
-            relative_diagonal_floor: 1e-8,
         }
     }
 }
@@ -1010,13 +845,6 @@ pub struct TimeseriesOptions {
     pub apply_mask_to_timeseries: bool,
     /// Pixels with correlation below this value are masked out.
     pub correlation_threshold: f64,
-    /// Automatic reference-pixel rule when `reference_point` is unset.
-    pub reference_selection: ReferenceSelectionMethod,
-    /// Temporal-coherence floor (strict `>`) for `coherent_support` reference
-    /// candidates. dolphin hard-codes 0.95; 0.85 is the point where engine/OPERA
-    /// agreement saturates on Fresno T137 (r 0.90 at 0.85-0.95 vs 0.94 at >=0.95,
-    /// 0.76 at 0.70-0.85) while keeping a candidate pool about five times larger.
-    pub reference_coherence_floor: f64,
     /// Dolphin YAML compatibility only; non-default block scheduling is rejected.
     pub block_shape: (usize, usize),
     /// Dolphin YAML compatibility only; non-default block scheduling is rejected.
@@ -1037,9 +865,6 @@ pub struct TimeseriesOptions {
     /// It gates those output layers only — the velocity point estimate is the
     /// same post-gauge unit-precision fit either way (issue #123).
     pub write_velocity_uncertainty: bool,
-    /// Synthetic-validated temporal-covariance inference. Disabled by default
-    /// and fail-closed unless every immutable #54/#53 evidence artifact matches.
-    pub temporal_uncertainty: TemporalUncertaintyOptions,
     /// Deprecated YAML compatibility field. A scalar effective-sample-size
     /// multiplier is not a valid slope-variance correction for an irregular,
     /// heteroskedastic series, so non-default values are rejected.
@@ -1076,35 +901,11 @@ pub struct TimeseriesOptions {
     /// burst's range edges). Needs OPERA CSLC orbit metadata and
     /// `input_options.wavelength`. dolphinRust-only; off by default.
     pub estimate_dem_error: bool,
-    /// Close every triangle in the **unwrapped** interferogram network before the
-    /// SBAS solve and blank pixels whose loops miss closure by more than half a
-    /// cycle — a 2π unwrap error, which the wrapped closure-phase layer cannot
-    /// see (`.arg()` maps a whole cycle to zero). Forward divergence from
-    /// dolphin, **off by default**. A no-op on a single-reference network, which
-    /// has no loops; needs `interferogram_network.max_bandwidth` or
-    /// `max_temporal_baseline`. Emits `loop_closure_bad_count.tif` and
-    /// `loop_closure_worst_cycles.tif`. See issue #24.
-    pub mask_unwrap_loop_errors: bool,
-    /// Before the loop-closure gate, solve each pixel for the integer `2π`
-    /// cycles that close every loop with the smallest total change (Yunjun et
-    /// al. 2019, MintPy's `unwrap_error_phase_closure`) and add them back, so a
-    /// pixel with a repairable unwrap error is corrected instead of masked. A
-    /// pixel is corrected only when that minimal correction is unique; ties,
-    /// unevaluable loops and non-integer misclosures are left alone, and the
-    /// gate then runs on the corrected stack as QC exactly as before. Requires
-    /// `mask_unwrap_loop_errors` and a bandwidth or temporal-baseline network.
-    /// Forward divergence from dolphin, **off by default**. Emits
-    /// `loop_closure_correction_status.tif` and
-    /// `loop_closure_corrected_count.tif`. See issue #142.
-    pub correct_unwrap_loop_errors: bool,
-    /// Write the per-date phase-step diagnostic rasters computed on the inverted
-    /// series before corrections and the spatial reference: one
-    /// `junction_step_cycles_NN.tif` per ministack boundary (each pixel's step
-    /// across the boundary minus its connected component's median, in cycles).
-    /// The frame statistics behind them are always recorded in
-    /// `geometry_provenance.json` (`ministack_junctions`); this flag gates the
-    /// rasters only. **Off by default.**
-    pub write_cycle_step_diagnostics: bool,
+    /// Look for a second scatterer in each output pixel and write its height
+    /// over the dominant one and its relative power
+    /// (`second_scatterer_height.tif`, `second_scatterer_power.tif`). Same
+    /// inputs as `estimate_dem_error`; not in dolphin, off by default.
+    pub separate_scatterers: bool,
 }
 
 impl Default for TimeseriesOptions {
@@ -1116,22 +917,17 @@ impl Default for TimeseriesOptions {
             run_velocity: true,
             apply_mask_to_timeseries: true,
             correlation_threshold: 0.2,
-            reference_selection: ReferenceSelectionMethod::default(),
-            reference_coherence_floor: 0.85,
             block_shape: (256, 256),
             num_parallel_blocks: 4,
             use_coherence_weights: true,
             write_posterior_uncertainty: false,
             write_velocity_uncertainty: false,
-            temporal_uncertainty: TemporalUncertaintyOptions::default(),
             correct_velocity_temporal_correlation: false,
             velocity_seasonal: false,
             velocity_step_dates: Vec::new(),
             velocity_relaxation: Vec::new(),
             estimate_dem_error: false,
-            mask_unwrap_loop_errors: false,
-            correct_unwrap_loop_errors: false,
-            write_cycle_step_diagnostics: false,
+            separate_scatterers: false,
         }
     }
 }
@@ -1143,54 +939,6 @@ pub struct VelocityRelaxation {
     pub onset_date: String,
     /// Relaxation time constant in days; must be positive and finite.
     pub tau_days: f64,
-}
-
-/// Production temporal-uncertainty estimator selection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TemporalUncertaintyMethod {
-    /// Preserve the legacy velocity products and emit no corrected inference.
-    #[default]
-    Disabled,
-    /// Issue #53 REML covariance-parameter-adjusted scalar estimator.
-    RemlCovarianceParameterAdjustedScalar,
-}
-
-/// Allocation cap for one persisted temporal factor block, matching the #54 producer cap.
-pub const TEMPORAL_FACTOR_BLOCK_READ_CAP_BYTES: u64 = 1024 * 1024 * 1024;
-/// Producer payload budget reserved below the read cap for bounded HDF5 metadata.
-pub const TEMPORAL_FACTOR_BLOCK_METADATA_RESERVATION_BYTES: u64 = 1024 * 1024;
-
-/// Fail-closed paths and memory bounds for synthetic-validated temporal inference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TemporalUncertaintyOptions {
-    /// Selected corrected-inference method.
-    pub method: TemporalUncertaintyMethod,
-    /// Directory containing the immutable #53 synthetic result, observed
-    /// release-resource receipt, release binaries, and promotion manifest.
-    pub evidence_directory: Option<PathBuf>,
-    /// Directory containing the calibrated and independently reviewed #54 factor and manifest.
-    pub factor_directory: Option<PathBuf>,
-    /// Maximum target pixels admitted from one persisted factor block.
-    pub maximum_targets_per_block: usize,
-    /// Allocation cap for factor-block ID enumeration.
-    pub block_id_read_cap_bytes: u64,
-    /// Allocation cap for each bounded factor-block read.
-    pub factor_block_read_cap_bytes: u64,
-}
-
-impl Default for TemporalUncertaintyOptions {
-    fn default() -> Self {
-        Self {
-            method: TemporalUncertaintyMethod::Disabled,
-            evidence_directory: None,
-            factor_directory: None,
-            maximum_targets_per_block: 65_536,
-            block_id_read_cap_bytes: 4 * 1024 * 1024,
-            factor_block_read_cap_bytes: TEMPORAL_FACTOR_BLOCK_READ_CAP_BYTES,
-        }
-    }
 }
 
 /// SNAPHU subprocess options. dolphin `SnaphuOptions`.
@@ -1207,8 +955,8 @@ pub struct SnaphuOptions {
     pub init_method: String,
     /// SNAPHU statistical cost mode (`defo` or `smooth`).
     pub cost: String,
-    /// Dolphin YAML compatibility only; must remain `false` because the SNAPHU
-    /// wrapper has no post-tile re-optimization pass.
+    /// Re-optimize the tiled solution as one tile (`SINGLETILEREOPTIMIZE`). No
+    /// effect on a single tile.
     pub single_tile_reoptimize: bool,
     /// **dolphinRust-only, opt-in.** When set, derive `ntiles`/`n_parallel_tiles`
     /// from the grid size and available cores instead of the explicit values
@@ -1268,11 +1016,10 @@ pub struct PreprocessOptions {
     /// Pre-unwrap interpolation: maximum search radius (pixels) for neighbours.
     pub max_radius: usize,
     /// Pre-unwrap interpolation: per-interferogram correlation below this is
-    /// interpolated. Used only when no phase similarity applies (dolphin v0.35.0:
-    /// a nonzero `interpolation_similarity_threshold` *replaces* this test).
+    /// interpolated.
     pub interpolation_cor_threshold: f64,
-    /// Pre-unwrap interpolation: phase similarity below this is interpolated.
-    /// `0` falls back to `interpolation_cor_threshold`.
+    /// Pre-unwrap interpolation: phase similarity below this is interpolated
+    /// too. `0` leaves the correlation test alone.
     pub interpolation_similarity_threshold: f64,
     /// Dolphin v0.42-only; non-default values are rejected because the pinned
     /// v0.35.0 interpolation leaves the unwrapper's correlation unchanged.
@@ -1412,13 +1159,6 @@ pub struct InputOptions {
     /// Radar wavelength (meters); used to convert timeseries radians to meters.
     /// S1 C-band ≈ 0.0555; NISAR L-band ≈ 0.24.
     pub wavelength: Option<f64>,
-    /// Drop, before phase linking, every acquisition whose phase is decorrelated
-    /// from all of its temporal neighbours (issue #274;
-    /// `dolphin_workflows::acquisition_screening`). dolphinRust-only, **off by
-    /// default**: a screened date has no displacement band. Omitted from
-    /// serialized configs while off.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub screen_incoherent_acquisitions: bool,
 }
 
 impl Default for InputOptions {
@@ -1430,7 +1170,6 @@ impl Default for InputOptions {
             subdataset: None,
             cslc_date_fmt: "%Y%m%d".into(),
             wavelength: None,
-            screen_incoherent_acquisitions: false,
         }
     }
 }
@@ -1507,23 +1246,12 @@ pub struct CorrectionOptions {
     /// rigid-rotation velocity into line of sight needs the full LOS unit
     /// vector). dolphinRust-only forward divergence, **unset by default**.
     pub plate_motion_model: Option<PlateMotionModel>,
-    /// Remove the per-date frame plane of the temporally detrended series after the
-    /// atmospheric corrections (eo #582; `dolphin_corrections::ramp`). Per-pixel
-    /// linear rates are unchanged by construction; only the non-linear part of a
-    /// frame-wide gradient is removed. Fitted on valid pixels with temporal
-    /// coherence at least 0.7. dolphinRust-only forward divergence, **off by
-    /// default**, and omitted from serialized configs while off so existing
-    /// correction digests are unchanged.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub nonlinear_ramp: bool,
     /// Estimate the ionosphere from the NISAR main (`frequencyA`) and side
-    /// (`frequencyB`) bands by split-spectrum on the run's own interferogram network,
-    /// invert the per-pair screens to per-date screens (Fattahi et al. 2017) and
-    /// subtract them before velocity. NISAR inputs only, and exclusive with
-    /// `ionosphere_files` (IONEX). dolphinRust-only forward divergence, **unset by
-    /// default**, and omitted from serialized configs while unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub split_spectrum_ionosphere: Option<SplitSpectrumIonosphere>,
+    /// (`frequencyB`) bands as DISP-NI does: the side band goes through the same
+    /// displacement workflow, and each date's two displacements are split into their
+    /// dispersive and non-dispersive parts. Subtracted before velocity. NISAR inputs
+    /// only, exclusive with `ionosphere_files` (IONEX) and off by default.
+    pub split_spectrum_ionosphere: bool,
     /// The caller's assertion of which DEM product `dem_file` (or
     /// `nisar_ellipsoidal_dem_file`) is — dataset, DSM vs. DTM, vertical
     /// accuracy, validity epoch (issue #131, eo#483 Table 5). None of these are
@@ -1639,16 +1367,6 @@ impl DemProduct {
     }
 }
 
-/// `correction_options.split_spectrum_ionosphere` settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SplitSpectrumIonosphere {
-    /// Half-power cutoff wavelength (m) of the Gaussian low-pass applied to each
-    /// pair's split-spectrum estimate within its connected components, and of the
-    /// normalized-convolution fill of the gaps between them.
-    pub lowpass_wavelength_m: f64,
-}
-
 impl Default for CorrectionOptions {
     fn default() -> Self {
         Self {
@@ -1665,8 +1383,7 @@ impl Default for CorrectionOptions {
             solid_earth_tide: false,
             max_outside_static_fraction: None,
             plate_motion_model: None,
-            nonlinear_ramp: false,
-            split_spectrum_ionosphere: None,
+            split_spectrum_ionosphere: false,
             dem_product: None,
         }
     }
@@ -1841,57 +1558,20 @@ pub struct DisplacementWorkflow {
     /// Dolphin YAML compatibility only; the Rust CLI configures logging
     /// independently and rejects a nonempty value.
     pub log_file: Option<PathBuf>,
-    /// Polarimetric phase linking and scattering products (not in dolphin).
+    /// Scattering products (not in dolphin).
     pub polarimetry: PolarimetryOptions,
 }
 
-/// How the scattering mechanism feeding phase linking is chosen per pixel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PolarimetricMethod {
-    /// Multibaseline equal-scattering-mechanism coherence optimisation
-    /// (Neumann et al. 2008; Navarro-Sanchez et al. 2014).
-    #[default]
-    Esm,
-    /// The single channel with the highest windowed coherence per pixel.
-    Best,
-}
-
-/// Polarimetric options. Not part of dolphin; defaults leave a run
-/// single-channel and unchanged.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Polarimetric options. Not part of dolphin; displacement always comes from
+/// the one channel `input_options.subdataset` names, as in DISP-S1 and DISP-NI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolarimetryOptions {
-    /// Polarisation channels phase-linked together with the one
-    /// `input_options.subdataset` names, as dataset names in the same HDF5
-    /// group: `[HV]` for NISAR DHDH (`…/frequencyA/HV`), `[VH]` for
-    /// Sentinel-1 IW (`/data/VH`), `[HV, VH, VV]` for NISAR quad-pol. Empty
-    /// (default): single-channel phase linking.
-    pub channels: Vec<String>,
-    /// Scattering-mechanism selection when `channels` is nonempty.
-    pub method: PolarimetricMethod,
-    /// Largest epoch lag whose pairs enter the coherence objective; unset
-    /// uses `phase_linking.ministack_size - 1`.
-    pub max_lag: Option<usize>,
-    /// Fixed-point iterations of the ESM optimisation.
-    pub max_iterations: usize,
     /// Write per-date scattering products (calibrated backscatter per
     /// channel, cross/co ratio, span, H/A/alpha, Pauli and Yamaguchi powers
     /// by acquisition mode) on the displacement grid under
     /// `<work_directory>/scattering/`.
     pub write_scattering_products: bool,
-}
-
-impl Default for PolarimetryOptions {
-    fn default() -> Self {
-        Self {
-            channels: Vec::new(),
-            method: PolarimetricMethod::Esm,
-            max_lag: None,
-            max_iterations: 20,
-            write_scattering_products: false,
-        }
-    }
 }
 
 impl Default for DisplacementWorkflow {
@@ -1919,6 +1599,62 @@ impl Default for DisplacementWorkflow {
 }
 
 impl DisplacementWorkflow {
+    /// OPERA DISP-S1's production settings for a whole Sentinel-1 stack
+    /// (`disp-s1` 0.5.20, `configs/algorithm_parameters_historical_20261008yaml`,
+    /// with the 0.15 PS threshold `disp_s1/main.py` sets for a stack that starts
+    /// without compressed SLCs). DISP-S1 tiles SNAPHU 5 x 5 with 400 pixels of
+    /// overlap for a full frame and re-optimizes the result as one tile; the
+    /// preset unwraps as one tile, and a full-frame caller sets the tiling.
+    #[must_use]
+    pub fn disp_s1() -> Self {
+        let mut cfg = Self::opera_disp();
+        cfg.ps_options.amp_dispersion_threshold = 0.15;
+        cfg.phase_linking.half_window = HalfWindow { y: 8, x: 16 };
+        cfg.output_options.strides = Strides { y: 3, x: 6 };
+        cfg
+    }
+
+    /// OPERA DISP-NI's settings for a whole NISAR stack (`disp-nisar` 0.4.0,
+    /// `configs/algorithm_parameters_historical.yaml`). SNAPHU tiling as in
+    /// [`Self::disp_s1`].
+    #[must_use]
+    pub fn disp_nisar() -> Self {
+        let mut cfg = Self::opera_disp();
+        cfg.ps_options.amp_dispersion_threshold = 0.2;
+        cfg.phase_linking.half_window = HalfWindow { y: 15, x: 15 };
+        cfg.output_options.strides = Strides { y: 6, x: 6 };
+        cfg.input_options.input_type = InputType::L1Nisar;
+        cfg
+    }
+
+    /// The settings the two OPERA displacement products share.
+    fn opera_disp() -> Self {
+        let mut cfg = Self::default();
+        cfg.ps_options.enabled = true;
+        let linking = &mut cfg.phase_linking;
+        linking.ministack_size = 100;
+        linking.max_num_compressed = 100;
+        linking.output_reference_idx = Some(0);
+        linking.shp_method = ShpMethod::Glrt;
+        linking.shp_alpha = 0.001;
+        linking.compressed_slc_plan = CompressedSlcPlan::LastPerMinistack;
+        linking.write_crlb = false;
+        linking.write_phase_similarity = true;
+        cfg.interferogram_network.max_bandwidth = Some(3);
+        let unwrap = &mut cfg.unwrap_options;
+        unwrap.unwrap_method = UnwrapMethod::Snaphu;
+        unwrap.run_interpolation = true;
+        unwrap.preprocess_options.max_radius = 150;
+        unwrap.preprocess_options.interpolation_cor_threshold = 0.001;
+        unwrap.preprocess_options.interpolation_similarity_threshold = 0.4;
+        unwrap.snaphu_options.single_tile_reoptimize = true;
+        let timeseries = &mut cfg.timeseries_options;
+        timeseries.method = TimeseriesMethod::L1;
+        timeseries.correlation_threshold = 0.0;
+        timeseries.use_coherence_weights = false;
+        cfg
+    }
+
     /// Parse a workflow config from a YAML string.
     pub fn from_yaml(yaml: &str) -> Result<Self> {
         serde_yaml::from_str(yaml).map_err(CoreError::from)
@@ -1946,11 +1682,6 @@ impl DisplacementWorkflow {
                 "ps_options.amp_dispersion_threshold must be finite and positive, got {}",
                 ps.amp_dispersion_threshold
             )));
-        }
-        if self.phase_linking.write_covariance_operator {
-            return Err(CoreError::InvalidConfig(
-                "ps_options.enabled is not yet supported with phase_linking.write_covariance_operator".into(),
-            ));
         }
         Ok(())
     }
@@ -2068,28 +1799,25 @@ impl DisplacementWorkflow {
         }
         // The DEM-error sensitivity reads each file's orbit: the S1 CSLC
         // `/metadata/orbit` or the NISAR GSLC `/science/LSAR/GSLC/metadata/orbit`.
-        if self.timeseries_options.estimate_dem_error
+        if (self.timeseries_options.estimate_dem_error
+            || self.timeseries_options.separate_scatterers)
             && (self.input_options.wavelength.is_none()
                 || !(self.input_options.input_type.is_s1_cslc()
                     || self.input_options.input_type.is_nisar()))
         {
             return Err(CoreError::InvalidConfig(
-                "timeseries_options.estimate_dem_error requires CSLC inputs that carry orbits (l1_cslc, opera_cslc, l1_nisar or nisar_gslc) and input_options.wavelength".into(),
+                "timeseries_options.estimate_dem_error and separate_scatterers require CSLC inputs that carry orbits (l1_cslc, opera_cslc, l1_nisar or nisar_gslc) and input_options.wavelength".into(),
             ));
         }
-        if let Some(split) = &self.correction_options.split_spectrum_ionosphere {
-            let lowpass = split.lowpass_wavelength_m;
-            if !self.input_options.input_type.is_nisar()
-                || !self.correction_options.ionosphere_files.is_empty()
-                || !lowpass.is_finite()
-                || lowpass <= 0.0
-            {
-                return Err(CoreError::InvalidConfig(format!(
-                    "correction_options.split_spectrum_ionosphere needs NISAR input, no \
-                     ionosphere_files (IONEX would subtract the ionosphere twice) and a finite \
-                     positive lowpass_wavelength_m (got {lowpass})"
-                )));
-            }
+        if self.correction_options.split_spectrum_ionosphere
+            && (!self.input_options.input_type.is_nisar()
+                || !self.correction_options.ionosphere_files.is_empty())
+        {
+            return Err(CoreError::InvalidConfig(
+                "correction_options.split_spectrum_ionosphere needs NISAR input and no \
+                 ionosphere_files (IONEX would subtract the ionosphere twice)"
+                    .into(),
+            ));
         }
         if let Some(product) = &self.correction_options.dem_product {
             if self.correction_options.dem_file.is_none()
@@ -2110,95 +1838,12 @@ impl DisplacementWorkflow {
                 )));
             }
         }
-        if self.phase_linking.write_covariance_operator {
-            let source = &self.phase_linking.empirical_source_factor;
-            if source
-                .half_window
-                .y
-                .checked_mul(2)
-                .and_then(|value| value.checked_add(1))
-                .is_none()
-                || source
-                    .half_window
-                    .x
-                    .checked_mul(2)
-                    .and_then(|value| value.checked_add(1))
-                    .is_none()
-            {
-                return Err(CoreError::InvalidConfig(
-                    "phase_linking.empirical_source_factor.half_window support dimensions overflow usize".into(),
-                ));
-            }
-            if !(source.shrinkage_alpha.is_finite()
-                && 0.0 < source.shrinkage_alpha
-                && source.shrinkage_alpha <= 1.0)
-            {
-                return Err(CoreError::InvalidConfig(
-                    "phase_linking.empirical_source_factor.shrinkage_alpha must be finite and in (0, 1]".into(),
-                ));
-            }
-            if !(source.relative_diagonal_floor.is_finite()
-                && 0.0 < source.relative_diagonal_floor
-                && source.relative_diagonal_floor <= 1.0)
-            {
-                return Err(CoreError::InvalidConfig(
-                    "phase_linking.empirical_source_factor.relative_diagonal_floor must be finite and in (0, 1]".into(),
-                ));
-            }
-        }
-        let floor = self.timeseries_options.reference_coherence_floor;
-        if !(floor.is_finite() && (0.0..1.0).contains(&floor)) {
-            return Err(CoreError::InvalidConfig(format!(
-                "timeseries_options.reference_coherence_floor must be in [0, 1), got {floor}"
-            )));
-        }
         if self.timeseries_options.write_posterior_uncertainty
             && self.timeseries_options.method != TimeseriesMethod::L2
         {
             return Err(CoreError::InvalidConfig(
                 "timeseries_options.write_posterior_uncertainty requires timeseries_options.method: l2".into(),
             ));
-        }
-        if self.timeseries_options.temporal_uncertainty.method
-            == TemporalUncertaintyMethod::RemlCovarianceParameterAdjustedScalar
-        {
-            let temporal = &self.timeseries_options.temporal_uncertainty;
-            if temporal.evidence_directory.is_none() {
-                return Err(CoreError::InvalidConfig(
-                    "timeseries_options.temporal_uncertainty.evidence_directory is required for reml_covariance_parameter_adjusted_scalar".into(),
-                ));
-            }
-            if temporal.factor_directory.is_none() {
-                return Err(CoreError::InvalidConfig(
-                    "timeseries_options.temporal_uncertainty.factor_directory is required for reml_covariance_parameter_adjusted_scalar".into(),
-                ));
-            }
-            if self.timeseries_options.method != TimeseriesMethod::L2 {
-                return Err(CoreError::InvalidConfig(
-                    "reml_covariance_parameter_adjusted_scalar temporal uncertainty requires timeseries_options.method: l2".into(),
-                ));
-            }
-            if !self.phase_linking.write_covariance_operator {
-                return Err(CoreError::InvalidConfig(
-                    "reml_covariance_parameter_adjusted_scalar temporal uncertainty requires phase_linking.write_covariance_operator".into(),
-                ));
-            }
-            if self.timeseries_options.velocity_seasonal
-                || !self.timeseries_options.velocity_step_dates.is_empty()
-                || !self.timeseries_options.velocity_relaxation.is_empty()
-            {
-                return Err(CoreError::InvalidConfig(
-                    "reml_covariance_parameter_adjusted_scalar temporal uncertainty supports only the frozen linear temporal model".into(),
-                ));
-            }
-            if temporal.maximum_targets_per_block == 0
-                || temporal.block_id_read_cap_bytes == 0
-                || temporal.factor_block_read_cap_bytes == 0
-            {
-                return Err(CoreError::InvalidConfig(
-                    "temporal uncertainty memory and read caps must be positive".into(),
-                ));
-            }
         }
         require_compatibility_default!(
             self,
@@ -2242,11 +1887,6 @@ impl DisplacementWorkflow {
             unwrap_options
                 .preprocess_options
                 .zero_correlation_where_interpolating
-        );
-        require_compatibility_default!(
-            self,
-            defaults,
-            unwrap_options.snaphu_options.single_tile_reoptimize
         );
         require_compatibility_default!(self, defaults, timeseries_options.run_inversion);
         require_compatibility_default!(self, defaults, timeseries_options.run_velocity);

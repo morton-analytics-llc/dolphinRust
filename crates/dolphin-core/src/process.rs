@@ -18,6 +18,7 @@ use std::process::{Child, Command, Output, Stdio};
 /// Highest descriptor count considered when the soft limit is unbounded or
 /// larger: Linux's default `nr_open` ceiling, and above macOS's default
 /// `kern.maxfilesperproc`.
+#[cfg(not(target_os = "macos"))]
 const DESCRIPTOR_CEILING: libc::c_int = 1 << 20;
 
 /// Make `command`'s child close every descriptor above stdin/stdout/stderr when
@@ -26,6 +27,7 @@ const DESCRIPTOR_CEILING: libc::c_int = 1 << 20;
 /// The descriptors are marked close-on-exec in the child (not closed), so the
 /// standard library's exec-error reporting pipe keeps working. They are released
 /// when the child's exec completes, which can be shortly after `spawn` returns.
+#[cfg(not(target_os = "macos"))]
 fn exclude_inherited_descriptors(command: &mut Command) -> &mut Command {
     use std::os::unix::process::CommandExt;
     let descriptor_limit = open_descriptor_limit();
@@ -46,6 +48,24 @@ fn exclude_inherited_descriptors(command: &mut Command) -> &mut Command {
     }
 }
 
+/// The macOS form marks this process's own descriptors before the spawn. A
+/// `pre_exec` hook would make the standard library `fork`, and PROJ's fork
+/// handler closes its SQLite databases in the child, where macOS's logging
+/// crashes it. Without a hook the child starts through `posix_spawn`, which
+/// runs no fork handlers.
+#[cfg(target_os = "macos")]
+fn exclude_inherited_descriptors(command: &mut Command) -> &mut Command {
+    let open = std::fs::read_dir("/dev/fd").into_iter().flatten().flatten();
+    for descriptor in open.filter_map(|e| e.file_name().to_str()?.parse::<libc::c_int>().ok()) {
+        if descriptor > 2 {
+            // SAFETY: sets a flag on a descriptor number; one that is no longer
+            // open fails with EBADF, which is fine.
+            unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+    command
+}
+
 /// Mark every descriptor from 3 up close-on-exec in one `close_range` call
 /// (Linux 5.11+), so the child (and the HDF5 lock held across its spawn) does
 /// not wait on one `fcntl` per possible descriptor. `false` where the call is
@@ -63,14 +83,14 @@ fn close_range_cloexec() -> bool {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn close_range_cloexec() -> bool {
     false
 }
 
 /// Spawn `command` so its child inherits none of this process's files.
 ///
-/// The child's descriptors above stdin/stdout/stderr are close-on-exec, and the
+/// The descriptors above stdin/stdout/stderr are close-on-exec, and the
 /// spawn holds [`hdf5::sync::sync`], the lock every HDF5 call in this workspace
 /// takes. `spawn` returns once the child has exec'd, so no HDF5 file is closed
 /// and reopened while the child still shares its `flock`.
@@ -78,8 +98,7 @@ fn close_range_cloexec() -> bool {
 /// # Errors
 /// Whatever [`Command::spawn`] returns.
 pub fn spawn_isolated(command: &mut Command) -> std::io::Result<Child> {
-    exclude_inherited_descriptors(command);
-    hdf5::sync::sync(|| command.spawn())
+    hdf5::sync::sync(|| exclude_inherited_descriptors(command).spawn())
 }
 
 /// [`Command::output`] through [`spawn_isolated`]: stdin is null, stdout and
@@ -97,6 +116,7 @@ pub fn output_isolated(command: &mut Command) -> std::io::Result<Output> {
 
 /// One past the highest descriptor number this process can hold, read in the
 /// parent because `getrlimit` is not async-signal-safe.
+#[cfg(not(target_os = "macos"))]
 fn open_descriptor_limit() -> libc::c_int {
     let mut limit = libc::rlimit {
         rlim_cur: 0,

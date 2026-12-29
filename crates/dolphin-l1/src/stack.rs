@@ -7,7 +7,7 @@
 //! layover/shadow) are written once from the first date. Every date is
 //! geocoded independently onto the same grid, as COMPASS does for OPERA
 //! CSLC-S1; precise orbits and the timing corrections coregister the dates
-//! (measured against OPERA on Houston: offsets below 1/16 pixel, per-date
+//! (measured against OPERA for one burst: offsets below 1/16 pixel, per-date
 //! correlation ≥ 0.99999), so no enhanced-spectral-diversity step is applied.
 //!
 //! **Live operation.** CDSE publishes a new IW SLC 2–21 h after acquisition
@@ -22,8 +22,11 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
+use dolphin_core::{Strides, BACKSCATTER_GROUP};
 use dolphin_corrections::ionosphere::IonexMaps;
 
+use crate::backscatter::sentinel1_backscatter;
+use crate::backscatter_h5::write_backscatter;
 use crate::cdse::{BurstId, BurstQuery, BurstRecord, CdseClient};
 use crate::cslc_h5::{write_cslc, write_cslc_polarization, CslcProvenance};
 use crate::dem::{Dem, LonLatBounds};
@@ -68,6 +71,9 @@ pub struct StackRequest {
     /// Add the JPL GIM ionospheric delay to the sampling range (needs the
     /// Earthdata token).
     pub ionosphere: bool,
+    /// Also write the date's terrain-corrected covariance
+    /// ([`crate::backscatter`]), on the output grid decimated by these looks.
+    pub backscatter_looks: Option<Strides>,
 }
 
 /// One date of the stack.
@@ -150,13 +156,6 @@ impl Acquisition {
             self.ionosphere.as_ref(),
         )
     }
-
-    fn remove_raw(&self) -> Result<()> {
-        if let Some(burst_dir) = self.safe.parent().filter(|d| d.is_dir()) {
-            std::fs::remove_dir_all(burst_dir)?;
-        }
-        Ok(())
-    }
 }
 
 /// Process every date of `request`'s burst. Returns one entry per date,
@@ -204,9 +203,15 @@ pub fn process_stack(client: &mut CdseClient, request: &StackRequest) -> Result<
             .join(output_name(request, &acquisition.burst));
         let geocoded = acquisition.geocode(dem, request)?;
         write_date(&path, &geocoded, &acquisition, request)?;
+        let mut channels = vec![acquisition.burst.clone()];
+        let mut raw = Vec::new();
         for polarization in &request.additional_polarizations {
-            write_polarization(client, request, &acquisition, polarization, dem, &path)?;
+            let (burst, safe) =
+                write_polarization(client, request, &acquisition, polarization, dem, &path)?;
+            channels.push(burst);
+            raw.push(safe);
         }
+        write_covariance(request, &channels, &acquisition.orbit, dem, &path)?;
         tracing::info!(file = %path.display(), orbit = %acquisition.orbit.orbit_type, "wrote CSLC");
         outputs.push(StackOutput {
             sensing_start: acquisition.burst.sensing_start,
@@ -215,7 +220,10 @@ pub fn process_stack(client: &mut CdseClient, request: &StackRequest) -> Result<
             gim_product: acquisition.gim_product,
         });
         if !request.keep_raw {
-            acquisition.remove_raw()?;
+            raw.push(acquisition.safe);
+            for safe in &raw {
+                remove_burst(safe)?;
+            }
         }
     }
     Ok(outputs)
@@ -245,7 +253,7 @@ fn current_output(
         .additional_polarizations
         .iter()
         .all(|pol| file.dataset(&format!("data/{pol}")).is_ok());
-    if !complete {
+    if !complete || (request.backscatter_looks.is_some() && !file.link_exists(BACKSCATTER_GROUP)) {
         return Ok(None);
     }
     let orbit_type = file
@@ -275,7 +283,8 @@ fn recorded_gim_product(path: &Path) -> Result<Option<GimProduct>> {
 }
 
 /// Geocode `polarization` of `acquisition`'s burst (same date, orbit, DEM
-/// and ionosphere) and add it to the date's file at `path`.
+/// and ionosphere) and add it to the date's file at `path`. Returns the burst
+/// and its raw folder.
 fn write_polarization(
     client: &mut CdseClient,
     request: &StackRequest,
@@ -283,7 +292,7 @@ fn write_polarization(
     polarization: &str,
     dem: &Dem,
     path: &Path,
-) -> Result<()> {
+) -> Result<(S1Burst, PathBuf)> {
     let time = acquisition.record.azimuth_time;
     let query = BurstQuery {
         burst_id: request.burst_id,
@@ -318,8 +327,31 @@ fn write_polarization(
     )?;
     write_cslc_polarization(path, &geocoded, &burst)?;
     tracing::info!(file = %path.display(), polarization, "added polarisation");
-    if let Some(burst_dir) = safe.parent().filter(|d| d.is_dir() && !request.keep_raw) {
-        std::fs::remove_dir_all(burst_dir)?;
+    Ok((burst, safe))
+}
+
+/// Add the terrain-corrected covariance of the date's `channels` to its file.
+fn write_covariance(
+    request: &StackRequest,
+    channels: &[S1Burst],
+    orbit: &Orbit,
+    dem: &Dem,
+    path: &Path,
+) -> Result<()> {
+    let Some(looks) = request.backscatter_looks else {
+        return Ok(());
+    };
+    let grid = request.grid.decimated(looks);
+    let covariance = sentinel1_backscatter(channels, orbit, dem, &grid)?
+        .ok_or_else(|| L1Error::NotImaged(format!("{} on its grid", request.burst_id.opera())))?;
+    let polarizations: Vec<String> = channels.iter().map(|c| c.polarization.clone()).collect();
+    write_backscatter(path, &covariance, &polarizations, &grid)
+}
+
+/// Remove a downloaded burst's folder.
+fn remove_burst(safe: &Path) -> Result<()> {
+    if let Some(folder) = safe.parent().filter(|d| d.is_dir()) {
+        std::fs::remove_dir_all(folder)?;
     }
     Ok(())
 }

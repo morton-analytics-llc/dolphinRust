@@ -453,36 +453,6 @@ SIGN_REF_PROD_IFG=validation/runs/real_F38502_T144_bowl \
 cargo test -p dolphin-workflows --test sign_convention -- --nocapture
 ```
 
-## Phase-bias / non-closure correction (2026-06-18, v1.4.0 Phase 4)
-
-Michaelides et al. (RSE 2022). **Not in Python dolphin — this leads the oracle**, so there
-is no parity target; validated by an analytic fixture (exact known-answer) plus a measured
-reduction in non-closure. `dolphin-phaselink::phasebias`; opt-in via
-`phase_linking.correct_phase_bias` (**off by default**, so default output is unchanged and the
-oracle/sign contracts are untouched).
-
-Model (first-order). The nearest-neighbour closure of the coherence matrix satisfies
-`Ξ_k = β_k + β_{k+1} = B_{k+2} − B_k`, where `β_n` is the connection-1 fading bias and `B_n` the
-cumulative bias the linked phase carries. A per-pixel **constant bias velocity**
-`β̄ = mean_k(Ξ_k)/2`, cumulative `B_n = n·β̄`, is subtracted from the linked series
-(`θ_n ← θ_n·e^{−j n β̄}`) before the interferogram network. One parameter per pixel — removes
-the systematic part without over-fitting noise. Time-varying bias is a documented future
-refinement.
-
-- **Analytic contract — PASS** (`constant_bias_is_recovered_exactly`, `residual_is_zero_for_constant_bias`):
-  a constant injected bias `c` gives closures `Ξ = 2c`; the estimate is exactly `c`, the
-  corrected series `θ_n = φ_n + n·c` recovers `φ_n` to `< 1e-9`, and the residual closure is `0`.
-- **Measured non-closure reduction — PASS** (`reduces_nonclosure_on_long_noisy_series`): a
-  100-date series whose closures are a constant systematic bias plus deterministic zero-mean
-  noise has its mean non-closure cut **0.800 → 0.095 rad (8.4×)** after the correction.
-- **End-to-end wiring — PASS** (`phase_bias_correction_runs_end_to_end`, snaphu-gated): enabling
-  `correct_phase_bias` runs through unwrap + SBAS and yields a finite displacement of the right
-  shape. Default-off parity is the existing `end_to_end_displacement_matches_oracle` contract.
-
-```sh
-cargo test -p dolphin-phaselink --lib phasebias -- --nocapture   # analytic + reduction
-```
-
 ## Open / pending
 
 - **Real-data velocity absolute scale under strong signal** — RESOLVED (2026-06-17, v1.1.0):
@@ -727,8 +697,6 @@ well clear of the threshold. dolphin wrote identical `shp_counts` for the three 
 half-window border); per-ministack statistics differ on 48 of the 144.
 `tests/shp_wiring_contract.rs` holds the parity test and the driver-wiring tests. The numbers in
 the section above were measured with per-ministack statistics and have not been re-measured.
-The preregistered `glrt_frozen` spatial-covariance cells were generated with per-ministack
-statistics too, so `spatial_covariance_validation.rs` runs them as `glrt_ministack`.
 
 ### Reading the coverage table correctly, and the N_eff correction (2026-08-08, issue #33)
 
@@ -809,7 +777,7 @@ but still under at 68% and 90%, and every bin quantizes at 8.3% on 12 correlated
 is not established and needs issue #35.
 
 It is now wired behind `timeseries_options.correct_velocity_temporal_correlation` (forward
-divergence from dolphin, **off by default**, following the `correct_phase_bias` precedent).
+divergence from dolphin, **off by default**).
 Measured on the MMX1/ICMX frame with the flag on: velocity is bit-identical (max|Δ| = 0, the
 correction touches only σ), and the inflation factor is median **1.0623**, mean 1.1096,
 p90 1.3007, p99 1.5488, max 2.8814. 59.9% of pixels inflate by more than 1%; 38.3% are exactly
@@ -1310,47 +1278,4 @@ The analytic contracts cover closed-form slope SE, scale invariance of relative 
 residual floor, gauge exclusion, exact final-reference abstention, CRLB invariance, cadence and
 missing-date states, negative raw correlation without deflation, bounded re-reference/refit,
 mask propagation, and output metadata. These are implementation contracts, not field
-calibration. dolphinRust #52 owns compressed-reference/cross-date covariance. #53 owns selection
-and preregistered coverage validation of any future temporal-covariance slope estimator.
-
-## Temporal covariance scorer /7 (2026-08-29)
-
-The frozen v5 temporal experiment remains a scientific no-go. Its preregistration, producer and
-scorer source, and no-go summary retain SHA-256 values `bf8a0cc9...`, `6684130b...`, and
-`0c885ac2...`. The v7 scorer uses a separate source identity. The v5 result remains frozen.
-
-`validation/score_temporal_covariance_synthetic_v7.py` provides three explicit modes:
-
-- `oracle_calibration` accepts the throwaway seed domain and produces a hash-bound receipt.
-- `candidate_evaluation` requires a passing calibration receipt, the same policy and producer
-  identities, and a verified disjoint seed-index range.
-- `forensic_v5` requires the frozen run manifest, run commit, and exact 24-cell, two-path,
-  1,050-seed schedule. It retains corrected diagnostic tables with certification and retroactive
-  certification disabled.
-
-`validation/temporal_covariance_scorer_policy_v7.json` is the sole certification-eligible policy.
-Other policies can produce diagnostic pass/fail receipts. They are excluded from calibration and
-candidate certification. The policy names the exact 24 scientific cells (`K=24`). It fixes
-familywise alpha at 0.05 and standardized bias tolerance at 0.05, then finds the minimum count from
-`K * 2 * P(T[n-1] > tolerance * sqrt(n)) <= alpha`. The minimum is 3,796 scored observations per
-cell. The throwaway contract uses exactly 5,000 attempts per cell. A count of 1,050 fails the
-count gate. Passing calibration checks the scorer instrument and oracle family.
-Temporal-estimator validation remains a separate, preregistered `candidate_evaluation` gate.
-
-Coverage, each method's 99 percent emission floor, and the 98 percent pairwise overlap floor use
-integer ratios. Each selected-versus-baseline row enforces both individual emission floors, uses
-its own emitted-seed intersection, and retains paired, selected-only, baseline-only, and neither
-counts.
-Candidate eligibility uses the selected-method cell rows and the baselines named in the policy.
-Other method rows remain diagnostic and are excluded from candidate eligibility.
-
-Every receipt retains compact cell, execution-path, and method rows with attempt and emission
-counts, bias moments, coverage counts, interval widths, interval scores, gate values, and failing
-gate names. It also binds the scorer source, certification-policy hash, source preregistration,
-run manifest, run commit, verified seed-index range, and calibration receipt where required.
-
-Run the deterministic contracts with:
-
-```sh
-python3 -m unittest validation.tests.test_temporal_covariance_scorer_v7
-```
+calibration.

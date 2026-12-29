@@ -66,11 +66,9 @@ fn interpolate(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     }
 }
 
-/// An azimuth-noise block: lines and samples it covers, its LUT along lines.
+/// The azimuth-noise vector: its LUT along lines, counted from the burst start.
 #[derive(Debug, Clone, PartialEq)]
 struct AzimuthBlock {
-    first_sample: f64,
-    last_sample: f64,
     lines: Vec<f64>,
     values: Vec<f64>,
 }
@@ -173,10 +171,15 @@ impl Radiometry {
         }
         let noise_doc = roxmltree::Document::parse(noise)?;
         let mut noise_range = Lut::default();
+        // Line numbers of a burst extracted from its swath start at the burst
+        // in the range vectors but may still start at the swath in the azimuth
+        // vector. Both vectors begin with the swath, which ties them together.
+        let mut swath_start = f64::INFINITY;
         for v in noise_doc
             .descendants()
             .filter(|n| n.has_tag_name("noiseRangeVector") || n.has_tag_name("noiseVector"))
         {
+            swath_start = swath_start.min(numbers(child_text(v, "line")?)?[0]);
             let lut = child_text(v, "noiseRangeLut").or_else(|_| child_text(v, "noiseLut"))?;
             noise_range.vectors.push(Vector {
                 line: line_of(child_text(v, "azimuthTime")?)?,
@@ -188,10 +191,11 @@ impl Radiometry {
             .descendants()
             .filter(|n| n.has_tag_name("noiseAzimuthVector"))
             .map(|v| -> Result<AzimuthBlock> {
+                let mut lines = numbers(child_text(v, "line")?)?;
+                let shift = swath_start - lines[0];
+                lines.iter_mut().for_each(|line| *line += shift);
                 Ok(AzimuthBlock {
-                    first_sample: numbers(child_text(v, "firstRangeSample")?)?[0],
-                    last_sample: numbers(child_text(v, "lastRangeSample")?)?[0],
-                    lines: numbers(child_text(v, "line")?)?,
+                    lines,
                     values: numbers(child_text(v, "noiseAzimuthLut")?)?,
                 })
             })
@@ -225,19 +229,21 @@ impl Radiometry {
         .at(line, sample)
     }
 
-    /// Thermal-noise power (DN²) at a burst line and sample. The azimuth LUT's line
-    /// numbers are the annotation's own; within one burst it is close to flat, so its
-    /// mean over the block covering `sample` is applied.
+    /// Thermal-noise power (DN²) at a burst line and sample (s1-reader
+    /// `BurstNoise.compute_thermal_noise_lut`): the range vector nearest the
+    /// burst start, times the azimuth vector, whose lines count from the
+    /// burst start.
     pub fn noise_power(&self, line: f64, sample: f64) -> f64 {
-        let range = self.noise_range.at(line, sample);
+        let range = self
+            .noise_range
+            .vectors
+            .iter()
+            .min_by(|a, b| a.line.abs().total_cmp(&b.line.abs()))
+            .map_or(f64::NAN, |v| linear(&v.pixels, &v.values, sample));
         let azimuth = self
             .noise_azimuth
-            .iter()
-            .find(|b| sample >= b.first_sample && sample <= b.last_sample)
-            .filter(|b| !b.values.is_empty())
-            .map_or(1.0, |b| {
-                b.values.iter().sum::<f64>() / b.values.len() as f64
-            });
+            .first()
+            .map_or(1.0, |b| linear(&b.lines, &b.values, line));
         range * azimuth
     }
 
@@ -246,6 +252,16 @@ impl Radiometry {
         let a = self.calibration(CalibrationKind::Beta, line, sample);
         self.noise_power(line, sample) / (a * a)
     }
+}
+
+/// Piecewise-linear `y(x)` through `(xs, ys)`, extended past both ends (SciPy
+/// `InterpolatedUnivariateSpline` with `k=1`).
+fn linear(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    if xs.len() < 2 {
+        return ys.first().copied().unwrap_or(f64::NAN);
+    }
+    let i = xs.partition_point(|&v| v <= x).clamp(1, xs.len() - 1);
+    ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / (xs[i] - xs[i - 1])
 }
 
 fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Result<&'a str> {
@@ -300,8 +316,22 @@ mod tests {
     #[test]
     fn noise_is_range_times_azimuth_and_converts_to_beta_nought() {
         let r = radiometry();
-        assert!((r.noise_power(10.0, 50.0) - 1500.0).abs() < 1e-9);
-        let beta = r.noise_beta_nought(10.0, 50.0);
+        assert!((r.noise_power(750.0, 50.0) - 1500.0).abs() < 1e-9);
+        assert!((r.noise_power(0.0, 50.0) - 1350.0).abs() < 1e-9);
+        let beta = r.noise_beta_nought(750.0, 50.0);
         assert!((beta - 1500.0 / (237.0 * 237.0)).abs() < 1e-12);
+    }
+
+    /// A burst that starts 700 lines into its swath reads the azimuth vector
+    /// there, whether or not its line numbers were moved with the burst.
+    #[test]
+    fn azimuth_noise_follows_an_extracted_burst() {
+        let start = parse_utc("2026-08-01T13:00:00.000000").unwrap();
+        let moved = NOISE.replace("<line>0</line>", "<line>-700</line>");
+        let both = moved.replace("<line>0 1500</line>", "<line>-700 800</line>");
+        for noise in [moved, both] {
+            let r = Radiometry::parse(CAL, &noise, start, 0.002).unwrap();
+            assert!((r.noise_power(50.0, 50.0) - 1500.0).abs() < 1e-9);
+        }
     }
 }

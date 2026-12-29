@@ -7,8 +7,13 @@
 //! `validation/issue230_nisar_front_end.py`), never an input.
 #![warn(missing_docs)]
 
+pub mod backscatter;
+pub mod backscatter_h5;
 pub mod cdse;
 mod cf_grid;
+pub mod coregistration;
+pub mod correction_grid;
+pub mod covariance;
 pub mod cslc_h5;
 pub mod dem;
 pub mod earthdata;
@@ -17,15 +22,19 @@ pub mod geocode;
 pub mod geometry;
 pub mod gim;
 pub mod grid;
+pub mod interferogram;
 pub mod interp;
+pub mod layover_shadow;
 pub mod nisar_geocode;
 pub mod nisar_h5;
 pub mod nisar_stack;
 pub mod nisar_tec;
-pub mod offsets;
 pub mod orbit;
+pub mod pair;
+pub mod pixel_offsets;
 pub mod radiometry;
 pub mod rslc;
+pub mod rubbersheet;
 pub mod safe;
 pub mod stack;
 pub mod static_layers;
