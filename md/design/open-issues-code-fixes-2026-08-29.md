@@ -1,5 +1,8 @@
 # Design: open-issue code fixes
 
+> **Historical.** The spatial and temporal covariance validation code this describes has been
+> removed from the repository.
+
 ## Overview
 
 Three independent defects remain on `codex/move-temporal-field-gates-to-eo`. Issue #94 changed a
