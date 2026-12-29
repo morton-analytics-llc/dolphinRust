@@ -26,7 +26,7 @@
 //!   255 are NaN, so the phase-linking path treats them as invalid.
 
 use chrono::{DateTime, Utc};
-use dolphin_corrections::solid_earth_tide::{tide_bodies, tide_displacement_enu_at, BodyPosition};
+use dolphin_corrections::solid_earth_tide::{tide_bodies, tide_displacement_enu_at, TideBodies};
 use ndarray::{Array2, Array3};
 use num_complex::Complex32;
 use rayon::prelude::*;
@@ -35,13 +35,11 @@ use crate::dem::Dem;
 use crate::error::{L1Error, Result};
 use crate::geometry::{dot, enu_basis, geo2rdr, llh_to_ecef, norm, sub};
 use crate::grid::{GeoGrid, Projection};
-use crate::interp::{SincKernel, SINC_BEFORE, SINC_TAPS};
+use crate::interp::{SincKernel, CHIP_HALF, SINC_TAPS};
 use crate::nisar_tec::TecCorrections;
 use crate::orbit::Orbit;
 use crate::rslc::{Rslc, RslcBand};
 
-/// ISCE3 `SINC_HALF`: the chip half-width used for the sub-swath check.
-const CHIP_HALF: i64 = 4;
 /// Mask value where nothing was geocoded.
 pub const MASK_FILL: u8 = 255;
 /// Lines and samples a [`images_grid`] footprint is grown by on each side:
@@ -53,6 +51,126 @@ const FOOTPRINT_PAD: i64 = 16;
 /// and sampled on its own, so memory follows the tile, not the grid (#247).
 const TILE: usize = 1024;
 
+/// Rows and columns the sinc kernel must keep from the edge of a layer
+/// (`interp_margin` of ISCE3's `geocodeInterp`).
+const SINC_MARGIN: f64 = 5.0;
+
+/// Where each output pixel falls in the layers of a multilooked radar grid, for
+/// geocoding interferogram layers as the NISAR workflow does (`geocode_insar.py`,
+/// ISCE3 `Geocode::geocodeInterp`). NaN outside the grid.
+pub struct LayerPositions {
+    rows: Array2<f64>,
+    cols: Array2<f64>,
+}
+
+impl LayerPositions {
+    /// Positions of `grid` in the layers of `band` after `looks`
+    /// (azimuth, range), with the timing corrections of [`geocode_band`].
+    ///
+    /// # Errors
+    /// Projection failures.
+    pub fn new(
+        rslc: &Rslc,
+        band: &RslcBand,
+        looks: (usize, usize),
+        dem: &Dem,
+        grid: &GeoGrid,
+        tec: Option<&TecCorrections>,
+    ) -> Result<Self> {
+        let locator = Locator::new(rslc, band, dem, tec);
+        let projection = Projection::new(grid.epsg)?;
+        let x = grid.x_coordinates();
+        let shape = (grid.rows, grid.cols);
+        let mut out = Self {
+            rows: Array2::from_elem(shape, f64::NAN),
+            cols: Array2::from_elem(shape, f64::NAN),
+        };
+        // The first looked sample sits at the centre of its looks.
+        let looked = |at: f64, looks: usize, size: usize| {
+            let at = (at - 0.5 * (looks - 1) as f64) / looks as f64;
+            (0.0..=(size / looks - 1) as f64)
+                .contains(&at)
+                .then_some(at)
+        };
+        for row in 0..grid.rows {
+            let line = row..row + 1;
+            let located = locate_tile(&locator, &projection, grid, &x, (line, 0..grid.cols))?;
+            for (col, at) in located.iter().enumerate() {
+                let Some(at) = at else { continue };
+                let (Some(r), Some(c)) = (
+                    looked(at.line, looks.0, rslc.lines),
+                    looked(at.sample, looks.1, band.samples),
+                ) else {
+                    continue;
+                };
+                out.rows[(row, col)] = r;
+                out.cols[(row, col)] = c;
+            }
+        }
+        Ok(out)
+    }
+
+    fn sample<T: Copy + Send + Sync>(
+        &self,
+        fill: T,
+        value: impl Fn(f64, f64) -> Option<T> + Sync + Send,
+    ) -> Array2<T> {
+        let mut out = Array2::from_elem(self.rows.dim(), fill);
+        ndarray::Zip::from(&mut out)
+            .and(&self.rows)
+            .and(&self.cols)
+            .par_for_each(|out, &row, &col| {
+                if !row.is_nan() {
+                    *out = value(row, col).unwrap_or(fill);
+                }
+            });
+        out
+    }
+
+    /// Bilinear, for coherence, unwrapped phase and offsets.
+    pub fn bilinear(&self, layer: &Array2<f32>) -> Array2<f32> {
+        self.sample(f32::NAN, |row, col| {
+            let (r0, c0) = (row.floor() as usize, col.floor() as usize);
+            let (r1, c1) = (row.ceil() as usize, col.ceil() as usize);
+            // A corner with no weight is not read, so it cannot spread its NaN.
+            let across = |r: usize| {
+                let w = (col - c0 as f64) as f32;
+                if c0 == c1 {
+                    layer[(r, c0)]
+                } else {
+                    layer[(r, c0)] * (1.0 - w) + layer[(r, c1)] * w
+                }
+            };
+            let w = (row - r0 as f64) as f32;
+            Some(if r0 == r1 {
+                across(r0)
+            } else {
+                across(r0) * (1.0 - w) + across(r1) * w
+            })
+        })
+    }
+
+    /// Nearest neighbour, for component labels and masks.
+    pub fn nearest<T: Copy + Send + Sync>(&self, layer: &Array2<T>, fill: T) -> Array2<T> {
+        self.sample(fill, |row, col| {
+            Some(layer[(row.round() as usize, col.round() as usize)])
+        })
+    }
+
+    /// Sinc, for the wrapped interferogram.
+    pub fn sinc(&self, layer: &Array2<Complex32>) -> Array2<Complex32> {
+        let kernel = SincKernel::new();
+        let (rows, cols) = layer.dim();
+        let within =
+            |at: f64, size: usize| (SINC_MARGIN..=size as f64 - 1.0 - SINC_MARGIN).contains(&at);
+        self.sample(Complex32::new(f32::NAN, f32::NAN), |row, col| {
+            (within(row, rows) && within(col, cols))
+                .then(|| kernel.interpolate(layer.view(), row, col, 0.0))
+                .flatten()
+        })
+    }
+}
+
 /// One band geocoded onto a grid.
 pub struct GeocodedBand {
     /// The grid.
@@ -63,16 +181,6 @@ pub struct GeocodedBand {
     pub mask: Array2<u8>,
     /// RSLC window read, `[row0, col0, rows, cols]`.
     pub radar_window: [usize; 4],
-}
-
-/// A residual offset added to every pixel's sampling position, from
-/// data-driven coregistration ([`crate::offsets`]); zero for geometry alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct RadarOffset {
-    /// Azimuth time (s).
-    pub azimuth_time: f64,
-    /// Slant range (m).
-    pub slant_range: f64,
 }
 
 /// Where one output pixel samples the RSLC.
@@ -91,9 +199,8 @@ struct Locator<'a> {
     band: &'a RslcBand,
     dem: &'a Dem,
     tec: Option<&'a TecCorrections>,
-    tide: [(BodyPosition, f64); 2],
+    tide: TideBodies,
     t_mid: f64,
-    offset: RadarOffset,
 }
 
 impl<'a> Locator<'a> {
@@ -102,7 +209,6 @@ impl<'a> Locator<'a> {
         band: &'a RslcBand,
         dem: &'a Dem,
         tec: Option<&'a TecCorrections>,
-        offset: RadarOffset,
     ) -> Self {
         let mid: DateTime<Utc> = rslc.datetime(rslc.line_time(0.5 * rslc.lines as f64));
         Self {
@@ -112,19 +218,17 @@ impl<'a> Locator<'a> {
             tec,
             tide: tide_bodies(mid.naive_utc()),
             t_mid: rslc.orbit.seconds(mid),
-            offset,
         }
     }
 
-    fn locate(&self, lon: f64, lat: f64) -> Option<Located> {
-        let at = self.locate_unbounded(lon, lat)?;
-        let inside = (0.0..=(self.rslc.lines - 1) as f64).contains(&at.line)
-            && (0.0..=(self.band.samples - 1) as f64).contains(&at.sample);
-        inside.then_some(at)
+    /// Whether a position lies in the swath.
+    fn inside(&self, at: &Located) -> bool {
+        (0.0..=(self.rslc.lines - 1) as f64).contains(&at.line)
+            && (0.0..=(self.band.samples - 1) as f64).contains(&at.sample)
     }
 
-    /// [`Self::locate`] without the swath bounds check.
-    fn locate_unbounded(&self, lon: f64, lat: f64) -> Option<Located> {
+    /// Where the pixel falls, inside the swath or not.
+    fn locate(&self, lon: f64, lat: f64) -> Option<Located> {
         let height = self.dem.height(lon, lat).ok().filter(|h| h.is_finite())?;
         let (la, lo) = (lat.to_radians(), lon.to_radians());
         let target = llh_to_ecef(la, lo, height);
@@ -144,11 +248,10 @@ impl<'a> Locator<'a> {
             }
             None => (0.0, 0.0),
         };
-        let time = radar.azimuth_time + azimuth_shift + self.offset.azimuth_time;
+        let time = radar.azimuth_time + azimuth_shift;
         Some(Located {
             line: (time - self.rslc.first_line_time) / self.rslc.line_spacing,
-            sample: (range + range_shift + tide_range + self.offset.slant_range
-                - self.band.starting_range)
+            sample: (range + range_shift + tide_range - self.band.starting_range)
                 / self.band.range_spacing,
             geometric_range: range,
         })
@@ -158,8 +261,9 @@ impl<'a> Locator<'a> {
     fn mask(&self, at: &Located) -> u8 {
         let (line, sample) = (at.line.floor() as i64, at.sample.floor() as i64);
         let centre = self.band.subswath(line, sample);
-        let corners_valid = [-CHIP_HALF, CHIP_HALF].iter().all(|&dl| {
-            [-CHIP_HALF, CHIP_HALF]
+        let half = CHIP_HALF as i64;
+        let corners_valid = [-half, half].iter().all(|&dl| {
+            [-half, half]
                 .iter()
                 .all(|&ds| self.band.subswath(line + dl, sample + ds) != 0)
         });
@@ -201,44 +305,13 @@ fn radar_window(extent: [f64; 4], rslc: &Rslc, band: &RslcBand) -> Option<[usize
     Some([row0, col0, rows, cols])
 }
 
-/// Demodulate, interpolate and remodulate one pixel from `data` (the RSLC
-/// window starting at `row0`, `col0`).
-fn sample_pixel(
-    data: &Array2<Complex32>,
-    (row0, col0): (usize, usize),
-    at: &Located,
-    doppler_step: f64,
-    kernel: &SincKernel,
-) -> Option<Complex32> {
-    let row = at.line - row0 as f64;
-    let col = at.sample - col0 as f64;
-    let (r_int, c_int) = (row.floor(), col.floor());
-    let (rows, cols) = data.dim();
-    let half = SINC_BEFORE as f64;
-    if r_int < half
-        || c_int < half
-        || r_int + (SINC_TAPS - SINC_BEFORE) as f64 > rows as f64
-        || c_int + (SINC_TAPS - SINC_BEFORE) as f64 > cols as f64
-    {
-        return None;
-    }
-    let (r0, c0) = (r_int as usize - SINC_BEFORE, c_int as usize - SINC_BEFORE);
-    let chip: [[Complex32; SINC_TAPS]; SINC_TAPS] = std::array::from_fn(|i| {
-        let demod = Complex32::from_polar(1.0, (-doppler_step * (i as f64 - half)) as f32);
-        std::array::from_fn(|j| data[[r0 + i, c0 + j]] * demod)
-    });
-    let (fr, fc) = (row - r_int, col - c_int);
-    let value = kernel.interpolate_chip(&chip, fr, fc);
-    Some(value * Complex32::from_polar(1.0, (doppler_step * fr) as f32))
-}
-
 fn wrap(phase: f64) -> f32 {
     (phase
         - std::f64::consts::TAU * ((phase + std::f64::consts::PI) / std::f64::consts::TAU).floor())
         as f32
 }
 
-/// Locate the pixels of `grid` in `rows` × `cols`, row-major.
+/// Locate the pixels of `grid` in `rows` × `cols`, row-major, in the swath or not.
 fn locate_tile(
     locator: &Locator,
     projection: &Projection,
@@ -265,8 +338,7 @@ fn locate_tile(
 }
 
 /// Geocode `polarizations` of `band` onto `grid`. `tec` is the date's
-/// ionospheric correction (`None` leaves it out of the sampling); `offset`
-/// is added to every sampling position (zero leaves the geometry as is).
+/// ionospheric correction (`None` leaves it out of the sampling).
 ///
 /// The grid is processed in [`TILE`] × [`TILE`] tiles: each tile's pixels
 /// are located, its own RSLC window (the tile's chips plus the sinc pad) is
@@ -283,9 +355,8 @@ pub fn geocode_band(
     dem: &Dem,
     grid: &GeoGrid,
     tec: Option<&TecCorrections>,
-    offset: RadarOffset,
 ) -> Result<GeocodedBand> {
-    let locator = Locator::new(rslc, band, dem, tec, offset);
+    let locator = Locator::new(rslc, band, dem, tec);
     let projection = Projection::new(grid.epsg)?;
     let x = grid.x_coordinates();
     let kernel = SincKernel::new();
@@ -303,7 +374,10 @@ pub fn geocode_band(
             );
             let tile = ndarray::s![rows.clone(), cols.clone()];
             let tile_shape = (rows.len(), cols.len());
-            let located = locate_tile(&locator, &projection, grid, &x, (rows, cols))?;
+            let located: Vec<_> = locate_tile(&locator, &projection, grid, &x, (rows, cols))?
+                .into_iter()
+                .map(|at| at.filter(|at| locator.inside(at)))
+                .collect();
             let tile_extent = grow_extent(EMPTY_EXTENT, &located);
             extent = grow_extent(extent, &located);
             let Some([row0, col0, win_rows, win_cols]) = radar_window(tile_extent, rslc, band)
@@ -330,7 +404,12 @@ pub fn geocode_band(
                         let step = std::f64::consts::TAU
                             * band.doppler.eval(time, range)
                             * rslc.line_spacing;
-                        let value = sample_pixel(&data, (row0, col0), at, step, &kernel)?;
+                        let value = kernel.interpolate(
+                            data.view(),
+                            at.line - row0 as f64,
+                            at.sample - col0 as f64,
+                            step,
+                        )?;
                         Some(value * Complex32::from_polar(1.0, wrap(k * at.geometric_range)))
                     })
                     .map(|v| v.unwrap_or(nan))
@@ -382,7 +461,7 @@ pub fn images_grid(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> R
 /// # Errors
 /// Projection failures.
 pub fn imaged_cells(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> Result<Vec<bool>> {
-    let locator = Locator::new(rslc, band, dem, None, RadarOffset::default());
+    let locator = Locator::new(rslc, band, dem, None);
     let (node_rows, node_cols) = (grid.rows + 1, grid.cols + 1);
     let mut lon = Vec::with_capacity(node_rows * node_cols);
     let mut lat = Vec::with_capacity(node_rows * node_cols);
@@ -396,11 +475,7 @@ pub fn imaged_cells(rslc: &Rslc, band: &RslcBand, dem: &Dem, grid: &GeoGrid) -> 
     let corners: Vec<Option<(f64, f64)>> = lon
         .par_iter()
         .zip(lat.par_iter())
-        .map(|(&lo, &la)| {
-            locator
-                .locate_unbounded(lo, la)
-                .map(|at| (at.line, at.sample))
-        })
+        .map(|(&lo, &la)| locator.locate(lo, la).map(|at| (at.line, at.sample)))
         .collect();
     Ok((0..grid.rows * grid.cols)
         .into_par_iter()
@@ -446,39 +521,6 @@ fn cell_imaged(
                 (extent[3].ceil() as i64).saturating_add(FOOTPRINT_PAD),
             ),
         )
-}
-
-/// The sampling Jacobian at pixel `(row, col)` of `grid`: azimuth time (s)
-/// and slant range (m) per grid row (`[0]`) and per grid column (`[1]`),
-/// `[[∂t/∂row, ∂t/∂col], [∂R/∂row, ∂R/∂col]]`, by one-pixel finite
-/// differences of the sampling position. `None` where the geometry does not
-/// solve.
-///
-/// # Errors
-/// Projection failures.
-pub fn sampling_jacobian(
-    rslc: &Rslc,
-    band: &RslcBand,
-    dem: &Dem,
-    grid: &GeoGrid,
-    tec: Option<&TecCorrections>,
-    (row, col): (usize, usize),
-) -> Result<Option<[[f64; 2]; 2]>> {
-    let locator = Locator::new(rslc, band, dem, tec, RadarOffset::default());
-    let (r, c) = (row as f64, col as f64);
-    let mut x: Vec<f64> = [c, c, c + 1.0].map(|c| grid.x0 + c * grid.dx).to_vec();
-    let mut y: Vec<f64> = [r, r + 1.0, r].map(|r| grid.y0 + r * grid.dy).to_vec();
-    Projection::new(grid.epsg)?.to_lonlat(&mut x, &mut y)?;
-    let located: Option<Vec<Located>> = x
-        .iter()
-        .zip(&y)
-        .map(|(&lo, &la)| locator.locate_unbounded(lo, la))
-        .collect();
-    Ok(located.map(|at| {
-        let time = |k: usize| (at[k].line - at[0].line) * rslc.line_spacing;
-        let range = |k: usize| (at[k].sample - at[0].sample) * band.range_spacing;
-        [[time(1), time(2)], [range(1), range(2)]]
-    }))
 }
 
 /// Cube node spacing (m).

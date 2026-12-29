@@ -79,15 +79,13 @@ pub struct NativeUnwrapBackend(pub NativeConfig);
 /// like [`NativeUnwrapBackend`].
 pub struct WhirlwindBackend(pub WhirlwindConfig);
 
-/// Pre-unwrap interpolation of low-quality wrapped phase, as dolphin v0.35.0's
+/// Pre-unwrap interpolation of low-quality wrapped phase, as dolphin's
 /// `unwrap/_unwrap.py` runs it when `unwrap_options.run_interpolation` is set.
 pub(crate) struct InterpolationPlan<'a> {
-    /// Phase similarity deciding the coherent-pixel mask. `None` falls back to
-    /// each interferogram's own correlation — dolphin's similarity test
-    /// *replaces* the correlation test rather than combining with it.
-    pub similarity: Option<ArrayView2<'a, f64>>,
-    /// Pixels below this (similarity, else correlation) are interpolated.
-    pub cutoff: f64,
+    /// Phase similarity and the value below which a pixel is interpolated.
+    pub similarity: Option<(ArrayView2<'a, f64>, f64)>,
+    /// Correlation of the interferogram below which a pixel is interpolated.
+    pub correlation_cutoff: f64,
     /// Neighbour search radius in pixels.
     pub max_radius: usize,
 }
@@ -169,12 +167,14 @@ fn unwrap_interpolated(
     scratch: &Path,
 ) -> Result<(UnwrapLayer, Option<Array2<bool>>)> {
     // dolphin compares the float32 rasters against the cutoff in float32.
-    let cutoff = plan.cutoff as f32;
-    let weights = match plan.similarity {
-        Some(similarity) => similarity.mapv(|value| value as f32 >= cutoff),
-        None => correlation.mapv(|value| value >= cutoff),
+    let cutoff = plan.correlation_cutoff as f32;
+    let mut coherent = correlation.mapv(|value| value >= cutoff);
+    if let Some((similarity, threshold)) = plan.similarity {
+        coherent.zip_mut_with(&similarity, |coherent, &value| {
+            *coherent &= value as f32 >= threshold as f32;
+        });
     }
-    .mapv(|coherent| f32::from(u8::from(coherent)));
+    let weights = coherent.mapv(|coherent| f32::from(u8::from(coherent)));
     let interpolated = interpolate(
         ifg,
         weights.view(),
@@ -236,39 +236,37 @@ fn transfer_ambiguities(ifg: ArrayView2<Cf32>, estimate: ArrayView2<f64>) -> Arr
         })
 }
 
-/// Upstream workflow phase correlation: Gaussian sigma 11/3, truncated at four
-/// sigma, with nearest boundary extension. Missing samples have zero weight;
-/// correlation never supplies structural support.
+/// dolphin `interferogram.py:estimate_correlation_from_phase` with its 11 x 11
+/// window: the Gaussian mean of the unit phasors, sigma 11/3 truncated at four
+/// sigma, nearest boundary extension. A nodata sample enters its neighbours'
+/// windows with zero phase, as dolphin's does, and has zero correlation itself.
 fn interferogram_correlation(ifg: ArrayView2<Cf32>, support: ArrayView2<bool>) -> Array2<f32> {
     assert_eq!(ifg.dim(), support.dim());
-    let mut real = Array2::zeros(ifg.dim());
-    let mut imaginary = Array2::zeros(ifg.dim());
-    let mut weights = Array2::zeros(ifg.dim());
-    for (point, &value) in ifg.indexed_iter() {
-        let value = Cf64::new(f64::from(value.re), f64::from(value.im));
-        if support[point] && value.re.is_finite() && value.im.is_finite() && value.norm_sqr() > 0.0
-        {
-            let unit = value / value.norm();
-            real[point] = unit.re;
-            imaginary[point] = unit.im;
-            weights[point] = 1.0;
-        }
-    }
+    let valid = ndarray::Zip::from(&ifg)
+        .and(&support)
+        .map_collect(|value, &supported| supported && value.is_finite() && value.norm_sqr() > 0.0);
+    let phase = ndarray::Zip::from(&ifg)
+        .and(&valid)
+        .map_collect(|value, &valid| {
+            if valid {
+                f64::from(value.im.atan2(value.re))
+            } else {
+                0.0
+            }
+        });
     let sigma = 11.0 / 3.0;
     let mut kernel: Vec<f64> = (-15..=15)
         .map(|offset| (-f64::from(offset * offset) / (2.0 * sigma * sigma)).exp())
         .collect();
     let total: f64 = kernel.iter().sum();
     kernel.iter_mut().for_each(|weight| *weight /= total);
-    let filtered_real = gaussian_nearest(real.view(), &kernel);
-    let filtered_imaginary = gaussian_nearest(imaginary.view(), &kernel);
-    let filtered_weights = gaussian_nearest(weights.view(), &kernel);
+    let real = gaussian_nearest(phase.mapv(f64::cos).view(), &kernel);
+    let imaginary = gaussian_nearest(phase.mapv(f64::sin).view(), &kernel);
     Array2::from_shape_fn(ifg.dim(), |point| {
-        if weights[point] == 0.0 || filtered_weights[point] == 0.0 {
-            0.0
+        if valid[point] {
+            real[point].hypot(imaginary[point]).clamp(0.0, 1.0) as f32
         } else {
-            (filtered_real[point].hypot(filtered_imaginary[point]) / filtered_weights[point])
-                .clamp(0.0, 1.0) as f32
+            0.0
         }
     })
 }
@@ -529,26 +527,17 @@ mod tests {
         }
     }
 
+    /// Nodata has no correlation of its own but counts as zero phase next door, as
+    /// in dolphin (`np.angle(0) == 0`, never excluded).
     #[test]
-    fn missing_phase_never_contributes_a_unit_phasor() {
-        let mut ifg = Array2::from_elem((9, 11), Cf32::new(0.0, 2.0));
-        let mut support = Array2::from_elem(ifg.dim(), true);
-        ifg[(4, 4)] = Cf32::new(f32::NAN, f32::NAN);
-        ifg[(4, 5)] = Cf32::new(0.0, 0.0);
-        ifg[(4, 6)] = Cf32::new(1.0, 0.0);
-        support[(4, 6)] = false;
+    fn nodata_enters_its_neighbours_windows_with_zero_phase() {
+        let mut ifg = Array2::from_elem((40, 11), Cf32::new(0.0, 2.0));
+        ifg[(4, 4)] = Cf32::new(0.0, 0.0);
+        let support = Array2::from_elem(ifg.dim(), true);
         let actual = interferogram_correlation(ifg.view(), support.view());
-        for (point, &value) in actual.indexed_iter() {
-            if point.0 == 4 && (4..=6).contains(&point.1) {
-                assert_eq!(value, 0.0);
-            } else {
-                assert!((value - 1.0).abs() < 1e-6);
-            }
-        }
-        support.fill(false);
-        assert!(interferogram_correlation(ifg.view(), support.view())
-            .iter()
-            .all(|&value| value == 0.0));
+        assert_eq!(actual[(4, 4)], 0.0);
+        assert!(actual[(4, 5)] < 1.0 - 1e-3);
+        assert!((actual[(30, 5)] - 1.0).abs() < 1e-6);
     }
 
     /// Returns each received ifg's wrapped phase plus one cycle, and records the
@@ -597,7 +586,7 @@ mod tests {
         let scratch = std::env::temp_dir().join(format!(
             "dolphin_interpolation_probe_{}_{}",
             std::process::id(),
-            interpolation.map_or(0.0, |plan| plan.cutoff)
+            interpolation.map_or(0.0, |plan| plan.correlation_cutoff)
         ));
         let support = Array2::from_elem((9, 9), true);
         let output = unwrap_phase_correlated_network(
@@ -621,8 +610,8 @@ mod tests {
     fn interpolation_feeds_unwrapper_and_transfers_ambiguities_to_original_phase() {
         let (pl, similarity) = probe_scene();
         let plan = InterpolationPlan {
-            similarity: Some(similarity.view()),
-            cutoff: 0.3,
+            similarity: Some((similarity.view(), 0.3)),
+            correlation_cutoff: 0.001,
             max_radius: 51,
         };
         let (output, seen) = run_probe(&pl, Some(&plan));
@@ -649,8 +638,8 @@ mod tests {
         assert!(off.interpolated_count.is_none());
         assert!((seen_off[0] - (0.9 + 2.0)).abs() < 1e-6);
         let plan = InterpolationPlan {
-            similarity: Some(similarity.view()),
-            cutoff: 0.0,
+            similarity: Some((similarity.view(), 0.0)),
+            correlation_cutoff: 0.0,
             max_radius: 51,
         };
         let (noop, _) = run_probe(&pl, Some(&plan));

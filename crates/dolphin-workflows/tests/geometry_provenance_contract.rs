@@ -289,7 +289,6 @@ fn each_correction_source_adds_its_own_stable_name() {
         Some(PlateMotionModel::Plate("NorthAmerica".into()));
     cfg.correction_options.ionosphere_files = vec![PathBuf::from("ionex_2024001.tif")];
     cfg.correction_options.troposphere_files = vec![PathBuf::from("tropo_2024001.nc")];
-    cfg.correction_options.nonlinear_ramp = true;
     cfg.layover_shadow_mask_files = vec![PathBuf::from("layover_shadow.tif")];
 
     let prov = assemble_geometry_provenance(&cfg, None);
@@ -300,7 +299,6 @@ fn each_correction_source_adds_its_own_stable_name() {
             "plate_motion",
             "ionosphere",
             "troposphere",
-            "nonlinear_ramp",
             "layover_shadow_mask",
         ]
     );

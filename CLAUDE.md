@@ -1,11 +1,12 @@
 # dolphinRust — project guide for Claude Code
 
-Ground-up Rust **rebuild** of the OPERA InSAR / DISP-S1 displacement pipeline, for
-performance. This is **not a port**: the Python `dolphin` library is the algorithm
-reference (the scientific spec), not a line-by-line target. We choose the data layouts,
-solvers, and parallelism that are fastest in Rust, and validate that results are
-*scientifically correct* — against analytic fixtures and dolphin as a reference oracle, to
-physically-meaningful tolerances, not bit-exactness. **v1.0.0 (2026-06-16) was the first
+The NASA/JPL InSAR processing for Sentinel-1 and NISAR, in Rust. This is a **port**:
+COMPASS and OPERA RTC-S1 for the Sentinel-1 front end, ISCE3 and `nisar.workflows` for
+NISAR, dolphin under DISP-S1 and DISP-NI for displacement. Their algorithms, settings and
+order of steps are the target; data layouts and parallelism are ours. Every stage is
+compared with theirs on the same input (`validation/nasa/README.md` has the versions and
+the numbers). A mismatch is fixed by matching their code, never with a branch for one scene
+or a looser tolerance. Bit-identical floats are not the goal. **v1.0.0 (2026-06-16) was the first
 complete build** — end-to-end displacement from a real CSLC burst stack; see CHANGELOG.md
 for releases since.
 

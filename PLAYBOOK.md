@@ -1,15 +1,12 @@
 # dolphinRust Implementation Playbook
 
-Phased plan for a ground-up Rust **rebuild** of the DISP-S1 wrapped-phase → displacement
-pipeline, optimized for performance. This is **not a port**:
-[dolphin](https://github.com/isce-framework/dolphin) is the algorithm reference (the
-scientific spec), and we are free to choose the fastest correct Rust realization of each
-algorithm. The goal is **scientific correctness**, validated at each phase against analytic
-fixtures and dolphin outputs used as a reference oracle.
+The phased plan the wrapped-phase → displacement engine was first built from. The engine is
+now a **port** of the NASA/JPL processors, held to them stage by stage: the reference
+versions and results are in `validation/nasa/README.md`, and that file wins where this one
+differs.
 
-**Pinned dolphin reference: `v0.35.0`** (commit `e567e554300f9bb2c6c4c49358d41876ce81e5a7`,
-`isce-framework/dolphin`). All oracle data is generated from this version so validation is
-reproducible. (Phase 0 types/config were initially mirrored from `main`; reconcile any
+**The kernel fixtures below come from dolphin `v0.35.0`** (commit
+`e567e554300f9bb2c6c4c49358d41876ce81e5a7`, `isce-framework/dolphin`). (Phase 0 types/config were initially mirrored from `main`; reconcile any
 default drift against v0.35.0 if a Phase-0 contract ever depends on it.)
 
 ---
@@ -73,9 +70,9 @@ Run `command -v gdal-config h5cc || echo missing` at the top of Phase 8 to fail 
 
 ## Correctness & validation strategy
 
-Since this is a rebuild, not a port, validation proves the Rust kernels are *scientifically
-correct* — it does not chase bit-exactness with the Python. Two complementary checks per
-numerical phase, contract test written FIRST (red):
+Validation holds the kernels to the reference code within its own tolerances; it does not
+chase bit-exactness with the Python. Two complementary checks per numerical phase, contract
+test written FIRST (red):
 
 1. **Analytic fixtures (primary).** A synthetic input with a known closed-form answer
    (e.g. a coherence matrix whose dominant eigenvector is known by construction; a PS-like

@@ -134,6 +134,7 @@ fn report_single_vs_tiled_deviation() {
         init: InitMethod::Mcf,
         ntiles: (1, 1),
         tile_overlap: (0, 0),
+        single_tile_reoptimize: false,
         nproc: 1,
         snaphu_path: "snaphu".to_string(),
         ncorrlooks: None,

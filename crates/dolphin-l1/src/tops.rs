@@ -18,18 +18,10 @@
 //! - static troposphere: 2.3 m zenith delay, scale height 6 km, mapped by
 //!   `1/cos(incidence)`.
 //!
-//! Each correction is measured minus geometric and is added to the
-//! zero-Doppler time or slant range before the SLC is sampled, in the sign of
-//! ESA's ETAD layers (ETAD-DLR-PS-0002 §7.1: delays are subtracted from the
-//! annotated times): `azimuth = fm − bistatic`, `range = −doppler + tropo`.
-//! A Doppler-shifted chirp compresses at an earlier range time, and a target
-//! focused with the annotated `k_a` lands `f_dc (1/k_true − 1/k_a)` late.
-//! (COMPASS's `rg_lut = doppler + tropo` and `az_lut = −(bistatic + fm)`
-//! carry the opposite sign for the Doppler and FM-rate terms; burst-overlap
-//! targets, seen twice with opposite Doppler, agree only with ETAD's.)
-//! Ionosphere and solid-earth tides are date-varying phase screens handled by
-//! `dolphin-corrections` downstream, so they are not applied here.
+//! [`crate::correction_grid`] adds them up, with the solid earth tide and the
+//! ionosphere, and applies them.
 
+use crate::correction_grid::{axes, AZIMUTH_STEP};
 use crate::error::{L1Error, Result};
 use crate::geometry::{dot, norm, sub};
 use crate::orbit::{Orbit, PlatformState, Vec3};
@@ -47,6 +39,7 @@ pub struct TopsCarrier {
     azimuth_time_interval: f64,
     centre_line: f64,
     starting_range: f64,
+    range_spacing: f64,
     eta_ref_origin: f64,
     doppler: RangePolynomial,
     fm_rate: RangePolynomial,
@@ -66,6 +59,7 @@ impl TopsCarrier {
             azimuth_time_interval: burst.azimuth_time_interval,
             centre_line: (burst.lines / 2) as f64,
             starting_range: r0,
+            range_spacing: burst.range_pixel_spacing(),
             eta_ref_origin: doppler.eval_range(r0) / fm_rate.eval_range(r0),
             doppler,
             fm_rate,
@@ -92,6 +86,13 @@ impl TopsCarrier {
         std::f64::consts::PI * kt * d * d
     }
 
+    /// The carrier phase COMPASS takes off and restores: s1-reader's
+    /// `get_az_carrier_poly` places the phase of line `i`, sample `j` at line
+    /// `i + 1`, sample `j + 1`.
+    pub fn compass_phase(&self, line: f64, range: f64) -> f64 {
+        self.phase(line - 1.0, range - self.range_spacing)
+    }
+
     /// Steering Doppler (Hz) at fractional `line` and slant range `range`.
     pub fn steering_doppler(&self, line: f64, range: f64) -> f64 {
         let (kt, eta_ref) = self.range_terms(range);
@@ -108,14 +109,11 @@ impl TopsCarrier {
         self.starting_range
     }
 
-    /// Baseband phase (rad) at fractional `line` and slant range `range`:
-    /// `2π f_dc(R) η`. The deramped burst is centred on the geometric
-    /// Doppler centroid `f_dc`; removing it before the sinc interpolation and
-    /// restoring it after (ISCE3 `geocode::baseband`) keeps the spectrum in
-    /// the kernel's passband. With `|f_dc|` of 60+ Hz, skipping this costs
-    /// ~1 % amplitude and 0.999 correlation against OPERA.
-    pub fn baseband_phase(&self, line: f64, range: f64) -> f64 {
-        std::f64::consts::TAU * self.doppler.eval_range(range) * self.eta(line)
+    /// Geometric Doppler centroid (Hz) at slant range `range`: what the
+    /// deramped burst is centred on, taken off each chip before the sinc
+    /// (ISCE3 `geocodeSlc`'s `nativeDoppler`).
+    pub fn centroid(&self, range: f64) -> f64 {
+        self.doppler.eval_range(range)
     }
 }
 
@@ -146,17 +144,28 @@ impl PolynomialTrack {
         })
     }
 
-    /// Evaluate at azimuth time `t` and two-way range time `tau`: τ₀ is held
-    /// at the end values outside the span; coefficients extrapolate linearly.
-    fn eval(&self, t: f64, tau: f64) -> f64 {
+    /// Estimate before azimuth time `t` and the fraction of the way to the next.
+    fn bracket(&self, t: f64) -> (usize, f64) {
         let last = self.times.len() - 1;
         let i = self.times.partition_point(|&x| x <= t).clamp(1, last) - 1;
-        let w = (t - self.times[i]) / (self.times[i + 1] - self.times[i]);
-        let t0 = self.t0[i] + w.clamp(0.0, 1.0) * (self.t0[i + 1] - self.t0[i]);
+        (i, (t - self.times[i]) / (self.times[i + 1] - self.times[i]))
+    }
+
+    /// Reference two-way range time τ₀ at `t`, held at the end values outside
+    /// the span.
+    fn t0(&self, t: f64) -> f64 {
+        let (i, w) = self.bracket(t);
+        self.t0[i] + w.clamp(0.0, 1.0) * (self.t0[i + 1] - self.t0[i])
+    }
+
+    /// Evaluate at azimuth time `t` and two-way range time `tau`; the
+    /// coefficients extrapolate linearly.
+    fn eval(&self, t: f64, tau: f64) -> f64 {
+        let (i, w) = self.bracket(t);
         let c: [f64; 3] = std::array::from_fn(|k| {
             self.coefficients[i][k] + w * (self.coefficients[i + 1][k] - self.coefficients[i][k])
         });
-        let x = tau - t0;
+        let x = tau - self.t0(t);
         c[0] + x * (c[1] + x * c[2])
     }
 }
@@ -177,15 +186,6 @@ pub struct TimingCorrections {
     burst_mid_doppler_over_fm: f64,
 }
 
-/// Azimuth and range corrections at one target.
-#[derive(Debug, Clone, Copy)]
-pub struct Correction {
-    /// Added to the zero-Doppler azimuth time (s).
-    pub azimuth_time: f64,
-    /// Added to the geometric slant range (m).
-    pub slant_range: f64,
-}
-
 impl TimingCorrections {
     /// Corrections for `burst` on `orbit`.
     pub fn new(burst: &S1Burst, orbit: &Orbit) -> Result<Self> {
@@ -193,11 +193,13 @@ impl TimingCorrections {
         let fm_track = PolynomialTrack::new(burst.spanning(&burst.azimuth_fm_rates), orbit)?;
         let dc_track = PolynomialTrack::new(burst.spanning(&burst.doppler_centroids), orbit)?;
         let first_line_time = orbit.seconds(burst.sensing_start);
-        let burst_mid_time =
-            first_line_time + 0.5 * (burst.lines - 1) as f64 * burst.azimuth_time_interval;
-        let mid_tau = 2.0
-            * (burst.starting_range() + 0.5 * burst.samples as f64 * burst.range_pixel_spacing())
-            / SPEED_OF_LIGHT;
+        // s1-reader takes the burst middle from the grid the correction is
+        // evaluated on, and range times from the FM-rate reference time.
+        let (times, ranges) = axes(burst, orbit, AZIMUTH_STEP);
+        let burst_mid_time = 0.5 * (times[0] + times[times.len() - 1]);
+        let mid_row = times[(times.len() as f64 / 2.0 + 0.5) as usize];
+        let mid_tau =
+            fm_track.t0(mid_row) + (ranges[ranges.len() - 1] - ranges[0]) / SPEED_OF_LIGHT;
         let pri = 1.0 / burst.prf_raw;
         Ok(Self {
             radar_frequency: burst.radar_frequency,
@@ -206,8 +208,8 @@ impl TimingCorrections {
             range_chirp_rate: burst.range_chirp_rate,
             first_line_time,
             azimuth_time_interval: burst.azimuth_time_interval,
-            burst_mid_doppler_over_fm: dc_track.eval(burst_mid_time, mid_tau)
-                / fm_track.eval(burst_mid_time, mid_tau),
+            burst_mid_doppler_over_fm: dc_track.eval(mid_row, mid_tau)
+                / fm_track.eval(mid_row, mid_tau),
             fm_track,
             dc_track,
             burst_mid_time,
@@ -225,16 +227,18 @@ impl TimingCorrections {
         self.bistatic_offset + range / SPEED_OF_LIGHT
     }
 
-    /// Azimuth FM-rate mismatch (s) for a target imaged at `t` / `range`:
-    /// `f_dc (1/k_true − 1/k_a)`, the measured minus geometric azimuth time.
+    /// Azimuth FM-rate mismatch (s) for a target imaged at `t`, `offset`
+    /// metres of slant range past the first sample: `f_dc (1/k_true − 1/k_a)`
+    /// (s1-reader `az_fm_rate_mismatch_from_llh`, which counts range time
+    /// from the FM-rate polynomial's reference).
     pub fn fm_rate_mismatch(
         &self,
         t: f64,
-        range: f64,
+        offset: f64,
         target: Vec3,
         platform: &PlatformState,
     ) -> f64 {
-        let tau = 2.0 * range / SPEED_OF_LIGHT;
+        let tau = self.fm_track.t0(t) + 2.0 * offset / SPEED_OF_LIGHT;
         let ka = self.fm_track.eval(t, tau);
         let ks = 2.0 * norm(platform.velocity) / SPEED_OF_LIGHT
             * self.radar_frequency
@@ -255,32 +259,17 @@ impl TimingCorrections {
         (t - self.first_line_time) / self.azimuth_time_interval
     }
 
-    /// Doppler-induced slant-range shift magnitude `f_dc / K_r · c/2` (m) at
-    /// `t` / `range`; the measured range is this much *shorter* than the
-    /// geometric one, so [`Self::at`] applies it negated.
+    /// Doppler-induced slant-range shift `f_dc / K_r · c/2` (m) at `t` /
+    /// `range` (s1-reader `doppler_induced_range_shift`).
     pub fn doppler_range_shift(&self, t: f64, range: f64) -> f64 {
         self.carrier.total_doppler(self.line(t), range) / self.range_chirp_rate * SPEED_OF_LIGHT
             / 2.0
     }
 
-    /// Every correction for a target at ellipsoidal `height` seen at
-    /// `incidence` (rad from the ellipsoid normal).
-    pub fn at(
-        &self,
-        t: f64,
-        range: f64,
-        target: Vec3,
-        platform: &PlatformState,
-        height: f64,
-        incidence: f64,
-    ) -> Correction {
-        let troposphere =
-            STATIC_ZENITH_DELAY / incidence.cos() * (-height / STATIC_SCALE_HEIGHT).exp();
-        Correction {
-            azimuth_time: self.fm_rate_mismatch(t, range, target, platform)
-                - self.bistatic_delay(range),
-            slant_range: troposphere - self.doppler_range_shift(t, range),
-        }
+    /// Static slant-range tropospheric delay (m) at ellipsoidal `height` (m)
+    /// and `incidence` (rad from the ellipsoid normal).
+    pub fn static_troposphere(&self, height: f64, incidence: f64) -> f64 {
+        STATIC_ZENITH_DELAY / incidence.cos() * (-height / STATIC_SCALE_HEIGHT).exp()
     }
 }
 
@@ -375,41 +364,29 @@ mod tests {
         (burst, orbit)
     }
 
-    /// Both Doppler-dependent terms carry ETAD's sign (measured minus
-    /// geometric, ETAD-DLR-PS-0002 §7.1), checked at the start and end of a
-    /// burst where the steering Doppler has opposite signs:
-    /// range = tropo − f_dc,total / K_r · c/2 and
-    /// azimuth = f_dc,total (1/k_true − 1/k_a) − bistatic.
+    /// The Doppler-dependent terms, checked at the start and end of a burst
+    /// where the steering Doppler has opposite signs: range shift
+    /// `f_dc / K_r · c/2` and FM mismatch `f_dc (1/k_true − 1/k_a)`.
     #[test]
-    fn doppler_and_fm_rate_terms_carry_etad_sign() {
+    fn doppler_and_fm_rate_terms_follow_the_steering_doppler() {
         let epoch = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let (burst, orbit) = synthetic_burst(epoch);
         let corrections = TimingCorrections::new(&burst, &orbit).unwrap();
-        let t_start = orbit.seconds(burst.sensing_start);
-        let t_mid = t_start + 0.5 * (burst.lines - 1) as f64 * burst.azimuth_time_interval;
+        let (times, _) = axes(&burst, &orbit, AZIMUTH_STEP);
+        let t_mid = 0.5 * (times[0] + times[times.len() - 1]);
         let speed = RADIUS * OMEGA;
         let ks = 2.0 * speed / SPEED_OF_LIGHT * burst.radar_frequency * burst.azimuth_steering_rate;
         let kt = ANNOTATED_FM_RATE * ks / (ANNOTATED_FM_RATE - ks);
-        let (height, incidence): (f64, f64) = (100.0, 0.6);
-        let troposphere =
-            STATIC_ZENITH_DELAY / incidence.cos() * (-height / STATIC_SCALE_HEIGHT).exp();
-
-        let mut range_shifts = Vec::new();
+        let mut shifts = Vec::new();
         for line in [150.0, 1350.0] {
-            let t = t_start + line * burst.azimuth_time_interval;
+            let t = times[0] + line * burst.azimuth_time_interval;
             let (state, point) = (platform(t), target(t));
             let range = norm(sub(state.position, point));
-            let correction = corrections.at(t, range, point, &state, height, incidence);
-
-            let total_doppler = corrections.carrier().total_doppler(line, range);
-            let expected_range = -total_doppler / burst.range_chirp_rate * SPEED_OF_LIGHT / 2.0;
-            let range_shift = correction.slant_range - troposphere;
-            assert!(
-                (range_shift - expected_range).abs() < 1e-9,
-                "{range_shift} {expected_range}"
-            );
-            assert!(range_shift.signum() == -total_doppler.signum() && range_shift.abs() > 0.05);
-            range_shifts.push(range_shift);
+            let doppler = corrections.carrier().total_doppler(line, range);
+            let shift = corrections.doppler_range_shift(t, range);
+            let expected = doppler / burst.range_chirp_rate * SPEED_OF_LIGHT / 2.0;
+            assert!((shift - expected).abs() < 1e-9 && shift.abs() > 0.05);
+            shifts.push(shift);
 
             let ka_true = -2.0 * burst.radar_frequency / (SPEED_OF_LIGHT * range)
                 * RADIUS
@@ -417,23 +394,12 @@ mod tests {
                 * OMEGA
                 * (RADIUS - DOWN);
             let f_total = GEOMETRIC_DOPPLER + kt * (t - t_mid);
-            let fm = f_total * (1.0 / ka_true - 1.0 / ANNOTATED_FM_RATE);
-            let bistatic = burst.iw2_mid_range / SPEED_OF_LIGHT
-                - f64::from(burst.rank) / burst.prf_raw
-                + range / SPEED_OF_LIGHT;
-            let expected_azimuth = fm - bistatic;
-            assert!(fm.abs() > 1e-5 && bistatic > 0.0);
-            assert!(
-                (correction.azimuth_time - expected_azimuth).abs() < 1e-9,
-                "{} {expected_azimuth}",
-                correction.azimuth_time
-            );
+            let expected = f_total * (1.0 / ka_true - 1.0 / ANNOTATED_FM_RATE);
+            let mismatch =
+                corrections.fm_rate_mismatch(t, range - burst.starting_range(), point, &state);
+            assert!(expected.abs() > 1e-5);
+            assert!((mismatch - expected).abs() < 1e-9, "{mismatch} {expected}");
         }
-        // Burst start (negative steering Doppler) moves the target to longer
-        // range, burst end to shorter.
-        assert!(
-            range_shifts[0] > 0.0 && range_shifts[1] < 0.0,
-            "{range_shifts:?}"
-        );
+        assert!(shifts[0] < 0.0 && shifts[1] > 0.0, "{shifts:?}");
     }
 }

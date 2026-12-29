@@ -17,4 +17,4 @@ pub mod types;
 
 pub use blocks::{iter_blocks, BlockIndices, StridedBlockManager, TileBlocks, Trim};
 pub use error::{CoreError, Result};
-pub use types::{Cf32, Cf64, HalfWindow, Strides};
+pub use types::{Cf32, Cf64, HalfWindow, Strides, BACKSCATTER_GROUP};

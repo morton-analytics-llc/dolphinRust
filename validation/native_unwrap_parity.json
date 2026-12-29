@@ -1,0 +1,39 @@
+{
+  "description": "dolphinRust's native unwrapper against dolphinRust with SNAPHU (validation/native_unwrap_parity.py), on the stacks of oracle_parity.json.",
+  "config": {
+    "strides": {
+      "y": 3,
+      "x": 6
+    },
+    "ministack_size": 15,
+    "half_window": {
+      "y": 6,
+      "x": 12
+    },
+    "max_bandwidth": 2,
+    "amp_dispersion_threshold": 0.25
+  },
+  "report_only": {
+    "missoula": {
+      "comment": "On this fixture velocity_corr and velocity_scale are reported every run but do not gate. The Missoula T020 crop is stable ground: velocity std over common unstepped pixels is about 3 mm/yr, so correlation and OLS scale there measure noise, not agreement. They gate on a deforming fixture (velocity std >= 10 mm/yr over common pixels). Every other row, including the cycle-step fraction, gates here.",
+      "checks": [
+        "velocity_corr",
+        "velocity_scale"
+      ]
+    }
+  },
+  "limits": {
+    "comment": "Fixed before the first run. valid_fraction_below_oracle: dolphinRust may keep at most 2 percentage points fewer valid velocity pixels than dolphin. temporal_coherence_below_oracle: mean temporal coherence over each engine's own valid pixels may be at most 0.02 lower. velocity_corr_min / velocity_scale_tolerance: the end-to-end tolerances validation/compare.py already uses (corr >= 0.95, |affine slope - 1| <= 0.02) on pixels both engines keep.",
+    "valid_fraction_below_oracle": 0.02,
+    "temporal_coherence_below_oracle": 0.02,
+    "velocity_corr_min": 0.95,
+    "velocity_scale_tolerance": 0.02,
+    "cycle_step_comment": "velocity_corr and velocity_scale are measured on common pixels where neither engine has a cycle step (see cycle_step), since the offset between unwrap components that no engine can resolve is arbitrary and differs between two independent unwraps. So that the exclusion cannot hide a regression, dolphinRust's cycle-step fraction over its own valid pixels may exceed dolphin's over its own by at most 2 percentage points. The excluded fraction is reported every run.",
+    "cycle_step_fraction_above_oracle": 0.02
+  },
+  "cycle_step": {
+    "comment": "A pixel has a cycle step when, at any date with window_dates dates on each side, the median displacement of the next window_dates dates differs from the median of the previous window_dates by more than min_step_cycles of a cycle (wavelength_m / 2 of LOS displacement; 0.5 cycle = 13.9 mm for Sentinel-1). Computed on each engine's own per-date displacement series over its valid velocity pixels.",
+    "window_dates": 5,
+    "min_step_cycles": 0.5
+  }
+}

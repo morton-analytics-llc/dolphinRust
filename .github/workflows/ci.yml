@@ -53,7 +53,6 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
-      FULL_VALIDATION: ${{ github.event_name != 'pull_request' || needs.scope.outputs.validation == 'true' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
@@ -94,20 +93,13 @@ jobs:
       - name: Python validation tests
         run: |
           python -m compileall -q validation
-          if [ "$FULL_VALIDATION" = "true" ]; then
-            python -m unittest discover -s validation/tests -p 'test_*.py'
-          else
-            modules=$(cd validation/tests && ls test_*.py | grep -v -e '^test_spatial_covariance_validation.py$' -e '^test_temporal_covariance.py$' | sed 's/\.py$//')
-            PYTHONPATH=validation/tests python -m unittest $modules
-          fi
+          python -m unittest discover -s validation/tests -p 'test_*.py'
 
   # Real-data parity with the Python oracle on production-length Montana
   # Sentinel-1 stacks (validation/oracle_parity.json): stable Missoula and the
-  # deforming Lolo Creek landslides; per stack: valid-pixel fraction,
-  # temporal coherence and velocity against dolphin, and every Rust-only step
-  # (loop-closure QC, phase-bias correction, the VV+VH polarimetric path)
-  # measured on vs off. Each fixture is a release asset (real CSLC crops, no
-  # synthetic data), checked against its sha256 before use.
+  # forested Lolo Creek; per stack: valid pixels, temporal coherence and
+  # every date's displacement against dolphin. Each fixture is a release
+  # asset (real CSLC crops, no synthetic data), checked against its sha256 before use.
   oracle-parity:
     needs: scope
     if: github.event_name != 'pull_request' || needs.scope.outputs.code == 'true'
@@ -179,7 +171,7 @@ jobs:
           if-no-files-found: ignore
 
   # dolphinRust's native unwrapper against dolphinRust with SNAPHU on the oracle
-  # fixtures, with the oracle gate's rows and limits.
+  # fixtures (validation/native_unwrap_parity.json).
   native-unwrap-parity:
     needs: scope
     if: github.event_name != 'pull_request' || needs.scope.outputs.code == 'true'
@@ -217,7 +209,7 @@ jobs:
         run: |
           status=0
           for name in $(python3 -c "import json; print(*json.load(open('validation/oracle_parity.json'))['fixtures'])"); do
-            python3 validation/oracle_parity.py native \
+            python3 validation/native_unwrap_parity.py \
               --fixture "$RUNNER_TEMP/fixtures/$name" \
               --fixture-name "$name" \
               --rust-bin target/release/dolphin \

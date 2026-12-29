@@ -705,15 +705,6 @@ pub(crate) struct DualBandGrid {
     side_band: NisarBandMetadata,
 }
 
-/// Output envelope of the dual-band grid.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Envelope {
-    /// EPSG:4326 `[W, S, E, N]` (`dolphin pairs` `bounds`).
-    LonLat([f64; 4]),
-    /// `[left, bottom, right, top]` in the grid's own projection.
-    Projected([f64; 4]),
-}
-
 /// One pair's main-band products and its split-spectrum ionosphere, on the
 /// frequencyB grid, NaN at nodata.
 pub(crate) struct PairIonosphere {
@@ -722,8 +713,6 @@ pub(crate) struct PairIonosphere {
     /// `ref · conj(sec)`); NaN outside every frequencyA connected component and where
     /// the low-pass has too little support.
     pub(crate) ionosphere: Array2<f64>,
-    /// One-sigma of `ionosphere` (rad).
-    pub(crate) ionosphere_sigma: Array2<f64>,
     coherence: Array2<f32>,
     components: Array2<f32>,
     alignment: Vec<SideBandCycleAlignment>,
@@ -742,8 +731,14 @@ const SINGLE_LOOK: Strides = Strides { y: 1, x: 1 };
 fn run_interferogram(cfg: &PairsConfig, planned: &[PlannedPair]) -> Result<PairsIndex> {
     let settings = interferogram_settings(cfg)?;
     let side_subdataset = side_band_subdataset(&cfg.subdataset)?;
-    require_side_band(cfg, &side_subdataset)?;
-    let grid = dual_band_grid(cfg, side_subdataset, cfg.bounds.map(Envelope::LonLat))?;
+    for acquisition in &cfg.acquisitions {
+        require_side_band(
+            &acquisition.path,
+            &acquisition.acquisition_id,
+            &side_subdataset,
+        )?;
+    }
+    let grid = dual_band_grid(cfg, side_subdataset, cfg.bounds)?;
     create_work_directory(cfg)?;
     let pairs = planned
         .iter()
@@ -782,18 +777,20 @@ pub(crate) fn side_band_subdataset(subdataset: &str) -> Result<String> {
     Ok(subdataset.replacen(MAIN_BAND_GROUP, SIDE_BAND_GROUP, 1))
 }
 
-/// Refuse any acquisition whose product has no side-band grid.
-pub(crate) fn require_side_band(cfg: &PairsConfig, side_subdataset: &str) -> Result<()> {
-    for acquisition in &cfg.acquisitions {
-        let present = dataset_exists(&acquisition.path, side_subdataset)
-            .with_context(|| format!("opening {}", acquisition.path.display()))?;
-        if !present {
-            return Err(PairsError::MissingFrequencyB {
-                acquisition_id: acquisition.acquisition_id.clone(),
-                subdataset: side_subdataset.to_owned(),
-            }
-            .into());
+/// Refuse a product that has no side-band grid.
+pub(crate) fn require_side_band(
+    path: &Path,
+    acquisition_id: &str,
+    side_subdataset: &str,
+) -> Result<()> {
+    if !dataset_exists(path, side_subdataset)
+        .with_context(|| format!("opening {}", path.display()))?
+    {
+        return Err(PairsError::MissingFrequencyB {
+            acquisition_id: acquisition_id.to_owned(),
+            subdataset: side_subdataset.to_owned(),
         }
+        .into());
     }
     Ok(())
 }
@@ -818,17 +815,10 @@ fn dataset_exists(path: &Path, dataset: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// frequencyA→frequencyB looks of the acquisitions' grids.
-pub(crate) fn band_looks(cfg: &PairsConfig, side_subdataset: &str) -> Result<Strides> {
-    let (_, main_geo) = common_nisar_grid(cfg, &cfg.subdataset)?;
-    let (_, side_geo) = common_nisar_grid(cfg, side_subdataset)?;
-    Ok(band_alignment(main_geo, side_geo)?.0)
-}
-
 pub(crate) fn dual_band_grid(
     cfg: &PairsConfig,
     side_subdataset: String,
-    envelope: Option<Envelope>,
+    envelope: Option<[f64; 4]>,
 ) -> Result<DualBandGrid> {
     let (main_shape, main_geo) = common_nisar_grid(cfg, &cfg.subdataset)?;
     let (side_shape, side_geo) = common_nisar_grid(cfg, &side_subdataset)?;
@@ -976,19 +966,17 @@ fn covered(offset: i64, look: usize, main_len: usize, side_len: usize) -> std::o
     first as usize..(last as usize).max(first as usize)
 }
 
-/// Row and column ranges of `shape` on `geo` intersecting `envelope`.
+/// Row and column ranges of `shape` on `geo` intersecting `envelope`, EPSG:4326
+/// `[W, S, E, N]`.
 fn bounds_window(
-    envelope: Envelope,
+    envelope: [f64; 4],
     geo: GeoInfo,
     shape: (usize, usize),
 ) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-    let (left, bottom, right, top) = match envelope {
-        Envelope::LonLat([west, south, east, north]) => {
-            transform_bounds((west, south, east, north), BOUNDS_EPSG, geo.epsg)
-                .context("projecting bounds onto the frequencyB grid")?
-        }
-        Envelope::Projected([left, bottom, right, top]) => (left, bottom, right, top),
-    };
+    let [west, south, east, north] = envelope;
+    let (left, bottom, right, top) =
+        transform_bounds((west, south, east, north), BOUNDS_EPSG, geo.epsg)
+            .context("projecting bounds onto the frequencyB grid")?;
     let gt = geo.geotransform;
     let index = |value: f64, origin: f64, step: f64, len: usize| {
         ((value - origin) / step).clamp(0.0, len as f64)
@@ -1026,7 +1014,7 @@ fn write_interferogram_pair(
 }
 
 /// One pair's main-band products on the frequencyB grid (`dolphin pairs` layers), and
-/// its split-spectrum ionosphere and σ from [`split_spectrum_ionosphere`].
+/// its split-spectrum ionosphere from [`split_spectrum_ionosphere`].
 pub(crate) fn pair_ionosphere(
     cfg: &PairsConfig,
     grid: &DualBandGrid,
@@ -1066,7 +1054,6 @@ pub(crate) fn pair_ionosphere(
     Ok(PairIonosphere {
         main_unwrapped,
         ionosphere: masked(&estimate.ionosphere, &outside, f64::NAN),
-        ionosphere_sigma: masked(&estimate.sigma, &outside, f64::NAN),
         coherence,
         components,
         alignment: estimate.alignment,
@@ -1145,8 +1132,6 @@ fn unwrap_band(
 struct SplitSpectrumEstimate {
     /// Ionospheric phase in the frequencyA interferogram (rad, `ref · conj(sec)`).
     ionosphere: Array2<f64>,
-    /// Its one-sigma (rad) after filtering.
-    sigma: Array2<f64>,
     alignment: Vec<SideBandCycleAlignment>,
 }
 
@@ -1254,7 +1239,7 @@ fn split_spectrum_ionosphere(
         f_b,
     )
     .context("correcting unwrapping errors")?;
-    let (ionosphere, ionosphere_sigma) = filter(&dispersive(&phi_a, &phi_b)?)?;
+    let (ionosphere, _) = filter(&dispersive(&phi_a, &phi_b)?)?;
     let shape = (grid.side_source.height(), grid.side_source.width());
     let alignment = aligned
         .components
@@ -1268,7 +1253,6 @@ fn split_spectrum_ionosphere(
         .collect();
     Ok(SplitSpectrumEstimate {
         ionosphere: upsample_bilinear(&ionosphere, extra, shape),
-        sigma: upsample_bilinear(&ionosphere_sigma, extra, shape),
         alignment,
     })
 }

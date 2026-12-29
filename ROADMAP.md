@@ -120,12 +120,6 @@ in `REMAINING_WORK_PROMPT.md`.
   green). Numbers in `bench/PERF.md`. (faer micro-tuning / EagerLoader prefetch not pursued — the
   covariance win cleared the bar; end-to-end stays gated by the Rosetta SNAPHU binary, a packaging
   issue.)
-- **Phase-bias / non-closure correction** ✅ (Michaelides et al., RSE 2022) — *not in dolphin*, so
-  it leads the oracle. `dolphin-phaselink::phasebias`, opt-in (`correct_phase_bias`, off by
-  default). First-order constant-bias-velocity model `β̄ = mean_k(Ξ_k)/2` (from the v1.2 closure
-  layer), `θ_n ← θ_n·e^{−j n β̄}`. Analytic contract exact (constant bias recovered to <1e-9);
-  **measured non-closure reduction 0.800 → 0.095 rad (8.4×)** on a 100-date series; wired
-  end-to-end. Numbers in VALIDATION.md.
 - **3D-unwrap-ready dispatch interface** ✅ — `dolphin-workflows::unwrap_backend::UnwrapBackend`,
   a **network-level** trait (receives the linked phase + date pairs, not pre-formed 2D ifgs) so a
   spurt-style 3D spatiotemporal solver drops in as a new backend with no pipeline change. SNAPHU

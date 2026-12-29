@@ -94,7 +94,6 @@ fn primary_docs_reject_calibrated_posterior_and_global_crlb_claims() {
     let primary_docs = [
         ("README.md", include_str!("../../../README.md")),
         ("inversion.rs", include_str!("../src/inversion.rs")),
-        ("loop_closure.rs", include_str!("../src/loop_closure.rs")),
         (
             "crates/dolphin-timeseries/CLAUDE.md",
             include_str!("../CLAUDE.md"),

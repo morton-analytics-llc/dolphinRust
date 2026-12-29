@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Generate phase-correlation contracts with installed dolphin 0.35.0.
+"""Generate phase-correlation contracts with installed dolphin 0.43.1.
 
-Run: oracle/.venv/bin/python oracle/gen_ifg_correlation.py
+Run: python oracle/gen_ifg_correlation.py
 """
 
 from pathlib import Path
@@ -22,7 +22,7 @@ TRUNCATE = 4.0
 
 
 def main():
-    assert importlib.metadata.version("dolphin") == "0.35.0"
+    assert importlib.metadata.version("dolphin") == "0.43.1"
     yy, xx = np.indices(SHAPE, dtype=np.float64)
     amplitude = 0.25 + (1 + (3 * xx + 7 * yy) % 23) / 4
     ramp = 0.13 * xx - 0.09 * yy + 0.27
@@ -38,22 +38,17 @@ def main():
             ifg[27:33, 30:35] = 0
             support[6:11, 24:31] = False
             support[20:24, 0:3] = False
-        valid = support & np.isfinite(ifg.real) & np.isfinite(ifg.imag) & (abs(ifg) > 0)
-        unit = np.zeros(SHAPE, dtype=np.complex128)
+        # dolphin counts nodata next to a pixel as phase zero and gives nodata
+        # itself no correlation.
+        seen = np.where(support, ifg, np.nan)
+        valid = np.isfinite(seen.real) & np.isfinite(seen.imag) & (abs(seen) > 0)
+        expected = np.nan_to_num(estimate_correlation_from_phase(seen, window_size=11))
+        unit = np.ones(SHAPE, dtype=np.complex128)
         unit[valid] = ifg[valid] / abs(ifg[valid])
-        numerator = gaussian_filter(unit, SIGMA, mode="nearest", truncate=TRUNCATE)
-        denominator = gaussian_filter(valid.astype(np.float64), SIGMA, mode="nearest", truncate=TRUNCATE)
-        normalized = np.zeros(SHAPE, dtype=np.float64)
-        np.divide(abs(numerator), denominator, out=normalized, where=denominator > 0)
-        normalized = np.clip(normalized, 0, 1)
-        normalized[~valid] = 0
-        parity = None
-        if name != "missing_support":
-            expected = estimate_correlation_from_phase(ifg, window_size=11)
-            parity = float(np.max(abs(expected - normalized)))
-            assert parity < 2e-15
-        else:
-            expected = normalized
+        independent = np.clip(abs(gaussian_filter(unit, SIGMA, mode="nearest", truncate=TRUNCATE)), 0, 1)
+        independent[~valid] = 0
+        parity = float(np.max(abs(expected - independent)))
+        assert parity < 2e-15
         case = {
             "name": name,
             "shape": list(SHAPE),
@@ -61,7 +56,7 @@ def main():
             "ifg_im": [float(v) if np.isfinite(v) else None for v in ifg.imag.ravel()],
             "support": support.ravel().tolist(),
             "expected": expected.astype(np.float32).ravel().tolist(),
-            "upstream_vs_normalized_max_abs": parity,
+            "upstream_vs_independent_max_abs": parity,
             "invalid_input_centers": int((~valid).sum()),
         }
         cases.append(case)
@@ -78,15 +73,14 @@ def main():
             "expected_precision": "float32, before IO mantissa rounding",
             "mantissa_policy": "Dolphin estimate_correlation_from_phase returns unrounded correlation. Mantissa rounding belongs to raster IO compression, not the estimator; preserve all float32 bits here.",
             "null_input": "null real or imaginary component represents NaN",
-            "missing_formula": "valid = support & finite(real) & finite(imag) & abs(z)>0; u=valid*z/abs(z) with zero elsewhere; correlation=clip(abs(G(u))/G(valid),0,1); zero where denominator is zero or center invalid. G is sigma11/3, nearest, truncate4.",
-            "missing_reference": "Independent SciPy normalized convolution. Excludes invalid samples before unit normalization; does not copy upstream nan_to_num phase-zero contributions.",
+            "missing_formula": "valid = support & finite(real) & finite(imag) & abs(z)>0; u = z/abs(z) where valid, 1 elsewhere; correlation = clip(abs(G(u)),0,1), 0 at invalid centres. G is sigma 11/3, nearest, truncate 4.",
             "support_semantics": "Input support remains a separate structural predicate; zero correlation at a valid center does not make that center structurally invalid.",
         },
         "cases": cases,
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(document, separators=(",", ":"), allow_nan=False) + "\n")
-    print(json.dumps({"path": str(OUT), "bytes": OUT.stat().st_size, "sha256": hashlib.sha256(OUT.read_bytes()).hexdigest(), "cases": [{"name": c["name"], "finite_parity": c["upstream_vs_normalized_max_abs"], "invalid_centers": c["invalid_input_centers"]} for c in cases]}))
+    print(json.dumps({"path": str(OUT), "bytes": OUT.stat().st_size, "sha256": hashlib.sha256(OUT.read_bytes()).hexdigest(), "cases": [{"name": c["name"], "finite_parity": c["upstream_vs_independent_max_abs"], "invalid_centers": c["invalid_input_centers"]} for c in cases]}))
 
 
 if __name__ == "__main__":

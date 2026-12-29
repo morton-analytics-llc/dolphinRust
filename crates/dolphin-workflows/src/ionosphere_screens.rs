@@ -1,624 +1,332 @@
-//! Split-spectrum ionosphere for a NISAR displacement run
-//! (`correction_options.split_spectrum_ionosphere`).
+//! NISAR split-spectrum ionosphere (`correction_options.split_spectrum_ionosphere`), as
+//! DISP-NI v0.4.0 estimates it (`disp_nisar/ionosphere/gslc.py`, `method: main_side`).
 //!
-//! The NISAR ATBD's baseline for interferometric ionosphere at L-band is split-spectrum
-//! between the main band (`frequencyA`) and the 5 MHz side band (`frequencyB`), and the
-//! published time-series form inverts the per-pair screens to per-date screens
-//! (Fattahi, Simons & Agram 2017). This stage does that on the run's own interferogram
-//! network:
+//! 1. Run the displacement workflow a second time, with the same settings, on the side
+//!    band (`frequencyB`).
+//! 2. For every date, resample the side band's displacement onto the main band's grid
+//!    (bilinear) and reference it to the main band's reference pixel.
+//! 3. Solve the pair of band phases for their dispersive (ionosphere) part.
+//! 4. Fill the pixels without both bands from the nearest one that has them and smooth
+//!    with a Gaussian of 5 pixels.
 //!
-//! 1. For every pair `(i, j)` of the run's network, form and unwrap both bands from the
-//!    input SLCs and estimate the low-passed ionospheric phase in the frequencyA
-//!    interferogram, `ref · conj(sec)` ([`crate::pairs::pair_ionosphere`], the
-//!    `dolphin pairs` interferogram path), on the frequencyB grid over the run's output
-//!    window padded by the low-pass cutoff.
-//! 2. Fill each pair's gaps (outside every frequencyA connected component, or with too
-//!    little low-pass support) by normalized convolution at the same cutoff
-//!    ([`dolphin_filtering::masked_gaussian_fill`]), then with the pair's median where
-//!    no estimated pixel is in reach. A pair with no estimated pixel at all is left out
-//!    of the inversion.
-//! 3. Invert the pair screens to per-date screens with the run's incidence matrix
-//!    ([`dolphin_timeseries::get_incidence_matrix`], date 0 the datum), so the series is
-//!    in the same phase convention as the inverted displacement.
-//! 4. Resample each date onto the output grid (bilinear) and convert to apparent LOS
-//!    metres, `−λ/4π · φ`, the unit [`dolphin_corrections::subtract_delay`] takes.
-//!
-//! When the retained pairs no longer connect every date, no date can be solved: the run is
-//! left uncorrected and [`split_spectrum_delay`] returns `None`, so its output says the
-//! ionosphere was not applied. Unsolved pixels are logged and counted in
-//! [`SUMMARY_FILENAME`]. The displacement is kept, not blanked.
-
-use std::path::{Path, PathBuf};
+//! DISP-NI then blanks the filled pixels in its layer. The reference pixel, exactly zero
+//! by construction, is one of them; here they keep the smoothed fill, so the correction
+//! can be subtracted and referenced everywhere the displacement is valid.
 
 use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Utc};
-use dolphin_core::config::{DisplacementWorkflow, SplitSpectrumIonosphere};
-use dolphin_core::Strides;
-use dolphin_corrections::troposphere::resample_bilinear;
-use dolphin_filtering::masked_gaussian_fill;
+use dolphin_core::config::DisplacementWorkflow;
+use dolphin_corrections::ionosphere::SPEED_OF_LIGHT;
 use dolphin_io::GeoInfo;
-use dolphin_timeseries::{get_incidence_matrix, invert_stack};
-use ndarray::{s, Array2, Array3, Zip};
-use serde::Serialize;
+use gdal::raster::Buffer;
+use gdal::spatial_ref::SpatialRef;
+use gdal::{Dataset, DriverManager};
+use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 
-use crate::pairs::{
-    band_looks, dual_band_grid, pair_ionosphere, planned, require_side_band, side_band_subdataset,
-    Envelope, PairAcquisition, PairPlan, PairsConfig, PairsMode,
-};
+use crate::displacement::{run_displacement_with_output_policy, DisplacementOutputPolicy};
+use crate::pairs::{require_side_band, side_band_subdataset};
 
-/// Per-run summary written under `work_directory`.
-pub const SUMMARY_FILENAME: &str = "ionosphere_split_spectrum.json";
+/// Side-band work directory under the run's own, removed after the stage.
+const SIDE_BAND_DIRECTORY: &str = "frequencyB";
+/// Standard deviation of the final Gaussian, in output pixels (`smooth_sigma=5.0`).
+const SMOOTH_SIGMA_PX: f64 = 5.0;
+/// `scipy.ndimage.gaussian_filter`'s default kernel half width, in standard deviations.
+const TRUNCATE: f64 = 4.0;
+/// Half widths of the windows searched when the side band is invalid at the reference.
+const REFERENCE_WINDOWS: [usize; 4] = [3, 25, 100, 400];
 
-/// Scratch directory (SNAPHU runs) under `work_directory`, removed after the stage.
-const SCRATCH_DIRECTORY: &str = ".split_spectrum_ionosphere";
-
-/// Smallest normalized Gaussian weight at which a gap pixel takes the fill.
-const FILL_MIN_WEIGHT: f64 = 1e-3;
-
-/// Speed of light in vacuum (m/s).
-const SPEED_OF_LIGHT_M_S: f64 = 299_792_458.0;
-
-/// Relative tolerance between the run wavelength and `c / centerFrequency(A)`.
-const WAVELENGTH_TOLERANCE: f64 = 1e-6;
-
-/// One pair in the summary.
-#[derive(Debug, Serialize)]
-struct PairSummary {
-    reference: usize,
-    secondary: usize,
-    /// Fraction of the frequencyB window with an estimated (not filled) value.
-    estimated_fraction: f64,
-    /// Fraction filled by normalized convolution.
-    convolution_filled_fraction: f64,
-    /// Fraction filled with the pair median.
-    median_filled_fraction: f64,
-    /// Standard deviation of the estimated pixels (radians).
-    std_rad: Option<f64>,
-    /// Whether the pair entered the inversion.
-    used: bool,
-}
-
-/// One date in the summary, on the output grid, relative to date 0.
-#[derive(Debug, Serialize)]
-struct DateSummary {
-    index: usize,
-    /// Mean of the screen (mm, apparent LOS toward the sensor).
-    mean_mm: f64,
-    /// Spatial standard deviation of the screen (mm).
-    std_mm: f64,
-    /// Peak-to-peak range of the screen (mm).
-    range_mm: f64,
-    /// Output pixels whose screen could not be solved (no correction applied there).
-    unsolved_pixels: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct Summary {
-    method: &'static str,
-    center_frequency_a_hz: f64,
-    lowpass_wavelength_m: f64,
-    filter_sigma_m: f64,
-    pairs: Vec<PairSummary>,
-    dates: Vec<DateSummary>,
-    /// Median over the output grid of the rate σ the screens add (mm/yr).
-    velocity_sigma_mm_yr_median: Option<f64>,
-}
-
-/// The per-date delay and the one-sigma it adds to the linear rate.
-pub(crate) struct SplitSpectrumDelay {
-    /// Apparent LOS metres `(n_dates, rows, cols)`, zero on date 0.
-    pub(crate) delay: Array3<f64>,
-    /// One-sigma (rad/yr in the run's phase units) the screens' estimation error adds
-    /// to an OLS rate over the post-gauge dates; NaN where unsolved.
-    pub(crate) velocity_sigma_rad_yr: Array2<f64>,
-}
-
-/// The per-date split-spectrum ionospheric delay on the output grid, apparent LOS
-/// metres `(n_dates, rows, cols)`, zero on date 0, and the rate σ its estimation error
-/// adds: each pair's σ (from [`crate::pairs`]) is propagated through the least-squares
-/// pair-to-date operator and the OLS rate over the post-gauge dates. `None` when the pairs
-/// with an estimate do not connect every date.
-///
-/// `date_files` and `acquisition_utc` are the run's acquisitions in date order,
-/// `pairs` its interferogram network, `geo`/`shape` its output grid and
-/// `wavelength_m` its (frequencyA) wavelength.
+/// The per-date ionospheric delay, apparent LOS metres `(n_dates, rows, cols)`, zero on
+/// date 0. `displacement` is the main band's inverted series in radians of phase before
+/// any correction, on the grid `geo` and relative to `reference`.
 ///
 /// # Errors
-/// A product without `frequencyB`, grids that differ between acquisitions, an output
-/// grid in another projection, a wavelength that is not the product's frequencyA
-/// carrier, or an I/O, unwrapping or filtering failure.
-#[allow(clippy::too_many_arguments)]
+/// A product without `frequencyB`, a side band with no valid pixel near the reference,
+/// or any failure of the side band's own run.
 pub(crate) fn split_spectrum_delay(
     cfg: &DisplacementWorkflow,
-    options: &SplitSpectrumIonosphere,
-    date_files: &[PathBuf],
-    acquisition_utc: &[DateTime<Utc>],
-    pairs: &[(usize, usize)],
+    displacement: ArrayView3<'_, f64>,
+    reference: Option<(usize, usize)>,
     geo: GeoInfo,
-    shape: (usize, usize),
-    wavelength_m: f64,
-) -> Result<Option<SplitSpectrumDelay>> {
+) -> Result<Array3<f64>> {
+    let main_wavelength = cfg
+        .input_options
+        .wavelength
+        .context("split-spectrum ionosphere needs the run wavelength")?;
+    let side_cfg = side_band_config(cfg)?;
+    let side =
+        run_displacement_with_output_policy(&side_cfg, DisplacementOutputPolicy::GroundPulse)
+            .context("split-spectrum ionosphere: frequencyB displacement")?;
+    std::fs::remove_dir_all(&side_cfg.work_directory)
+        .with_context(|| format!("removing {}", side_cfg.work_directory.display()))?;
+    let (bands, rows, cols) = displacement.dim();
     ensure!(
-        date_files.len() == acquisition_utc.len(),
-        "split-spectrum ionosphere: {} files but {} acquisition times",
-        date_files.len(),
-        acquisition_utc.len()
+        side.displacement.dim().0 == bands,
+        "split-spectrum ionosphere: {bands} frequencyA dates but {} on frequencyB",
+        side.displacement.dim().0
     );
-    let mut pairs_cfg = pairs_config(cfg, date_files, acquisition_utc)?;
-    let side_subdataset = side_band_subdataset(&pairs_cfg.subdataset)?;
-    require_side_band(&pairs_cfg, &side_subdataset)?;
-    pairs_cfg.strides = band_looks(&pairs_cfg, &side_subdataset)?;
-    let envelope = padded_envelope(geo, shape, options.lowpass_wavelength_m);
-    let grid = dual_band_grid(&pairs_cfg, side_subdataset, Some(envelope))?;
-    ensure!(
-        grid.geo.epsg == geo.epsg,
-        "split-spectrum ionosphere: frequencyB grid EPSG {} differs from the output EPSG {}",
-        grid.geo.epsg,
-        geo.epsg
-    );
-    let center_frequency_hz = grid.main_band.center_frequency_hz;
-    let product_wavelength = SPEED_OF_LIGHT_M_S / center_frequency_hz;
-    ensure!(
-        ((wavelength_m - product_wavelength) / product_wavelength).abs() < WAVELENGTH_TOLERANCE,
-        "split-spectrum ionosphere: run wavelength {wavelength_m} m is not the frequencyA \
-         carrier c/{center_frequency_hz} Hz = {product_wavelength} m"
-    );
-    std::fs::create_dir_all(&pairs_cfg.work_directory)
-        .with_context(|| format!("creating {}", pairs_cfg.work_directory.display()))?;
-    let mut summaries = Vec::with_capacity(pairs.len());
-    let mut screens = Vec::with_capacity(pairs.len());
-    let mut sigmas = Vec::with_capacity(pairs.len());
-    for &(reference, secondary) in pairs {
-        let pair = planned(&pairs_cfg.acquisitions, reference, secondary);
-        let estimate = pair_ionosphere(&pairs_cfg, &grid, &pair)
-            .with_context(|| format!("split-spectrum pair ({reference}, {secondary})"))?;
-        let (filled, summary) = fill_pair(
-            &estimate.ionosphere,
-            [
-                grid.geo.geotransform[5].abs(),
-                grid.geo.geotransform[1].abs(),
-            ],
-            options.lowpass_wavelength_m,
-            (reference, secondary),
-        )?;
-        tracing::info!(
-            stage = "split_spectrum_ionosphere",
-            reference,
-            secondary,
-            estimated_fraction = summary.estimated_fraction,
-            std_rad = summary.std_rad,
-            "pair ionosphere"
-        );
-        // A filled pixel is as uncertain as the pair's own spatial spread.
-        let spread = summary.std_rad.unwrap_or(f64::NAN);
-        let sigma = Zip::from(&estimate.ionosphere_sigma)
-            .and(&estimate.ionosphere)
-            .map_collect(|&sd, &value| match value.is_finite() && sd.is_finite() {
-                true => sd,
-                false => spread,
-            });
-        summaries.push(summary);
-        screens.push(filled);
-        sigmas.push(sigma);
+    let side_geo = GeoInfo {
+        epsg: side.epsg.unwrap_or(0),
+        geotransform: side.geotransform,
+    };
+    let frequencies = Frequencies {
+        main: SPEED_OF_LIGHT / main_wavelength,
+        side: side_band_frequency(&side_cfg)?,
+    };
+    let mut delay = Array3::zeros((bands + 1, rows, cols));
+    for (band, side_metres) in side.displacement.axis_iter(Axis(0)).enumerate() {
+        let main_metres = displacement
+            .index_axis(Axis(0), band)
+            .mapv(|phase| (phase * phase_to_metres(main_wavelength)) as f32);
+        let side_metres = resample(side_metres, side_geo, geo, (rows, cols))?;
+        let screen = date_screen(main_metres.view(), side_metres, frequencies, reference)
+            .with_context(|| format!("split-spectrum ionosphere of date {}", band + 1))?;
+        delay
+            .index_axis_mut(Axis(0), band + 1)
+            .assign(&screen.mapv(|phase| phase * phase_to_metres(main_wavelength)));
     }
-    std::fs::remove_dir_all(&pairs_cfg.work_directory)
-        .with_context(|| format!("removing {}", pairs_cfg.work_directory.display()))?;
-    let per_date = invert_screens(pairs, &screens, date_files.len())?;
-    let (delay, dates) = to_output_delay(&per_date, grid.geo, geo, shape, wavelength_m);
-    let rate_sigma = rate_sigma(pairs, &sigmas, acquisition_utc)?;
-    let velocity_sigma_rad_yr = resample_bilinear(
-        rate_sigma.view(),
-        grid.geo.geotransform,
-        geo.geotransform,
-        shape,
-    );
-    let mm_per_rad = wavelength_m / (4.0 * std::f64::consts::PI) * 1000.0;
-    let mut finite_sigma: Vec<f64> = velocity_sigma_rad_yr
-        .iter()
-        .filter(|v| v.is_finite())
-        .map(|v| v * mm_per_rad)
-        .collect();
-    write_summary(
-        &cfg.work_directory,
-        &Summary {
-            method: "split_spectrum_main_side_band",
-            center_frequency_a_hz: center_frequency_hz,
-            lowpass_wavelength_m: options.lowpass_wavelength_m,
-            filter_sigma_m: dolphin_corrections::IONOSPHERE_FILTER_SIGMA_M,
-            pairs: summaries,
-            dates,
-            velocity_sigma_mm_yr_median: median(&mut finite_sigma),
-        },
-    )?;
-    Ok(is_solved(&per_date).then_some(SplitSpectrumDelay {
-        delay,
-        velocity_sigma_rad_yr,
-    }))
+    Ok(delay)
 }
 
-/// Per pixel, the σ (rad/yr) the pair screens' errors (`sigmas`, independent across
-/// pairs) add to an OLS rate with intercept over the post-gauge dates:
-/// `σ² = Σ_p b_p²·σ_p²`, `b = Pᵀ·a`, with `P` the least-squares pair-to-date operator of
-/// [`invert_screens`] (date 0 the gauge) and `a` the OLS slope weights in years.
-fn rate_sigma(
-    pairs: &[(usize, usize)],
-    sigmas: &[Array2<f64>],
-    acquisition_utc: &[DateTime<Utc>],
-) -> Result<Array2<f64>> {
-    let incidence = get_incidence_matrix(pairs);
-    let n = pairs.len();
-    // A pair with no estimate is NaN in every screen, so the screen solve leaves it out;
-    // its row is NaN here so the operator leaves it out too.
-    let used: Vec<bool> = sigmas
-        .iter()
-        .map(|s| s.iter().any(|v| v.is_finite()))
-        .collect();
-    let mut identity = Array3::<f64>::zeros((n, 1, n));
-    for k in 0..n {
-        for p in 0..n {
-            identity[(k, 0, p)] = match (used[k], k == p) {
-                (false, _) => f64::NAN,
-                (true, true) => 1.0,
-                (true, false) => 0.0,
-            };
-        }
-    }
-    // Columns of P, through the same estimator the screens are solved with.
-    let operator = invert_stack(incidence.view(), identity.view(), None);
-    let years: Vec<f64> = acquisition_utc[1..]
-        .iter()
-        .map(|t| (*t - acquisition_utc[0]).num_seconds() as f64 / (365.25 * 86_400.0))
-        .collect();
-    ensure!(
-        years.len() == operator.dim().0 && years.len() >= 2,
-        "rate σ needs at least two post-gauge dates"
-    );
-    let mean = years.iter().sum::<f64>() / years.len() as f64;
-    let spread: f64 = years.iter().map(|t| (t - mean).powi(2)).sum();
-    let slope: Vec<f64> = years.iter().map(|t| (t - mean) / spread).collect();
-    let b: Vec<f64> = (0..n)
-        .map(|p| {
-            slope
-                .iter()
-                .enumerate()
-                .map(|(d, a)| a * operator[(d, 0, p)])
-                .sum()
-        })
-        .collect();
-    let shape = sigmas.first().context("no interferogram pairs")?.dim();
-    Ok(Array2::from_shape_fn(shape, |at| {
-        b.iter()
-            .zip(sigmas)
-            .zip(&used)
-            .filter(|(_, &used)| used)
-            .map(|((b, sigma), _)| (b * sigma[at]).powi(2))
-            .sum::<f64>()
-            .sqrt()
-    }))
+/// Band centre frequencies in Hz.
+#[derive(Debug, Clone, Copy)]
+struct Frequencies {
+    main: f64,
+    side: f64,
 }
 
-/// A `dolphin pairs` interferogram config over the run's acquisitions.
-fn pairs_config(
-    cfg: &DisplacementWorkflow,
-    date_files: &[PathBuf],
-    acquisition_utc: &[DateTime<Utc>],
-) -> Result<PairsConfig> {
-    let subdataset = cfg
+/// LOS metres per radian of interferometric phase.
+fn phase_to_metres(wavelength: f64) -> f64 {
+    -wavelength / (4.0 * std::f64::consts::PI)
+}
+
+/// The run's configuration on `frequencyB`: same area and settings, its own grid,
+/// wavelength and automatic reference, and nothing corrected. Masks on the main band's
+/// grid do not apply to it.
+fn side_band_config(cfg: &DisplacementWorkflow) -> Result<DisplacementWorkflow> {
+    let main = cfg
         .input_options
         .subdataset
-        .clone()
-        .context("split-spectrum ionosphere needs input_options.subdataset (frequencyA)")?;
-    let acquisitions = date_files
-        .iter()
-        .zip(acquisition_utc)
-        .map(|(path, &utc)| PairAcquisition {
-            path: path.clone(),
-            acquisition_id: file_stem(path),
-            acquisition_utc: utc,
-        })
-        .collect();
-    Ok(PairsConfig {
-        mode: PairsMode::Interferogram,
-        input_type: cfg.input_options.input_type,
-        subdataset,
-        work_directory: cfg.work_directory.join(SCRATCH_DIRECTORY),
-        acquisitions,
-        pair_plan: PairPlan {
-            pair_class_days: Vec::new(),
-            tolerance_days: 0.0,
-            pairs: None,
-        },
-        half_window: cfg.phase_linking.half_window,
-        strides: Strides { y: 1, x: 1 },
-        bounds: None,
-        nisar_geometry_group: None,
-        nisar_ellipsoidal_dem_file: None,
+        .as_deref()
+        .context("split-spectrum ionosphere needs input_options.subdataset")?;
+    let subdataset = side_band_subdataset(main)?;
+    for path in &cfg.cslc_file_list {
+        require_side_band(path, &path.display().to_string(), &subdataset)?;
+    }
+    let mut side = cfg.clone();
+    side.input_options.subdataset = Some(subdataset);
+    side.input_options.wavelength = None;
+    side.work_directory = cfg.work_directory.join(SIDE_BAND_DIRECTORY);
+    side.layover_shadow_mask_files = Vec::new();
+    side.mask_file = None;
+    side.correction_options = Default::default();
+    side.polarimetry = Default::default();
+    side.timeseries_options.reference_point = None;
+    side.timeseries_options.estimate_dem_error = false;
+    side.timeseries_options.separate_scatterers = false;
+    side.timeseries_options.write_velocity_uncertainty = false;
+    side.output_options.min_reference_component_fraction = None;
+    Ok(side)
+}
+
+fn side_band_frequency(side: &DisplacementWorkflow) -> Result<f64> {
+    let path = side
+        .cslc_file_list
+        .first()
+        .context("cslc_file_list is empty")?;
+    let subdataset = side.input_options.subdataset.as_deref().unwrap_or_default();
+    Ok(dolphin_io::nisar::read_nisar_band_metadata(path, subdataset)?.center_frequency_hz)
+}
+
+/// One date's smoothed ionospheric phase in the main band, radians
+/// (`estimate_pair_ionosphere`). Zero and non-finite displacements are nodata.
+fn date_screen(
+    main: ArrayView2<'_, f32>,
+    mut side: Array2<f32>,
+    frequencies: Frequencies,
+    reference: Option<(usize, usize)>,
+) -> Result<Array2<f64>> {
+    if let Some(point) = reference {
+        let offset = reference_offset(side.view(), point)
+            .context("no valid frequencyB pixel near the reference point to reference it to")?;
+        side.mapv_inplace(|value| value - offset);
+    }
+    let valid = ndarray::Zip::from(main)
+        .and(&side)
+        .map_collect(|&a, &b| a.is_finite() && b.is_finite() && a != 0.0 && b != 0.0);
+    ensure!(
+        valid.iter().any(|&v| v),
+        "no pixel is valid in both frequencyA and frequencyB"
+    );
+    let ionosphere = ndarray::Zip::from(main)
+        .and(&side)
+        .map_collect(|&a, &b| dispersive_phase(a, b, frequencies));
+    Ok(smooth(&nearest_fill(&ionosphere, &valid)))
+}
+
+/// The side band's displacement at the reference pixel, or the median of the valid
+/// pixels in the smallest window around it that has any.
+fn reference_offset(side: ArrayView2<'_, f32>, (row, col): (usize, usize)) -> Option<f32> {
+    if side[(row, col)].is_finite() {
+        return Some(side[(row, col)]);
+    }
+    let (rows, cols) = side.dim();
+    REFERENCE_WINDOWS.iter().find_map(|&half| {
+        let window = side.slice(s![
+            row.saturating_sub(half)..rows.min(row + half + 1),
+            col.saturating_sub(half)..cols.min(col + half + 1)
+        ]);
+        let mut values: Vec<f32> = window
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v != 0.0)
+            .collect();
+        values.sort_by(f32::total_cmp);
+        let middle = values.len() / 2;
+        match values.len() {
+            0 => None,
+            n if n % 2 == 1 => Some(values[middle]),
+            _ => Some((values[middle - 1] + values[middle]) / 2.0),
+        }
     })
 }
 
-fn file_stem(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default()
-        .to_owned()
+/// Dispersive phase of the main band from both bands' displacements in metres: the
+/// second row of the inverse of `[[1, 1], [f_B/f_A, f_A/f_B]]` applied to their phases
+/// (`estimate_iono_main_side`).
+fn dispersive_phase(main: f32, side: f32, f: Frequencies) -> f64 {
+    let phase_main = f64::from(main) / phase_to_metres(SPEED_OF_LIGHT / f.main);
+    let phase_side = f64::from(side) / phase_to_metres(SPEED_OF_LIGHT / f.side);
+    let ratio = f.side / f.main;
+    (phase_side - ratio * phase_main) / (1.0 / ratio - ratio)
 }
 
-/// The output grid's extent, padded on every side by `pad_m` so the low-pass near the
-/// output edges has support (clipped to the product grid by the caller).
-fn padded_envelope(geo: GeoInfo, (rows, cols): (usize, usize), pad_m: f64) -> Envelope {
-    let gt = geo.geotransform;
-    let (x0, x1) = (gt[0], gt[0] + cols as f64 * gt[1]);
-    let (y0, y1) = (gt[3], gt[3] + rows as f64 * gt[5]);
-    Envelope::Projected([
-        x0.min(x1) - pad_m,
-        y0.min(y1) - pad_m,
-        x0.max(x1) + pad_m,
-        y0.max(y1) + pad_m,
-    ])
+/// Every invalid pixel takes the value of the nearest valid one (`_nn_fill`).
+fn nearest_fill(values: &Array2<f64>, valid: &Array2<bool>) -> Array2<f64> {
+    let nearest = dolphin_unwrap::nearest_pixels(&valid.mapv(u32::from), 1);
+    nearest.mapv(|pixel| values[pixel])
 }
 
-/// Fill one pair's gaps: normalized convolution at the low-pass cutoff, then the pair
-/// median. All NaN when no pixel was estimated (the pair then stays out of the solve).
-fn fill_pair(
-    estimate: &Array2<f64>,
-    pixel_spacing_m: [f64; 2],
-    lowpass_wavelength_m: f64,
-    (reference, secondary): (usize, usize),
-) -> Result<(Array2<f64>, PairSummary)> {
-    let total = estimate.len().max(1) as f64;
-    let valid = estimate.mapv(f64::is_finite);
-    let mut finite: Vec<f64> = estimate.iter().copied().filter(|v| v.is_finite()).collect();
-    let estimated = finite.len();
-    let Some(median) = median(&mut finite) else {
-        let summary = PairSummary {
-            reference,
-            secondary,
-            estimated_fraction: 0.0,
-            convolution_filled_fraction: 0.0,
-            median_filled_fraction: 0.0,
-            std_rad: None,
-            used: false,
-        };
-        return Ok((estimate.clone(), summary));
+/// `scipy.ndimage.gaussian_filter` at [`SMOOTH_SIGMA_PX`] with its default reflected
+/// edges.
+fn smooth(values: &Array2<f64>) -> Array2<f64> {
+    let radius = (TRUNCATE * SMOOTH_SIGMA_PX + 0.5) as isize;
+    let mut kernel: Vec<f64> = (-radius..=radius)
+        .map(|offset| (-0.5 * (offset as f64 / SMOOTH_SIGMA_PX).powi(2)).exp())
+        .collect();
+    let total: f64 = kernel.iter().sum();
+    kernel.iter_mut().for_each(|weight| *weight /= total);
+    let along = |values: &Array2<f64>, axis: Axis| {
+        let mut out = values.clone();
+        for mut lane in out.lanes_mut(axis) {
+            let input = lane.to_vec();
+            let n = input.len() as isize;
+            for (at, value) in lane.iter_mut().enumerate() {
+                *value = kernel
+                    .iter()
+                    .zip(-radius..=radius)
+                    .map(|(weight, offset)| {
+                        let k = (at as isize + offset).rem_euclid(2 * n);
+                        weight * input[k.min(2 * n - 1 - k) as usize]
+                    })
+                    .sum();
+            }
+        }
+        out
     };
-    let convolved = masked_gaussian_fill(
-        estimate.view(),
-        valid.view(),
-        lowpass_wavelength_m,
-        pixel_spacing_m,
-        FILL_MIN_WEIGHT,
-    )
-    .map_err(anyhow::Error::msg)
-    .context("filling the split-spectrum ionosphere gaps")?;
-    let convolution_filled = convolved.iter().filter(|v| v.is_finite()).count() - estimated;
-    let filled = convolved.mapv(|value| if value.is_finite() { value } else { median });
-    let summary = PairSummary {
-        reference,
-        secondary,
-        estimated_fraction: estimated as f64 / total,
-        convolution_filled_fraction: convolution_filled as f64 / total,
-        median_filled_fraction: (estimate.len() - estimated - convolution_filled) as f64 / total,
-        std_rad: Some(std_dev(&finite)),
-        used: true,
-    };
-    Ok((filled, summary))
+    along(&along(values, Axis(0)), Axis(1))
 }
 
-/// Per-date screens `(n_dates, rows, cols)` from the pair screens, date 0 zero; NaN
-/// where a date cannot be solved.
-fn invert_screens(
-    pairs: &[(usize, usize)],
-    screens: &[Array2<f64>],
-    n_dates: usize,
-) -> Result<Array3<f64>> {
-    let (rows, cols) = screens.first().context("no interferogram pairs")?.dim();
-    let mut dphi = Array3::<f64>::zeros((pairs.len(), rows, cols));
-    for (mut band, screen) in dphi.outer_iter_mut().zip(screens) {
-        band.assign(screen);
-    }
-    let incidence = get_incidence_matrix(pairs);
-    ensure!(
-        incidence.ncols() + 1 == n_dates,
-        "the interferogram network covers {} of {n_dates} dates",
-        incidence.ncols() + 1
-    );
-    let solved = invert_stack(incidence.view(), dphi.view(), None);
-    let mut per_date = Array3::<f64>::zeros((n_dates, rows, cols));
-    per_date.slice_mut(s![1.., .., ..]).assign(&solved);
-    Ok(per_date)
-}
-
-/// Whether every date has a solved pixel. Each used pair is filled over the whole grid, so
-/// the dates are solved everywhere or, when the used pairs leave one unconnected, nowhere.
-fn is_solved(per_date: &Array3<f64>) -> bool {
-    per_date
-        .outer_iter()
-        .all(|screen| screen.iter().any(|v| v.is_finite()))
-}
-
-/// Resample each date onto the output grid and convert phase (rad) to apparent LOS
-/// metres; unsolved pixels carry no correction.
-fn to_output_delay(
-    per_date: &Array3<f64>,
+/// Bilinear warp of one side-band date onto the main band's grid (`resample_to_match`),
+/// nodata (zero or non-finite) as NaN on both sides.
+fn resample(
+    side: ArrayView2<'_, f64>,
     source: GeoInfo,
     target: GeoInfo,
     shape: (usize, usize),
-    wavelength_m: f64,
-) -> (Array3<f64>, Vec<DateSummary>) {
-    let metres_per_radian = -wavelength_m / (4.0 * std::f64::consts::PI);
-    let mut delay = Array3::<f64>::zeros((per_date.dim().0, shape.0, shape.1));
-    let mut dates = Vec::with_capacity(per_date.dim().0);
-    for (index, (screen, mut out)) in per_date
-        .outer_iter()
-        .zip(delay.outer_iter_mut())
-        .enumerate()
-    {
-        let resampled = resample_bilinear(screen, source.geotransform, target.geotransform, shape);
-        let unsolved_pixels = resampled.iter().filter(|v| !v.is_finite()).count();
-        Zip::from(&mut out).and(&resampled).for_each(|out, &phase| {
-            *out = if phase.is_finite() {
-                phase * metres_per_radian
-            } else {
-                0.0
-            };
-        });
-        dates.push(date_summary(index, out.view(), unsolved_pixels));
-    }
-    if dates.iter().any(|date| date.unsolved_pixels > 0) {
-        tracing::warn!(
-            stage = "split_spectrum_ionosphere",
-            unsolved = ?dates.iter().map(|d| d.unsolved_pixels).collect::<Vec<_>>(),
-            "per-date screen unsolved at some pixels; no ionospheric correction there"
-        );
-    }
-    (delay, dates)
+) -> Result<Array2<f32>> {
+    let values = side.mapv(|v| match v == 0.0 {
+        true => f32::NAN,
+        false => v as f32,
+    });
+    let from = memory_raster(values, source)?;
+    let to = memory_raster(Array2::from_elem(shape, f32::NAN), target)?;
+    gdal::raster::reproject(&from, &to)?;
+    let (_, values) = to
+        .rasterband(1)?
+        .read_band_as::<f32>()?
+        .into_shape_and_vec();
+    Ok(Array2::from_shape_vec(shape, values)?)
 }
 
-fn date_summary(
-    index: usize,
-    screen: ndarray::ArrayView2<f64>,
-    unsolved_pixels: usize,
-) -> DateSummary {
-    let mm: Vec<f64> = screen.iter().map(|metres| metres * 1000.0).collect();
-    let mean = mm.iter().sum::<f64>() / mm.len().max(1) as f64;
-    let (low, high) = mm
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
-            (lo.min(v), hi.max(v))
-        });
-    DateSummary {
-        index,
-        mean_mm: mean,
-        std_mm: std_dev(&mm),
-        range_mm: high - low,
-        unsolved_pixels,
-    }
-}
-
-fn write_summary(work_directory: &Path, summary: &Summary) -> Result<()> {
-    let path = work_directory.join(SUMMARY_FILENAME);
-    std::fs::write(&path, serde_json::to_string_pretty(summary)?)
-        .with_context(|| format!("writing {}", path.display()))
-}
-
-fn median(values: &mut [f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_by(f64::total_cmp);
-    let half = values.len() / 2;
-    Some(match values.len() % 2 {
-        1 => values[half],
-        _ => (values[half - 1] + values[half]) / 2.0,
-    })
-}
-
-fn std_dev(values: &[f64]) -> f64 {
-    let n = values.len().max(1) as f64;
-    let mean = values.iter().sum::<f64>() / n;
-    (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt()
+fn memory_raster(values: Array2<f32>, geo: GeoInfo) -> Result<Dataset> {
+    let (rows, cols) = values.dim();
+    let mut dataset = DriverManager::get_driver_by_name("MEM")?
+        .create_with_band_type::<f32, _>("", cols, rows, 1)?;
+    dataset.set_geo_transform(&geo.geotransform)?;
+    dataset.set_spatial_ref(&SpatialRef::from_epsg(geo.epsg)?)?;
+    let mut band = dataset.rasterband(1)?;
+    band.set_no_data_value(Some(f64::NAN))?;
+    let mut buffer = Buffer::new((cols, rows), values.into_iter().collect::<Vec<f32>>());
+    band.write((0, 0), (cols, rows), &mut buffer)?;
+    Ok(dataset)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::Axis;
 
-    /// A chain network inverts to the running sum of the pair screens, and a redundant
-    /// network to their least-squares fit: the sign and datum the run's own
-    /// displacement inversion uses.
+    const F: Frequencies = Frequencies {
+        main: 1.239e9,
+        side: 1.2935e9,
+    };
+
+    /// Motion moves both bands' displacement alike and comes out as no ionosphere; a
+    /// 1/f² delay comes out as itself.
     #[test]
-    fn pair_screens_invert_to_date_screens() {
-        let truth = [0.0, 1.5, -0.5, 2.0];
-        let pairs = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)];
-        let screens: Vec<Array2<f64>> = pairs
-            .iter()
-            .map(|&(i, j)| Array2::from_elem((2, 3), truth[j] - truth[i]))
-            .collect();
-        let per_date = invert_screens(&pairs, &screens, 4).unwrap();
-        for (date, &expected) in truth.iter().enumerate() {
-            for value in per_date.index_axis(Axis(0), date) {
-                assert!((value - expected).abs() < 1e-12, "date {date}: {value}");
+    fn bands_separate_motion_from_ionosphere() {
+        assert!(dispersive_phase(0.02, 0.02, F).abs() < 1e-5);
+        let ionosphere = 0.03_f32;
+        let side = ionosphere * (F.main / F.side).powi(2) as f32;
+        let phase = dispersive_phase(ionosphere, side, F);
+        let metres = phase * phase_to_metres(SPEED_OF_LIGHT / F.main);
+        assert!((metres - 0.03).abs() < 1e-6, "{metres}");
+    }
+
+    /// DISP-NI's `estimate_pair_ionosphere` on two dates, one of them with no side band
+    /// at the reference pixel, on every pixel it does not blank.
+    #[test]
+    fn matches_disp_ni() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/nisar_ionosphere.json")).unwrap();
+        let array = |values: &serde_json::Value, shape: &str| {
+            let shape: (usize, usize) = serde_json::from_value(fixture[shape].clone()).unwrap();
+            let values: Vec<Option<f64>> = serde_json::from_value(values.clone()).unwrap();
+            let values = values.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+            Array2::from_shape_vec(shape, values).unwrap()
+        };
+        let grid = |name: &str| GeoInfo {
+            epsg: serde_json::from_value(fixture["epsg"].clone()).unwrap(),
+            geotransform: serde_json::from_value(fixture[name].clone()).unwrap(),
+        };
+        let main = array(&fixture["main"], "main_shape").mapv(|v| v as f32);
+        let reference = serde_json::from_value(fixture["reference"].clone()).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let side = resample(
+                array(&case["side"], "side_shape").view(),
+                grid("side_geotransform"),
+                grid("main_geotransform"),
+                main.dim(),
+            )
+            .unwrap();
+            let screen = date_screen(main.view(), side, F, Some(reference)).unwrap();
+            let expected = array(&case["ionosphere"], "main_shape");
+            assert!(expected.iter().filter(|v| v.is_finite()).count() > 1000);
+            for (at, &value) in expected.indexed_iter().filter(|(_, v)| v.is_finite()) {
+                assert!(
+                    (screen[at] - value).abs() < 1e-4,
+                    "{at:?}: {} against {value}",
+                    screen[at]
+                );
             }
         }
-    }
-
-    /// The rate σ uses only the pairs the screen solve used: with (0,2) unestimated the
-    /// dates are the chain sums, and the OLS slope over dates at 0.5 and 1 yr is
-    /// 2·(φ12 − 0) so σ_v = 2·σ12, independent of σ01.
-    #[test]
-    fn rate_sigma_leaves_out_unestimated_pairs() {
-        let pairs = [(0, 1), (1, 2), (0, 2)];
-        let sigmas = [
-            Array2::from_elem((1, 2), 0.3),
-            Array2::from_elem((1, 2), 0.1),
-            Array2::from_elem((1, 2), f64::NAN),
-        ];
-        let t0 = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .to_utc();
-        let year = chrono::Duration::seconds((365.25 * 86_400.0) as i64);
-        let utc = [t0, t0 + year / 2, t0 + year];
-        let sigma = rate_sigma(&pairs, &sigmas, &utc).unwrap();
-        for value in &sigma {
-            assert!((value - 0.2).abs() < 1e-9, "{value}");
-        }
-    }
-
-    /// A pair with no estimated pixel stays out of the solve; the bandwidth-2 network
-    /// still reaches every date.
-    #[test]
-    fn a_dropped_pair_is_bridged_by_the_network() {
-        let truth = [0.0, 1.0, 3.0];
-        let pairs = [(0, 1), (0, 2), (1, 2)];
-        let mut screens: Vec<Array2<f64>> = pairs
-            .iter()
-            .map(|&(i, j)| Array2::from_elem((1, 1), truth[j] - truth[i]))
-            .collect();
-        screens[1].fill(f64::NAN);
-        let per_date = invert_screens(&pairs, &screens, 3).unwrap();
-        assert!((per_date[(2, 0, 0)] - 3.0).abs() < 1e-12);
-    }
-
-    /// With every pair of one date unestimated no date is solved, and the correction must
-    /// not be reported as applied.
-    #[test]
-    fn a_date_no_pair_reaches_leaves_the_run_unsolved() {
-        let pairs = [(0, 1), (0, 2), (1, 2)];
-        let mut screens = vec![Array2::from_elem((1, 1), 1.0); 3];
-        assert!(is_solved(&invert_screens(&pairs, &screens, 3).unwrap()));
-        screens[0].fill(f64::NAN);
-        screens[2].fill(f64::NAN);
-        assert!(!is_solved(&invert_screens(&pairs, &screens, 3).unwrap()));
-    }
-
-    /// Gaps take the normalized-convolution fill near data and the pair median beyond
-    /// it; estimated pixels keep their values.
-    #[test]
-    fn gaps_are_filled_and_estimates_kept() {
-        let mut estimate = Array2::from_elem((40, 40), 2.0);
-        estimate.slice_mut(s![10..14, 10..14]).fill(f64::NAN);
-        estimate[(0, 0)] = 2.5;
-        let (filled, summary) = fill_pair(&estimate, [10.0, 10.0], 100.0, (0, 1)).unwrap();
-        assert!(filled.iter().all(|v| v.is_finite()));
-        assert_eq!(filled[(0, 0)], 2.5);
-        assert!((filled[(12, 12)] - 2.0).abs() < 0.05);
-        assert!(summary.used && summary.convolution_filled_fraction > 0.0);
-    }
-
-    /// Phase converts to apparent LOS metres as `subtract_delay` expects: subtracting
-    /// the delay removes exactly the phase.
-    #[test]
-    fn delay_subtracts_the_phase() {
-        let wavelength = 0.2384;
-        let per_date = Array3::from_shape_vec((2, 1, 1), vec![0.0, 1.25]).unwrap();
-        let geo = GeoInfo {
-            epsg: 32611,
-            geotransform: [0.0, 10.0, 0.0, 10.0, 0.0, -10.0],
-        };
-        let (delay, _) = to_output_delay(&per_date, geo, geo, (1, 1), wavelength);
-        let mut displacement = Array3::from_elem((1, 1, 1), 1.25);
-        dolphin_corrections::subtract_delay(&mut displacement, delay.view(), wavelength).unwrap();
-        assert!(displacement[(0, 0, 0)].abs() < 1e-12);
     }
 }

@@ -13,10 +13,12 @@ homepage.workspace = true
 [dependencies]
 dolphin-core.workspace = true
 dolphin-corrections.workspace = true
+dolphin-unwrap.workspace = true
 ndarray = { workspace = true, features = ["rayon"] }
 num-complex.workspace = true
 rayon.workspace = true
 rustfft.workspace = true
+delaunator = "1"
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

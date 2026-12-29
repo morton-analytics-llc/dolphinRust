@@ -99,9 +99,7 @@ enum Command {
         no_ionosphere: bool,
     },
     /// Build a geocoded NISAR stack from raw NISAR L1 RSLC on ASF (no GSLC),
-    /// in the NISAR GSLC layout that `input_type: l1_nisar` reads. The
-    /// earliest date is the stack reference; every later date is
-    /// coregistered to it (residual amplitude offsets).
+    /// in the NISAR GSLC layout that `input_type: l1_nisar` reads.
     Nisar {
         /// Track (relative orbit).
         #[arg(long)]
@@ -195,6 +193,7 @@ fn main() -> Result<()> {
                 keep_raw,
                 phase_layers,
                 ionosphere: !no_ionosphere,
+                backscatter_looks: Some(DisplacementWorkflow::disp_s1().output_options.strides),
             };
             cslc(&request)
         }
@@ -235,10 +234,10 @@ fn main() -> Result<()> {
                 cache_dir: cache,
                 output_dir: out,
                 ionosphere: !no_ionosphere,
-                reference: None,
+                backscatter_looks: Some(DisplacementWorkflow::disp_nisar().output_options.strides),
             };
             let client = dolphin_l1::rslc::AsfClient::from_env()?;
-            print_outputs(&dolphin_l1::nisar_stack::process_coregistered_stack(
+            print_outputs(&dolphin_l1::nisar_stack::process_nisar_stack(
                 &client, &request,
             )?);
             Ok(())

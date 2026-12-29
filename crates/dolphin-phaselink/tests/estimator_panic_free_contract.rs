@@ -1,4 +1,4 @@
-//! Contract: `estimator.rs`'s `PhaseAngleLinearization` prepare/apply path carries no
+//! Contract: `estimator.rs` carries no
 //! `unwrap`/`expect`/`panic!` on the happy path (CLAUDE.md, "Result-based errors in
 //! library code"). Issue #98: `apply` reached for `gamma_inverse` with an `expect` that
 //! held only by convention — nothing in the type system stopped an `Emi` branch from
