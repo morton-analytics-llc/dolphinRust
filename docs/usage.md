@@ -82,8 +82,8 @@ dolphin v0.35.0, which has no product-type field.
 > tropospheric corrections land in a later v1.3.0 loop. Treat NISAR displacement as
 > provisional until then.
 
-Several Sentinel-1 bursts in one run are stitched onto one grid before unwrapping; this has not
-been compared with dolphin yet.
+Several Sentinel-1 bursts in one run are stitched onto one grid before unwrapping, as
+dolphin does.
 
 ## 3. Configuration
 

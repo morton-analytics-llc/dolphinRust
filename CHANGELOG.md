@@ -47,6 +47,13 @@ All notable changes to dolphinRust are documented here. The format follows
   Displacement uses the co-polarised channel, as DISP-S1 and DISP-NI do.
 
 ### Fixed
+- **Coherence at a burst seam follows dolphin.** Where a later burst had linked phase but no
+  temporal coherence, the stitched layer had none either; it now keeps the earlier burst's, as
+  `gdal_merge.py` does. Each burst's ministacks are averaged before stitching, and a pixel without
+  coherence in one of them has none in the average.
+- **More than one ministack follows dolphin.** A pixel missing in any layer, the carried
+  compressed SLCs included, is left out of the whole ministack, and phase similarity is taken over
+  the last ministack's dates.
 - **A run whose bursts are all excluded fails with a typed error that names them** (issue #294).
   When every burst was dropped as `globally_all_nonfinite` (no finite pixel in the processing
   window), `run_displacement` reported `cslc_file_list is empty`, which points at the stack

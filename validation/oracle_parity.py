@@ -46,8 +46,13 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def crop(source: Path, destination: Path, window: tuple[int, int, int, int]) -> None:
-    """Copy `source` with every `/data` raster cut to `window`."""
+# HDF5 dimension scales point at datasets of the source file, so a copy makes its own:
+# without them GDAL opens the crop without its position.
+DIMENSION_SCALE_ATTRIBUTES = {"CLASS", "NAME", "DIMENSION_LIST", "REFERENCE_LIST"}
+
+
+def crop(source: Path, destination: Path, window: tuple[int, int, int, int], leave_out=()) -> None:
+    """Copy `source` with every `/data` raster cut to `window`, except those in `leave_out`."""
     row0, col0, rows, cols = window
     with h5py.File(source, "r") as src, h5py.File(destination, "w") as dst:
         for key, value in src.attrs.items():
@@ -59,8 +64,12 @@ def crop(source: Path, destination: Path, window: tuple[int, int, int, int]) -> 
         for key, value in src["data"].attrs.items():
             data.attrs[key] = value
         shape = src["data/VV"].shape
+        rasters = []
         for name, dataset in src["data"].items():
+            if name in leave_out:
+                continue
             if dataset.shape == shape:
+                rasters.append(name)
                 values = dataset[row0 : row0 + rows, col0 : col0 + cols]
             elif name == "x_coordinates":
                 values = dataset[col0 : col0 + cols]
@@ -70,7 +79,12 @@ def crop(source: Path, destination: Path, window: tuple[int, int, int, int]) -> 
                 values = dataset[()]
             out = data.create_dataset(name, data=values)
             for key, value in dataset.attrs.items():
-                out.attrs[key] = value
+                if key not in DIMENSION_SCALE_ATTRIBUTES:
+                    out.attrs[key] = value
+        for axis, name in enumerate(["y_coordinates", "x_coordinates"]):
+            data[name].make_scale(name)
+            for raster in rasters:
+                data[raster].dims[axis].attach_scale(data[name])
 
 
 def build(args: argparse.Namespace) -> None:

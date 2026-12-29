@@ -21,7 +21,10 @@
 
 use dolphin_core::config::{CompressedSlcPlan, ShpMethod};
 use dolphin_core::{Cf64, HalfWindow, StridedBlockManager, Strides};
-use dolphin_phaselink::{compress, AverageCoherenceAggregate, ComputeEngine, FusedParams};
+use dolphin_phaselink::{
+    all_non_finite_acquisition_indices, compress, AverageCoherenceAggregate, ComputeEngine,
+    FusedParams,
+};
 use dolphin_ps::{fill_ps_pixels, ps_fill_sources, AmplitudeStats, PsResult};
 use dolphin_shp::{estimate_neighbors_glrt, estimate_neighbors_ks, refine_neighbors_shape};
 use dolphin_stack::{MiniStack, MiniStackPlanner};
@@ -1109,6 +1112,35 @@ struct MinistackResult {
     closure_phase: Option<Array3<f64>>,
 }
 
+impl MinistackResult {
+    /// A ministack no pixel of which has every layer: dolphin skips such a block
+    /// (`workflows/single.py`), which leaves its outputs at nodata.
+    fn nodata(
+        (nslc, rows, cols): (usize, usize, usize),
+        num_real: usize,
+        cfg: &SequentialConfig,
+    ) -> Self {
+        let missing = Cf64::new(f64::NAN, f64::NAN);
+        let out = cfg.strides.out_shape((rows, cols));
+        let layers = |count| Array3::from_elem((count, out.0, out.1), f64::NAN);
+        Self {
+            cpx: Array3::from_elem((nslc, out.0, out.1), missing),
+            compressed: Array2::from_elem((rows, cols), missing),
+            temp_coh: Array2::from_elem(out, f64::NAN),
+            average_coherence: cfg
+                .compute_average_coherence
+                .then(|| AverageCoherenceAggregate {
+                    sum: Array2::zeros(out),
+                    count: Array2::zeros(out),
+                }),
+            crlb_sigma: cfg.compute_crlb.then(|| layers(num_real)),
+            closure_phase: cfg
+                .compute_closure_phase
+                .then(|| layers(nslc.saturating_sub(2))),
+        }
+    }
+}
+
 /// Phase-link a combined ministack and compress it to one SLC, plus its
 /// temporal coherence and (optionally) the CRLB / closure-phase quality layers.
 fn link_and_compress(
@@ -1122,14 +1154,19 @@ fn link_and_compress(
 ) -> Result<MinistackResult, &'static str> {
     let output_reference_idx = ms.resolved_output_reference_idx()?;
     let compressed_reference_idx = ms.resolved_compressed_reference_idx()?;
+    let real = combined.slice(s![ms.num_compressed.., .., ..]);
+    let support = layer_support(combined, valid_mask);
+    if support
+        .as_ref()
+        .is_some_and(|support| !support.iter().any(|&inside| inside))
+        && all_non_finite_acquisition_indices(real).is_empty()
+    {
+        return Ok(MinistackResult::nodata(combined.dim(), real.dim().0, cfg));
+    }
     // SHP neighbors are selected from the real acquisitions only; the carried
     // compressed SLCs are projections, not observations, so their amplitude
     // statistics would not describe the scatterer.
-    let neighbors = shp_neighbors(
-        combined.slice(s![ms.num_compressed.., .., ..]),
-        cfg,
-        shp_statistics,
-    );
+    let neighbors = shp_neighbors(real, cfg, shp_statistics);
     let interior = BorderInterior::of(cfg, (combined.dim().1, combined.dim().2));
     let compute = |input: ArrayView3<Cf64>| {
         // dolphin's `mask_input_ps`: PS pixels are left out of covariance so
@@ -1149,11 +1186,15 @@ fn link_and_compress(
             fused_params(ms, cfg, output_reference_idx),
         )?;
         if let Some(ps) = ps {
+            let filled = match support.as_ref() {
+                Some(support) => &ps.mask & support,
+                None => ps.mask.to_owned(),
+            };
             fill_ps_pixels(
                 &mut fused.cpx_phase,
                 &mut fused.temporal_coherence,
                 input,
-                ps.mask.view(),
+                filled.view(),
                 cfg.strides,
                 output_reference_idx,
                 Some(ps.mean.view()),
@@ -1170,8 +1211,8 @@ fn link_and_compress(
         );
         Ok::<_, &'static str>((fused, compressed))
     };
-    let (fused, compressed) = match valid_mask {
-        Some(mask) => compute(mask_stack(combined, mask).view())?,
+    let (fused, compressed) = match support.as_ref() {
+        Some(support) => compute(mask_stack(combined, support.view()).view())?,
         None => compute(combined)?,
     };
     let mut result = MinistackResult {
@@ -1186,15 +1227,33 @@ fn link_and_compress(
             .map(|sigma| sigma.slice(s![ms.num_compressed.., .., ..]).to_owned()),
         closure_phase: fused.closure_phase,
     };
-    if let Some(mask) = valid_mask {
-        let validity = looked_validity(Some(mask), mask.dim(), cfg.strides);
+    if let Some(support) = support {
+        let validity = looked_validity(Some(support.view()), support.dim(), cfg.strides);
         apply_output_validity(&mut result, validity.view());
-        mask_native_complex(&mut result.compressed, mask);
+        mask_native_complex(&mut result.compressed, support.view());
     }
     if let Some(interior) = interior {
         interior.blank_products(&mut result);
     }
     Ok(result)
+}
+
+/// Pixels inside `valid_mask` with a value in every layer, or `None` when that is
+/// all of them. dolphin leaves a pixel that is NaN in any layer, a carried
+/// compressed SLC included, out of the whole ministack (`phase_link/_core.py`).
+fn layer_support(
+    stack: ArrayView3<Cf64>,
+    valid_mask: Option<ArrayView2<bool>>,
+) -> Option<Array2<bool>> {
+    let (_, rows, cols) = stack.dim();
+    let mut support = valid_mask.map_or_else(
+        || Array2::from_elem((rows, cols), true),
+        |mask| mask.to_owned(),
+    );
+    for layer in stack.outer_iter() {
+        support.zip_mut_with(&layer, |inside, value| *inside &= !value.is_nan());
+    }
+    (!support.iter().all(|&inside| inside)).then_some(support)
 }
 
 fn mask_stack(stack: ArrayView3<Cf64>, valid_mask: ArrayView2<bool>) -> Array3<Cf64> {
@@ -1383,6 +1442,39 @@ mod tests {
             shp_method,
             shp_alpha: 0.001,
         }
+    }
+
+    /// dolphin leaves a pixel missing in one layer out of every layer.
+    #[test]
+    fn a_pixel_missing_on_one_date_is_left_out_of_every_date() {
+        let mut one_date = two_population_stack();
+        let mut every_date = one_date.clone();
+        one_date[(1, 2, 2)] = Cf64::new(f64::NAN, f64::NAN);
+        every_date
+            .slice_mut(s![..4, 2, 2])
+            .fill(Cf64::new(f64::NAN, f64::NAN));
+        let cfg = glrt_config(ShpMethod::Rect);
+        let link = |stack: &Array3<Cf64>| {
+            run_sequential(stack.slice(s![..4, .., ..]), &cfg, &cpu())
+                .unwrap()
+                .cpx_phase
+        };
+        let (one_date, every_date) = (link(&one_date), link(&every_date));
+        assert!(one_date[(0, 1, 1)].is_finite());
+        ndarray::Zip::from(&one_date)
+            .and(&every_date)
+            .for_each(|a, b| assert!(a == b || (a.is_nan() && b.is_nan())));
+    }
+
+    /// A tile where every date has data but no pixel has every date is nodata.
+    #[test]
+    fn a_stack_without_a_complete_pixel_is_nodata() {
+        let mut stack = two_population_stack();
+        let missing = Cf64::new(f64::NAN, f64::NAN);
+        stack.slice_mut(s![0, .., ..3]).fill(missing);
+        stack.slice_mut(s![1, .., 3..]).fill(missing);
+        let output = run_sequential(stack.view(), &glrt_config(ShpMethod::Rect), &cpu()).unwrap();
+        assert!(output.cpx_phase.iter().all(|z| z.is_nan()));
     }
 
     /// Dim left half (amplitude 1), bright right half (6), and the dim column

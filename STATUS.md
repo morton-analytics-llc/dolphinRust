@@ -28,7 +28,8 @@ GroundPulse runs the engine in production from a pinned submodule. Merging here 
 [validation/nasa/README.md](validation/nasa/README.md) has the versions, methods and numbers:
 
 - Sentinel-1 geocoding, static layers and backscatter against COMPASS, ISCE3 and RTC-S1
-- displacement against dolphin, on one burst, one ministack and one SNAPHU tile
+- displacement against dolphin, on one burst and on two stitched bursts, with one and with two
+  ministacks, on one SNAPHU tile
 - NISAR interferograms, covariance and ionosphere against `nisar.workflows` and DISP-NI
 - NISAR products and Sentinel-1 rates against the ones NASA publishes
 - Sentinel-1 rates against GNSS by JPL's rule, and heights against lidar
@@ -39,7 +40,7 @@ and holds the native unwrapper to SNAPHU (`validation/native_unwrap_parity.py`).
 
 ## Not compared
 
-- burst stitching, more than one ministack, and SNAPHU on more than one tile
+- SNAPHU on more than one tile
 - OPERA's published CSLC-S1 and RTC-S1 products
 - the ionosphere layer of NISAR interferogram products, which is not ported
 

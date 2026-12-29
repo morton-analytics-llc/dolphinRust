@@ -42,8 +42,8 @@ tolerances (not bit-exactness):
   coherent windows sampled were tectonically stable (deformation at the cross-engine noise
   floor), so the scale regression is signal-limited there. Absolute scale is confirmed on the
   synthetic tier (a = 1.0000); a high-coherence *deforming* scene is the narrow follow-up.
-- **Multi-burst frame stitching** is implemented (frame mosaic by burst geotransform); not yet
-  compared with dolphin on the same input.
+- **Multi-burst frame stitching** matches dolphin on two adjacent bursts, at the seam and away
+  from it ([validation/nasa/README.md](validation/nasa/README.md)).
 - **tophu multi-scale unwrapping** is implemented and opt-in (`unwrap_method: tophu`), but on
   low-coherence scenes it does **not** beat SNAPHU — see
   [bench/UNWRAP.md](bench/UNWRAP.md). The default is `native`.

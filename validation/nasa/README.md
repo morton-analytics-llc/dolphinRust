@@ -99,6 +99,74 @@ compared with itself, with and without its rounding of the rasters it saves:
 
 `oracle_parity.py gate` holds both Montana crops to that in CI.
 
+## Burst stitching against dolphin
+
+`displacement.py crop` cuts a window from each date of a burst, and `reference`,
+`ours` and `compare` run as above on two bursts. T020-041086-IW2 and
+T020-041087-IW2 over Montana, 26 dates from 2025-05-24 to 2026-10-17, one
+ministack, one SNAPHU tile, 94 interferograms, 339 × 260 output pixels at 30 m.
+The input is the engine's own CSLCs for both, and dolphin's rounding is off. The
+seam is the overlap and the 15 output pixels around it, as far as the correlation
+window reaches; the rest is away from it.
+
+| | Seam, median | Seam, 99th percentile | Away, median | Away, 99th percentile |
+|---|---|---|---|---|
+| Linked phase, last date (rad) | 1.6e-5 | 5.3e-3 | 1.6e-5 | 6.5e-3 |
+| Temporal coherence | 1.1e-4 | 2.7e-4 | 1.0e-4 | 3.0e-4 |
+| Phase similarity | 3.0e-6 | 2.6e-3 | 3.0e-6 | 2.8e-3 |
+| Stitched interferogram, worst of 94 (rad) | 3.2e-5 | 8.6e-3 | 3.2e-5 | 9.0e-3 |
+| Displacement, last date (m) | 7.3e-8 | 5.9e-5 | 7.1e-8 | 5.1e-5 |
+
+| Pixels that differ, mean (worst) | Seam | Away |
+|---|---|---|
+| Unwrapped phase on another cycle, 94 interferograms | 0.05 % (1.2 %) | 0.03 % (0.42 %) |
+| In another connected component, 94 interferograms | 0.09 % (2.5 %) | 0.12 % (2.8 %) |
+| Displacement on another cycle, 25 dates | 0.07 % (0.31 %) | 0.04 % (0.18 %) |
+
+Footprints and persistent scatterers are identical. Component numbers are
+arbitrary, so a component is matched to the one it mostly overlaps. Isolated
+low-coherence pixels differ by up to half a cycle of linked phase in both regions.
+
+The comparison found one difference. Where the later burst had linked phase but no
+coherence, at its edge, the engine wrote no coherence; dolphin keeps the earlier
+burst's, because `gdal_merge.py` skips nodata. That was 568 pixels, all in the
+overlap, and is fixed: before it the seam's 99th percentile of temporal coherence
+was 0.72.
+
+## Two ministacks against dolphin
+
+The same input with `--ministack 13`, so the 26 dates make two ministacks. dolphin
+refuses DISP-S1's `last_per_ministack` plan for more than one, so both sides use
+dolphin's default, `always_first`.
+
+| | Seam, median | Seam, 99th percentile | Away, median | Away, 99th percentile |
+|---|---|---|---|---|
+| Linked phase, last date (rad) | 1.5e-5 | 2.8e-3 | 1.5e-5 | 2.5e-3 |
+| Temporal coherence | 1.2e-4 | 2.4e-4 | 1.2e-4 | 2.4e-4 |
+| Phase similarity | 4.1e-6 | 6.9e-4 | 4.2e-6 | 7.4e-4 |
+| Stitched interferogram, worst of 94 (rad) | 2.9e-5 | 4.3e-3 | 3.0e-5 | 3.6e-3 |
+| Displacement, last date (m) | 6.7e-8 | 2.4e-5 | 7.4e-8 | 2.9e-5 |
+
+| Pixels that differ, mean (worst) | Seam | Away |
+|---|---|---|
+| Unwrapped phase on another cycle, 94 interferograms | 0.02 % (0.40 %) | 0.09 % (5.2 %) |
+| In another connected component, 94 interferograms | 0.05 % (0.96 %) | 0.10 % (1.9 %) |
+| Displacement on another cycle, 25 dates | 0.02 % (0.08 %) | 0.04 % (0.26 %) |
+
+The 5.2 % is mostly one patch of 2,756 pixels in the interferogram 2025-10-03 to
+2026-06-01, a whole cycle off where the median correlation is 0.23. The five
+interferograms that differ most all include 2026-06-01.
+
+Two differences were found and fixed:
+
+- A pixel with no value in the carried compressed SLC still entered the covariance of
+  the other dates. dolphin leaves it out of the whole ministack. It changed linked
+  phase within three output pixels of a burst's edge.
+- Phase similarity was taken over every date. dolphin's `similarity_full` raster, the
+  one it unwraps with, takes the last ministack's dates only.
+
+SNAPHU on more than one tile has not been compared.
+
 ## NISAR interferogram against the InSAR workflow
 
 `nisar_insar.py reference` runs `nisar.workflows` with its default settings and
