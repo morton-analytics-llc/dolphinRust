@@ -3827,8 +3827,12 @@ struct Stitched {
 fn finish_burst_quality(cfg: &DisplacementWorkflow, burst: &mut BurstLink) {
     if cfg.phase_linking.write_phase_similarity || interpolation_uses_similarity(cfg) {
         let radius = similarity_search_radius(burst.days.len(), cfg.phase_linking.ministack_size);
+        // Over several ministacks `sequential.py` makes the layer it unwraps with
+        // (`similarity_full_*`) from the dates of the last one.
+        let last = burst.ministack_lengths.last().copied();
+        let first_date = burst.pl.dim().0 - last.unwrap_or(burst.pl.dim().0);
         let mut similarity = dolphin_phaselink::estimate_phase_similarity(
-            burst.pl.view(),
+            burst.pl.slice(s![first_date.., .., ..]),
             radius,
             dolphin_phaselink::PhaseSimilaritySummary::Median,
             (!is_single_reference_network(cfg)).then_some(3),
@@ -3859,6 +3863,17 @@ fn finish_burst_quality(cfg: &DisplacementWorkflow, burst: &mut BurstLink) {
             cols..shape.1.saturating_sub(cols).max(cols)
         ]);
         grow_nodata(interior);
+    }
+    // `sequential.py:_average_or_rename` averages the ministacks with nodata 0, so
+    // a pixel without coherence in one of them has none in the average.
+    for layer in &burst.ministack_temporal_coherence {
+        ndarray::Zip::from(&mut burst.temp_coh)
+            .and(layer)
+            .for_each(|average, &value| {
+                if average.is_finite() && (value.is_nan() || value == 0.0) {
+                    *average = 0.0;
+                }
+            });
     }
 }
 
@@ -3936,14 +3951,6 @@ fn stitch_bursts(
     );
     let mut temp_coh = Array2::<f64>::from_elem((frame.rows, frame.cols), f64::NAN);
     let mut covered = Array2::<bool>::from_elem((frame.rows, frame.cols), false);
-    let mut block_quality: Vec<_> = block_lengths
-        .iter()
-        .map(|_| Array2::from_elem((frame.rows, frame.cols), f64::NAN))
-        .collect();
-    let mut mixed_quality: Vec<_> = block_lengths
-        .iter()
-        .map(|_| Array2::from_elem((frame.rows, frame.cols), false))
-        .collect();
     let mut ownership = retain_correction_ownership
         .then(|| Array3::<u32>::from_elem((nslc, frame.rows, frame.cols), NO_BURST_OWNER));
     for b in &bursts {
@@ -3951,48 +3958,13 @@ fn stitch_bursts(
         let off = burst_offset(&frame, &b.geo);
         let owner =
             u32::try_from(b.coverage.burst_index).context("source burst index exceeds u32")?;
-        let mut start = 0;
-        for (block, &length) in block_lengths.iter().enumerate() {
-            for row in 0..b.pl.dim().1 {
-                for col in 0..b.pl.dim().2 {
-                    let count =
-                        b.pl.slice(s![start..start + length, row, col])
-                            .iter()
-                            .filter(|z| z.re.is_finite() && z.im.is_finite())
-                            .count();
-                    let point = (off.0 + row, off.1 + col);
-                    if count == length {
-                        block_quality[block][point] =
-                            b.ministack_temporal_coherence[block][(row, col)];
-                        mixed_quality[block][point] = false;
-                    } else if count != 0 {
-                        block_quality[block][point] = f64::NAN;
-                        mixed_quality[block][point] = true;
-                    }
-                }
-            }
-            start += length;
-        }
         match ownership.as_mut() {
             Some(ownership) => {
                 paste3_finite_complex_with_owner(&mut pl, ownership, &b.pl, off, owner);
             }
             None => paste3_finite_complex(&mut pl, &b.pl, off),
         }
-        for (point, quality) in temp_coh.indexed_iter_mut() {
-            let (sum, count) = block_quality
-                .iter()
-                .map(|layer| layer[point])
-                .filter(|value| value.is_finite())
-                .fold((0.0, 0usize), |(sum, count), value| {
-                    (sum + value, count + 1)
-                });
-            *quality = if mixed_quality.iter().any(|mixed| mixed[point]) || count == 0 {
-                f64::NAN
-            } else {
-                sum / count as f64
-            };
-        }
+        paste_coherence(&mut temp_coh, &b.temp_coh, off);
         let (rows, cols) = b.temp_coh.dim();
         let mut target = covered.slice_mut(s![off.0..off.0 + rows, off.1..off.1 + cols]);
         ndarray::Zip::from(&mut target)
@@ -4026,6 +3998,21 @@ fn paste2_finite(frame: &mut Array2<f64>, burst: &Array2<f64>, offset: (usize, u
         .and(burst)
         .for_each(|dst, &src| {
             if src.is_finite() {
+                *dst = src;
+            }
+        });
+}
+
+/// Zero is the nodata value of dolphin's coherence rasters, and `gdal_merge.py`
+/// skips it: an earlier burst's coherence stays where a later one has none.
+fn paste_coherence(frame: &mut Array2<f64>, burst: &Array2<f64>, offset: (usize, usize)) {
+    let (row, col) = offset;
+    let (rows, cols) = burst.dim();
+    let mut target = frame.slice_mut(s![row..row + rows, col..col + cols]);
+    ndarray::Zip::from(&mut target)
+        .and(burst)
+        .for_each(|dst, &src| {
+            if src.is_finite() && (src != 0.0 || dst.is_nan()) {
                 *dst = src;
             }
         });
@@ -5191,6 +5178,18 @@ mod tests {
     }
 
     #[test]
+    fn a_later_burst_without_coherence_keeps_the_earlier_ones() {
+        let mut second = seam_burst(0.7, 0.8);
+        second.temp_coh[(0, 0)] = 0.0;
+        second.coverage.burst_index = 1;
+        let phase = second.pl.clone();
+        let stitched = stitch_bursts(vec![seam_burst(0.0, 0.9), second], false).unwrap();
+        assert_eq!(stitched.pl, phase);
+        assert_eq!(stitched.temp_coh[(0, 0)], 0.9);
+        assert_eq!(stitched.temp_coh[(1, 1)], 0.8);
+    }
+
+    #[test]
     fn multiburst_complete_overwrite_restores_known_quality() {
         let first = seam_burst(0.0, 0.9);
         let mut partial = seam_burst(0.4, 0.8);
@@ -5209,7 +5208,7 @@ mod tests {
     }
 
     #[test]
-    fn multiburst_coherence_follows_complementary_ministack_owners() {
+    fn multiburst_coherence_is_each_bursts_own_average() {
         let mut first = seam_burst(0.0, 0.55);
         first.ministack_lengths = vec![1, 1];
         first.ministack_temporal_coherence = vec![
@@ -5227,7 +5226,7 @@ mod tests {
         second.ministack_temporal_coherence[1][(0, 0)] = f64::NAN;
         second.coverage.burst_index = 1;
         let stitched = stitch_bursts(vec![first, second], true).unwrap();
-        assert_eq!(stitched.temp_coh[(0, 0)], 0.5);
+        assert_eq!(stitched.temp_coh[(0, 0)], 0.8);
         assert!(stitched
             .pl
             .slice(s![.., 0, 0])
@@ -5249,7 +5248,7 @@ mod tests {
         second.coverage.burst_index = 1;
         let stitched = stitch_bursts(vec![first, second], true).unwrap();
         assert_eq!(stitched.pl[(0, 0, 0)], expected);
-        assert!(stitched.temp_coh[(0, 0)].is_nan());
+        assert_eq!(stitched.temp_coh[(0, 0)], 0.9);
         assert!(stitched.validity_mask[(0, 0)]);
         let ownership = stitched.ownership.unwrap();
         assert_eq!(ownership[(0, 0, 0)], 0);

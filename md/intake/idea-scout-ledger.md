@@ -27,9 +27,8 @@ Entry format:
 - **Issue**: #23 (closed 2026-08-10, gate checked and NOT met — closed as "deferred with
   the gate unchanged" rather than left open; this ledger entry is the live record)
 - **Re-entry gate**: a real scene is found where IONEX/GNSS TEC coverage is missing or
-  demonstrably insufficient, OR the real multi-date NISAR validation work (ROADMAP.md's
-  "NISAR calibrated-data timing" external gate) surfaces an ionospheric residual large
-  enough to justify a second correction path. Still unmet as of 2026-09-01 — see new
+  demonstrably insufficient, OR the real multi-date NISAR validation work (#141)
+  surfaces an ionospheric residual large enough to justify a second correction path. Still unmet as of 2026-09-01 — see new
   evidence below; no NISAR validation run and no real-data IONEX shortfall reported since
   #23 was closed.
 - **Design sketch**: analytic fixture with injected sub-band ionospheric phase ramp;

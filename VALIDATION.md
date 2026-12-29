@@ -4,6 +4,11 @@ Proves dolphinRust reproduces the Python `dolphin` it replaces, end to end, with
 PLAYBOOK §"Correctness & validation strategy" tolerances (physical, not bit-exact). Run
 date: **2026-06-16**. Reproduce with `validation/run.sh <speckle>`.
 
+> **This file is a dated record.** Each section holds for the engine and the dolphin version it
+> names. The current comparison with NASA/JPL, stage by stage, is in
+> [validation/nasa/README.md](validation/nasa/README.md). Sections about something since removed
+> are marked historical.
+
 ## Environment (pinned)
 
 | Component | Version | Role |
@@ -275,7 +280,7 @@ silicon, prefer `compute_backend = auto` (CPU below the crossover) or `cpu`.
 
 ## NISAR / L-band ingest validation (2026-06-17, v1.3.0 part 1)
 
-Real-data validation of the NISAR/L-band ingest path (NISAR_INGEST_PROMPT.md). **The
+Real-data validation of the NISAR/L-band ingest path (`md/archive/prompts/NISAR_INGEST_PROMPT.md`). **The
 reader is validated against a real granule; full multi-date displacement is deferred.**
 
 **Granule.** `NISAR_L2_PR_GSLC_010_165_D_100_2005_DHDH_M_20260120T155930_..._001.h5`
@@ -318,7 +323,7 @@ corrections are the separate later half of v1.3.0 (added below).
 
 ## Atmospheric corrections validation (2026-06-17, v1.3.0 part 2)
 
-Ionospheric + tropospheric corrections (`ATMO_CORRECTIONS_PROMPT.md`), in the new
+Ionospheric + tropospheric corrections (`md/archive/prompts/ATMO_CORRECTIONS_PROMPT.md`), in the new
 `dolphin-corrections` crate. Corrections produce a per-acquisition range delay in meters,
 subtracted (relative to date 0) from the inverted LOS-phase series before velocity, off by
 default. **Correction math is fixture-proven; both real sources were reachable and
@@ -718,6 +723,9 @@ quantity.
 
 #### Correction (same day): the unweighted posterior is not calibrated either
 
+> **Historical.** The N_eff correction described at the end of this section
+> (`correct_velocity_temporal_correlation`) is removed; a config that turns it on is rejected.
+
 The paragraph above recommended the unweighted posterior. That was wrong, and the reason
 matters more than the recommendation.
 
@@ -792,6 +800,9 @@ decorrelating well inside the 12-day sampling. More stations (issue #35) would b
 land a truth pixel where the correction actually bites.
 
 ### Decided: which layer is the uncertainty product (2026-08-09, issue #36)
+
+> **Historical.** Superseded by "Velocity uncertainty contract correction" below. A run that
+> configures no interferogram network now uses nearest-3, not single-reference.
 
 The analysis above left three questions open. Answering them, and putting the answers where
 a consumer will actually see them.
@@ -1129,6 +1140,9 @@ This includes the 13-date common frame, posterior diagonal, residual RMS, connec
 and velocity-sigma products; no full covariance cube is retained.
 
 ### Five-burst public cohort protocol (2026-08-08)
+
+> **Historical in part.** `discover_gnss_cohort.py`, which chose the sites, and its tests are
+> removed. The cohort file, its recipes and `score_gnss_cohort.py` remain.
 
 The MMX1-specific harness is generalized under recipe schema
 `dolphinrust-gps-ground-truth-recipe/2`: arbitrary station IDs, shared fixtures, burst IDs,

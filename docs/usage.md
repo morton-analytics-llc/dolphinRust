@@ -82,7 +82,8 @@ dolphin v0.35.0, which has no product-type field.
 > tropospheric corrections land in a later v1.3.0 loop. Treat NISAR displacement as
 > provisional until then.
 
-Single-burst only in v1.0.0 — multi-burst frame mosaics are not yet stitched.
+Several Sentinel-1 bursts in one run are stitched onto one grid before unwrapping, as
+dolphin does.
 
 ## 3. Configuration
 
@@ -115,7 +116,7 @@ timeseries_options:
   write_posterior_uncertainty: false # L2 diagonal-network approximation + misclosure
   write_velocity_uncertainty: false  # IID-conditional slope SE + fit diagnostics
 unwrap_options:
-  unwrap_method: snaphu        # default; or `tophu` for multi-scale (see below)
+  unwrap_method: snaphu        # default is `native`; `tophu` for multi-scale (see below)
   snaphu_options: { cost: smooth, init_method: mcf, ntiles: [1, 1] }
   tophu_options: { ntiles: [4, 4], downsample_factor: [3, 3], init_method: mcf, cost: smooth }
 output_options:
@@ -410,12 +411,12 @@ uncertainty, a confidence interval, field calibration, or asset risk.
 Use `CALIBRATION_STATUS`, `TEMPORAL_COVARIANCE`, and the status rasters; abstain where the
 required component is unavailable.
 
-## 5b. Phase unwrapping: SNAPHU (default) vs tophu multi-scale
+## 5b. Phase unwrapping: SNAPHU vs tophu multi-scale
 
 `unwrap_options.unwrap_method` selects the unwrapper. Both drive the SNAPHU binary
 (`snaphu` on `PATH`); only the strategy differs.
 
-- **`snaphu`** (default) — one SNAPHU solve over the whole interferogram, with SNAPHU's
+- **`snaphu`** — one SNAPHU solve over the whole interferogram, with SNAPHU's
   own internal tiling controlled by `snaphu_options` (`ntiles`, `tile_overlap`,
   `n_parallel_tiles`, `cost`, `init_method`). This is the recommended path.
 - **`tophu`** — OPERA's multi-scale strategy: a **coherence-weighted** coarse multilook
@@ -431,7 +432,7 @@ centres). On the low-coherence scenes we benchmark, tophu now **beats** raw SNAP
 three metrics on both scenes — discontinuities ~9 % lower on both and gross-cycle errors up
 to ~10 % lower — by keeping the tiled solves inter-tile consistent and the seams continuous.
 See [`bench/UNWRAP.md`](../bench/UNWRAP.md) for the measured numbers and reproduction. For
-small or mostly-coherent scenes the default **SNAPHU** path (one global MCF solve) is simpler
+small or mostly-coherent scenes the **SNAPHU** path (one global MCF solve) is simpler
 and sufficient.
 
 ```yaml
@@ -449,7 +450,6 @@ interferograms, using 5.8 CPU-s against native's 36.3.
 
 ## 6. Known limitations (v1.0.0)
 
-- **Single-burst only** — multi-burst stitching pending.
 - **Real-OPERA validation pending** — equivalence to dolphin is established on synthetic
   inputs (see VALIDATION.md); the real-data tier is the open gate.
 - CRLB/closure-phase rasters, complex-GeoTIFF (CFloat32) output, NISAR geotransform,

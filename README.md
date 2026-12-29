@@ -42,11 +42,11 @@ tolerances (not bit-exactness):
   coherent windows sampled were tectonically stable (deformation at the cross-engine noise
   floor), so the scale regression is signal-limited there. Absolute scale is confirmed on the
   synthetic tier (a = 1.0000); a high-coherence *deforming* scene is the narrow follow-up.
-- **Multi-burst frame stitching** is implemented (frame mosaic by burst geotransform); not yet
-  exercised on a real multi-burst OPERA frame.
+- **Multi-burst frame stitching** matches dolphin on two adjacent bursts, at the seam and away
+  from it ([validation/nasa/README.md](validation/nasa/README.md)).
 - **tophu multi-scale unwrapping** is implemented and opt-in (`unwrap_method: tophu`), but on
-  low-coherence scenes it does **not** beat the default SNAPHU path — see
-  [bench/UNWRAP.md](bench/UNWRAP.md). SNAPHU remains the recommended default.
+  low-coherence scenes it does **not** beat SNAPHU — see
+  [bench/UNWRAP.md](bench/UNWRAP.md). The default is `native`.
 - **NISAR / L-band geocoded-SLC ingest** is implemented (`input_type: nisar_gslc`) and
   **validated against a real NISAR GSLC granule**: reads the NISAR complex-`f32` `{r,i}`
   compound + custom geotransform/EPSG (camelCase coords + `epsg_code` attribute), threads the
@@ -62,7 +62,7 @@ tolerances (not bit-exactness):
 - `EagerLoader` prefetch, complex-GeoTIFF (CFloat32) writer, and the spurt unwrapper are
   deferred.
 
-See [STATUS.md](STATUS.md) and [PLAYBOOK.md](PLAYBOOK.md) for the full roadmap.
+See [STATUS.md](STATUS.md) and [PLAYBOOK.md](PLAYBOOK.md) for more.
 
 ## System requirements
 

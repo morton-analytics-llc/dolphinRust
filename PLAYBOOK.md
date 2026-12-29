@@ -7,7 +7,9 @@ differs.
 
 **The kernel fixtures below come from dolphin `v0.35.0`** (commit
 `e567e554300f9bb2c6c4c49358d41876ce81e5a7`, `isce-framework/dolphin`). (Phase 0 types/config were initially mirrored from `main`; reconcile any
-default drift against v0.35.0 if a Phase-0 contract ever depends on it.)
+default drift against v0.35.0 if a Phase-0 contract ever depends on it.) Between v0.36 and v0.42
+dolphin changed defaults for the 25 km filter boundary, the automatic reference point, the default
+sigma, the half window and the nearest-3 network; the v0.35.0 fixtures were not regenerated for them.
 
 ---
 
