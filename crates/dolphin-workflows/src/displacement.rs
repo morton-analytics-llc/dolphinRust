@@ -1075,6 +1075,7 @@ fn correct_and_reference(
                 crate::ionosphere_screens::split_spectrum_delay(
                     cfg,
                     displacement.view(),
+                    support,
                     series_reference,
                     geo,
                 )

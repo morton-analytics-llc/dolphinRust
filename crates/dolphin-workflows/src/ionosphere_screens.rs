@@ -7,7 +7,11 @@
 //!    (bilinear) and reference it to the main band's reference pixel.
 //! 3. Solve the pair of band phases for their dispersive (ionosphere) part.
 //! 4. Fill the pixels without both bands from the nearest one that has them and smooth
-//!    with a Gaussian of 5 pixels.
+//!    with a Gaussian of 5 pixels, or of `split_spectrum_smoothing_m`.
+//!
+//! The split multiplies the difference of the two bands by about twelve, and the 5 MHz side
+//! band's noise with it. Five pixels leave most of that in each date; the ionosphere itself
+//! varies over kilometres, so a wider kernel takes out the noise and keeps the signal.
 //!
 //! DISP-NI then blanks the filled pixels in its layer. The reference pixel, exactly zero
 //! by construction, is one of them; here they keep the smoothed fill, so the correction
@@ -25,18 +29,24 @@ use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 use crate::displacement::{run_displacement_with_output_policy, DisplacementOutputPolicy};
 use crate::pairs::{require_side_band, side_band_subdataset};
 
+/// Least share of the smoothing filter that has to fall on measured pixels.
+const MIN_SMOOTHING_WEIGHT: f64 = 1e-6;
+
 /// Side-band work directory under the run's own, removed after the stage.
 const SIDE_BAND_DIRECTORY: &str = "frequencyB";
 /// Standard deviation of the final Gaussian, in output pixels (`smooth_sigma=5.0`).
 const SMOOTH_SIGMA_PX: f64 = 5.0;
 /// `scipy.ndimage.gaussian_filter`'s default kernel half width, in standard deviations.
 const TRUNCATE: f64 = 4.0;
+/// The same for the filter in metres: ISCE3's NISAR kernel of 100 pixels for a sigma of 33
+/// (`share/nisar/defaults/insar.yaml`, `dispersive_filter`).
+const ISCE3_TRUNCATE: f64 = 50.0 / 33.0;
 /// Half widths of the windows searched when the side band is invalid at the reference.
 const REFERENCE_WINDOWS: [usize; 4] = [3, 25, 100, 400];
 
 /// The per-date ionospheric delay, apparent LOS metres `(n_dates, rows, cols)`, zero on
-/// date 0. `displacement` is the main band's inverted series in radians of phase before
-/// any correction, on the grid `geo` and relative to `reference`.
+/// date 0. `displacement` is the main band's inverted series in radians of phase before any
+/// correction, on the grid `geo` and relative to `reference`; `support` is where it is measured.
 ///
 /// # Errors
 /// A product without `frequencyB`, a side band with no valid pixel near the reference,
@@ -44,6 +54,7 @@ const REFERENCE_WINDOWS: [usize; 4] = [3, 25, 100, 400];
 pub(crate) fn split_spectrum_delay(
     cfg: &DisplacementWorkflow,
     displacement: ArrayView3<'_, f64>,
+    support: ArrayView2<'_, bool>,
     reference: Option<(usize, usize)>,
     geo: GeoInfo,
 ) -> Result<Array3<f64>> {
@@ -67,23 +78,57 @@ pub(crate) fn split_spectrum_delay(
         epsg: side.epsg.unwrap_or(0),
         geotransform: side.geotransform,
     };
+    let mut side_displacement = side.displacement;
+    for mut date in side_displacement.outer_iter_mut() {
+        ndarray::Zip::from(&mut date)
+            .and(&side.validity_mask)
+            .for_each(|value, &valid| {
+                if !valid {
+                    *value = f64::NAN;
+                }
+            });
+    }
     let frequencies = Frequencies {
         main: SPEED_OF_LIGHT / main_wavelength,
         side: side_band_frequency(&side_cfg)?,
     };
-    let mut delay = Array3::zeros((bands + 1, rows, cols));
-    for (band, side_metres) in side.displacement.axis_iter(Axis(0)).enumerate() {
+    let mut dispersive = Vec::with_capacity(bands);
+    for (band, side_metres) in side_displacement.axis_iter(Axis(0)).enumerate() {
         let main_metres = displacement
             .index_axis(Axis(0), band)
             .mapv(|phase| (phase * phase_to_metres(main_wavelength)) as f32);
+        // Neither band's series is masked yet: what it holds outside its support is not phase.
+        let main_metres = ndarray::Zip::from(&main_metres)
+            .and(&support)
+            .map_collect(|&metres, &valid| if valid { metres } else { f32::NAN });
         let side_metres = resample(side_metres, side_geo, geo, (rows, cols))?;
-        let screen = date_screen(main_metres.view(), side_metres, frequencies, reference)
-            .with_context(|| format!("split-spectrum ionosphere of date {}", band + 1))?;
+        dispersive.push(
+            date_dispersion(main_metres.view(), side_metres, frequencies, reference)
+                .with_context(|| format!("split-spectrum ionosphere of date {}", band + 1))?,
+        );
+    }
+    let sigma_px = smoothing_px(cfg.correction_options.split_spectrum_smoothing_m, geo);
+    let mut delay = Array3::zeros((bands + 1, rows, cols));
+    for (band, (phase, valid)) in dispersive.into_iter().enumerate() {
+        let screen = match cfg.correction_options.split_spectrum_smoothing_m {
+            None => smooth(&nearest_fill(&phase, &valid), sigma_px, TRUNCATE),
+            Some(_) => smooth_measured(&phase, &valid, sigma_px),
+        };
         delay
             .index_axis_mut(Axis(0), band + 1)
             .assign(&screen.mapv(|phase| phase * phase_to_metres(main_wavelength)));
     }
     Ok(delay)
+}
+
+/// The smoothing Gaussian's standard deviation in rows and columns of the output grid.
+fn smoothing_px(metres: Option<f64>, geo: GeoInfo) -> (f64, f64) {
+    metres.map_or((SMOOTH_SIGMA_PX, SMOOTH_SIGMA_PX), |sigma| {
+        (
+            sigma / geo.geotransform[5].abs(),
+            sigma / geo.geotransform[1].abs(),
+        )
+    })
 }
 
 /// Band centre frequencies in Hz.
@@ -136,14 +181,14 @@ fn side_band_frequency(side: &DisplacementWorkflow) -> Result<f64> {
     Ok(dolphin_io::nisar::read_nisar_band_metadata(path, subdataset)?.center_frequency_hz)
 }
 
-/// One date's smoothed ionospheric phase in the main band, radians
+/// One date's dispersive phase in the main band, radians, and the pixels both bands have
 /// (`estimate_pair_ionosphere`). Zero and non-finite displacements are nodata.
-fn date_screen(
+fn date_dispersion(
     main: ArrayView2<'_, f32>,
     mut side: Array2<f32>,
     frequencies: Frequencies,
     reference: Option<(usize, usize)>,
-) -> Result<Array2<f64>> {
+) -> Result<(Array2<f64>, Array2<bool>)> {
     if let Some(point) = reference {
         let offset = reference_offset(side.view(), point)
             .context("no valid frequencyB pixel near the reference point to reference it to")?;
@@ -159,7 +204,7 @@ fn date_screen(
     let ionosphere = ndarray::Zip::from(main)
         .and(&side)
         .map_collect(|&a, &b| dispersive_phase(a, b, frequencies));
-    Ok(smooth(&nearest_fill(&ionosphere, &valid)))
+    Ok((ionosphere, valid))
 }
 
 /// The side band's displacement at the reference pixel, or the median of the valid
@@ -205,16 +250,37 @@ fn nearest_fill(values: &Array2<f64>, valid: &Array2<bool>) -> Array2<f64> {
     nearest.mapv(|pixel| values[pixel])
 }
 
-/// `scipy.ndimage.gaussian_filter` at [`SMOOTH_SIGMA_PX`] with its default reflected
-/// edges.
-fn smooth(values: &Array2<f64>) -> Array2<f64> {
-    let radius = (TRUNCATE * SMOOTH_SIGMA_PX + 0.5) as isize;
-    let mut kernel: Vec<f64> = (-radius..=radius)
-        .map(|offset| (-0.5 * (offset as f64 / SMOOTH_SIGMA_PX).powi(2)).exp())
-        .collect();
-    let total: f64 = kernel.iter().sum();
-    kernel.iter_mut().for_each(|weight| *weight /= total);
-    let along = |values: &Array2<f64>, axis: Axis| {
+/// The Gaussian mean of the measured pixels alone, as ISCE3 normalises its dispersive filter
+/// (`ionosphere_filter.py`, `filter_data_with_sig`), with every pixel's weight equal. Over kilometres, filling from the nearest
+/// pixel would give the few along the edge of the image the weight of all the ground outside it.
+/// Beyond the filter's reach of any measured pixel it is the nearest one's mean.
+fn smooth_measured(values: &Array2<f64>, valid: &Array2<bool>, sigma: (f64, f64)) -> Array2<f64> {
+    let weight = smooth(
+        &valid.mapv(|v| f64::from(u8::from(v))),
+        sigma,
+        ISCE3_TRUNCATE,
+    );
+    let sum = smooth(
+        &ndarray::Zip::from(values)
+            .and(valid)
+            .map_collect(|&value, &ok| if ok { value } else { 0.0 }),
+        sigma,
+        ISCE3_TRUNCATE,
+    );
+    let mean = sum / &weight.mapv(|w| w.max(f64::MIN_POSITIVE));
+    nearest_fill(&mean, &weight.mapv(|w| w > MIN_SMOOTHING_WEIGHT))
+}
+
+/// `scipy.ndimage.gaussian_filter` with its default reflected edges; `sigma` in rows and
+/// columns.
+fn smooth(values: &Array2<f64>, sigma: (f64, f64), truncate: f64) -> Array2<f64> {
+    let along = |values: &Array2<f64>, axis: Axis, sigma: f64| {
+        let radius = (truncate * sigma + 0.5) as isize;
+        let mut kernel: Vec<f64> = (-radius..=radius)
+            .map(|offset| (-0.5 * (offset as f64 / sigma).powi(2)).exp())
+            .collect();
+        let total: f64 = kernel.iter().sum();
+        kernel.iter_mut().for_each(|weight| *weight /= total);
         let mut out = values.clone();
         for mut lane in out.lanes_mut(axis) {
             let input = lane.to_vec();
@@ -232,7 +298,7 @@ fn smooth(values: &Array2<f64>) -> Array2<f64> {
         }
         out
     };
-    along(&along(values, Axis(0)), Axis(1))
+    along(&along(values, Axis(0), sigma.0), Axis(1), sigma.1)
 }
 
 /// Bilinear warp of one side-band date onto the main band's grid (`resample_to_match`),
@@ -291,6 +357,19 @@ mod tests {
         assert!((metres - 0.03).abs() < 1e-6, "{metres}");
     }
 
+    /// A wide filter on ground the swath half covers follows the measured half, not the row of
+    /// pixels at its edge.
+    #[test]
+    fn wide_smoothing_is_not_led_by_the_edge_of_the_image() {
+        let valid = Array2::from_shape_fn((40, 60), |(_, col)| col >= 30);
+        let values = Array2::from_shape_fn((40, 60), |(_, col)| if col == 30 { 50.0 } else { 1.0 });
+        let wide = smooth_measured(&values, &valid, (20.0, 20.0));
+        let measured = wide.slice(s![.., 30..]);
+        assert!(measured.iter().all(|v| (1.0..6.0).contains(v)), "{wide:?}");
+        let filled = smooth(&nearest_fill(&values, &valid), (20.0, 20.0), TRUNCATE);
+        assert!(filled[(20, 30)] > 20.0, "{}", filled[(20, 30)]);
+    }
+
     /// DISP-NI's `estimate_pair_ionosphere` on two dates, one of them with no side band
     /// at the reference pixel, on every pixel it does not blank.
     #[test]
@@ -317,7 +396,12 @@ mod tests {
                 main.dim(),
             )
             .unwrap();
-            let screen = date_screen(main.view(), side, F, Some(reference)).unwrap();
+            let (phase, valid) = date_dispersion(main.view(), side, F, Some(reference)).unwrap();
+            let screen = smooth(
+                &nearest_fill(&phase, &valid),
+                (SMOOTH_SIGMA_PX, SMOOTH_SIGMA_PX),
+                TRUNCATE,
+            );
             let expected = array(&case["ionosphere"], "main_shape");
             assert!(expected.iter().filter(|v| v.is_finite()).count() > 1000);
             for (at, &value) in expected.indexed_iter().filter(|(_, v)| v.is_finite()) {

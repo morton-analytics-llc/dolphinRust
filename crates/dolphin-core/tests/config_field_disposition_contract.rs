@@ -122,6 +122,7 @@ const EXPECTED_CONFIG_PATHS: &[&str] = &[
     "correction_options.max_outside_static_fraction",
     "correction_options.plate_motion_model",
     "correction_options.split_spectrum_ionosphere",
+    "correction_options.split_spectrum_smoothing_m",
     "correction_options.dem_product",
     "output_options.strides",
     "output_options.epsg",
@@ -482,6 +483,7 @@ fn audit_corrections(value: CorrectionOptions, paths: &mut Vec<&'static str>) {
             max_outside_static_fraction,
             plate_motion_model,
             split_spectrum_ionosphere,
+            split_spectrum_smoothing_m,
             dem_product,
         ]
     );
@@ -500,6 +502,7 @@ fn audit_corrections(value: CorrectionOptions, paths: &mut Vec<&'static str>) {
         max_outside_static_fraction,
         plate_motion_model,
         split_spectrum_ionosphere,
+        split_spectrum_smoothing_m,
         dem_product,
     );
 }
