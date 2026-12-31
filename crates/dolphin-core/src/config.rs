@@ -542,6 +542,11 @@ pub const CONFIG_FIELD_DISPOSITIONS: &[ConfigFieldDispositionEntry] = &[
         "correction_options.split_spectrum_ionosphere is set"
     ),
     conditional!(
+        "correction_options.split_spectrum_smoothing_m",
+        "CFG-CORRECTIONS",
+        "correction_options.split_spectrum_smoothing_m is set"
+    ),
+    conditional!(
         "correction_options.dem_product",
         "CFG-CORRECTIONS",
         "correction_options.dem_product is set"
@@ -1252,6 +1257,11 @@ pub struct CorrectionOptions {
     /// dispersive and non-dispersive parts. Subtracted before velocity. NISAR inputs
     /// only, exclusive with `ionosphere_files` (IONEX) and off by default.
     pub split_spectrum_ionosphere: bool,
+    /// Standard deviation, in metres, of the Gaussian that smooths each date's
+    /// split-spectrum ionosphere. Unset keeps DISP-NI's 5 output pixels. dolphinRust-only,
+    /// omitted from serialized configs while unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_spectrum_smoothing_m: Option<f64>,
     /// The caller's assertion of which DEM product `dem_file` (or
     /// `nisar_ellipsoidal_dem_file`) is — dataset, DSM vs. DTM, vertical
     /// accuracy, validity epoch (issue #131, eo#483 Table 5). None of these are
@@ -1384,6 +1394,7 @@ impl Default for CorrectionOptions {
             max_outside_static_fraction: None,
             plate_motion_model: None,
             split_spectrum_ionosphere: false,
+            split_spectrum_smoothing_m: None,
             dem_product: None,
         }
     }
@@ -1817,6 +1828,21 @@ impl DisplacementWorkflow {
                 "correction_options.split_spectrum_ionosphere needs NISAR input and no \
                  ionosphere_files (IONEX would subtract the ionosphere twice)"
                     .into(),
+            ));
+        }
+        let options = &self.correction_options;
+        if options.split_spectrum_smoothing_m.is_some() && !options.split_spectrum_ionosphere {
+            return Err(CoreError::InvalidConfig(
+                "correction_options.split_spectrum_smoothing_m needs split_spectrum_ionosphere"
+                    .into(),
+            ));
+        }
+        if options
+            .split_spectrum_smoothing_m
+            .is_some_and(|sigma| !(sigma.is_finite() && sigma > 0.0))
+        {
+            return Err(CoreError::InvalidConfig(
+                "correction_options.split_spectrum_smoothing_m must be positive".into(),
             ));
         }
         if let Some(product) = &self.correction_options.dem_product {

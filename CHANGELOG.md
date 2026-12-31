@@ -6,6 +6,15 @@ All notable changes to dolphinRust are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **`correction_options.split_spectrum_smoothing_m`** smooths each NISAR date's ionosphere over a
+  distance on the ground instead of DISP-NI's five pixels, as a mean of the pixels both bands
+  measured. Unset, the estimate is DISP-NI's.
+
+### Fixed
+- **The NISAR ionosphere uses only pixels inside both bands' validity masks.** The series are not
+  masked yet when it is estimated, and it took what they hold outside the image as phase.
+
 ### Changed
 - **The processing follows the NASA/JPL code stage by stage**, checked against it on the same
   input (`validation/nasa/README.md` has the versions and the numbers): Sentinel-1 geocoding
