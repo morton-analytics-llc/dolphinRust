@@ -38,6 +38,9 @@ const SIDE_BAND_DIRECTORY: &str = "frequencyB";
 const SMOOTH_SIGMA_PX: f64 = 5.0;
 /// `scipy.ndimage.gaussian_filter`'s default kernel half width, in standard deviations.
 const TRUNCATE: f64 = 4.0;
+/// The same for the filter in metres: ISCE3's NISAR kernel of 100 pixels for a sigma of 33
+/// (`share/nisar/defaults/insar.yaml`, `dispersive_filter`).
+const ISCE3_TRUNCATE: f64 = 50.0 / 33.0;
 /// Half widths of the windows searched when the side band is invalid at the reference.
 const REFERENCE_WINDOWS: [usize; 4] = [3, 25, 100, 400];
 
@@ -108,7 +111,7 @@ pub(crate) fn split_spectrum_delay(
     let mut delay = Array3::zeros((bands + 1, rows, cols));
     for (band, (phase, valid)) in dispersive.into_iter().enumerate() {
         let screen = match cfg.correction_options.split_spectrum_smoothing_m {
-            None => smooth(&nearest_fill(&phase, &valid), sigma_px),
+            None => smooth(&nearest_fill(&phase, &valid), sigma_px, TRUNCATE),
             Some(_) => smooth_measured(&phase, &valid, sigma_px),
         };
         delay
@@ -247,16 +250,22 @@ fn nearest_fill(values: &Array2<f64>, valid: &Array2<bool>) -> Array2<f64> {
     nearest.mapv(|pixel| values[pixel])
 }
 
-/// The Gaussian mean of the measured pixels alone. Over kilometres, filling from the nearest
+/// The Gaussian mean of the measured pixels alone, as ISCE3 normalises its dispersive filter
+/// (`ionosphere_filter.py`, `filter_data_with_sig`), with every pixel's weight equal. Over kilometres, filling from the nearest
 /// pixel would give the few along the edge of the image the weight of all the ground outside it.
 /// Beyond the filter's reach of any measured pixel it is the nearest one's mean.
 fn smooth_measured(values: &Array2<f64>, valid: &Array2<bool>, sigma: (f64, f64)) -> Array2<f64> {
-    let weight = smooth(&valid.mapv(|v| f64::from(u8::from(v))), sigma);
+    let weight = smooth(
+        &valid.mapv(|v| f64::from(u8::from(v))),
+        sigma,
+        ISCE3_TRUNCATE,
+    );
     let sum = smooth(
         &ndarray::Zip::from(values)
             .and(valid)
             .map_collect(|&value, &ok| if ok { value } else { 0.0 }),
         sigma,
+        ISCE3_TRUNCATE,
     );
     let mean = sum / &weight.mapv(|w| w.max(f64::MIN_POSITIVE));
     nearest_fill(&mean, &weight.mapv(|w| w > MIN_SMOOTHING_WEIGHT))
@@ -264,9 +273,9 @@ fn smooth_measured(values: &Array2<f64>, valid: &Array2<bool>, sigma: (f64, f64)
 
 /// `scipy.ndimage.gaussian_filter` with its default reflected edges; `sigma` in rows and
 /// columns.
-fn smooth(values: &Array2<f64>, sigma: (f64, f64)) -> Array2<f64> {
+fn smooth(values: &Array2<f64>, sigma: (f64, f64), truncate: f64) -> Array2<f64> {
     let along = |values: &Array2<f64>, axis: Axis, sigma: f64| {
-        let radius = (TRUNCATE * sigma + 0.5) as isize;
+        let radius = (truncate * sigma + 0.5) as isize;
         let mut kernel: Vec<f64> = (-radius..=radius)
             .map(|offset| (-0.5 * (offset as f64 / sigma).powi(2)).exp())
             .collect();
@@ -355,9 +364,10 @@ mod tests {
         let valid = Array2::from_shape_fn((40, 60), |(_, col)| col >= 30);
         let values = Array2::from_shape_fn((40, 60), |(_, col)| if col == 30 { 50.0 } else { 1.0 });
         let wide = smooth_measured(&values, &valid, (20.0, 20.0));
-        assert!(wide.iter().all(|v| (1.0..6.0).contains(v)), "{wide:?}");
-        let filled = smooth(&nearest_fill(&values, &valid), (20.0, 20.0));
-        assert!(filled[(20, 10)] > 20.0, "{}", filled[(20, 10)]);
+        let measured = wide.slice(s![.., 30..]);
+        assert!(measured.iter().all(|v| (1.0..6.0).contains(v)), "{wide:?}");
+        let filled = smooth(&nearest_fill(&values, &valid), (20.0, 20.0), TRUNCATE);
+        assert!(filled[(20, 30)] > 20.0, "{}", filled[(20, 30)]);
     }
 
     /// DISP-NI's `estimate_pair_ionosphere` on two dates, one of them with no side band
@@ -390,6 +400,7 @@ mod tests {
             let screen = smooth(
                 &nearest_fill(&phase, &valid),
                 (SMOOTH_SIGMA_PX, SMOOTH_SIGMA_PX),
+                TRUNCATE,
             );
             let expected = array(&case["ionosphere"], "main_shape");
             assert!(expected.iter().filter(|v| v.is_finite()).count() > 1000);
