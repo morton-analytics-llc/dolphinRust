@@ -34,6 +34,9 @@ const MIN_SMOOTHING_WEIGHT: f64 = 1e-6;
 
 /// Side-band work directory under the run's own, removed after the stage.
 const SIDE_BAND_DIRECTORY: &str = "frequencyB";
+/// PS amplitude-dispersion threshold of the side band. DISP-NI lowers the main band's for a
+/// first stack (`disp_nisar/main.py`) and leaves this one at its configured value.
+const SIDE_BAND_PS_THRESHOLD: f64 = 0.2;
 /// Standard deviation of the final Gaussian, in output pixels (`smooth_sigma=5.0`).
 const SMOOTH_SIGMA_PX: f64 = 5.0;
 /// `scipy.ndimage.gaussian_filter`'s default kernel half width, in standard deviations.
@@ -159,6 +162,7 @@ fn side_band_config(cfg: &DisplacementWorkflow) -> Result<DisplacementWorkflow> 
     let mut side = cfg.clone();
     side.input_options.subdataset = Some(subdataset);
     side.input_options.wavelength = None;
+    side.ps_options.amp_dispersion_threshold = SIDE_BAND_PS_THRESHOLD;
     side.work_directory = cfg.work_directory.join(SIDE_BAND_DIRECTORY);
     side.layover_shadow_mask_files = Vec::new();
     side.mask_file = None;

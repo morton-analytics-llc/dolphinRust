@@ -13,6 +13,9 @@ All notable changes to dolphinRust are documented here. The format follows
   Unset, the estimate is DISP-NI's.
 
 ### Fixed
+- **`DisplacementWorkflow::disp_nisar` uses DISP-NI's 0.15 PS threshold for a first stack**, as
+  `disp_nisar/main.py` sets it when no compressed SLC is given (0.2 before). The split-spectrum
+  ionosphere's side band keeps 0.2, as there.
 - **The NISAR ionosphere uses only pixels inside both bands' validity masks.** The series are not
   masked yet when it is estimated, and it took what they hold outside the image as phase.
 
