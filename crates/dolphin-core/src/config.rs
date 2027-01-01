@@ -1626,12 +1626,13 @@ impl DisplacementWorkflow {
     }
 
     /// OPERA DISP-NI's settings for a whole NISAR stack (`disp-nisar` 0.4.0,
-    /// `configs/algorithm_parameters_historical.yaml`). SNAPHU tiling as in
-    /// [`Self::disp_s1`].
+    /// `configs/algorithm_parameters_historical.yaml`, with the 0.15 PS threshold
+    /// `disp_nisar/main.py` sets for a stack that starts without compressed SLCs).
+    /// SNAPHU tiling as in [`Self::disp_s1`].
     #[must_use]
     pub fn disp_nisar() -> Self {
         let mut cfg = Self::opera_disp();
-        cfg.ps_options.amp_dispersion_threshold = 0.2;
+        cfg.ps_options.amp_dispersion_threshold = 0.15;
         cfg.phase_linking.half_window = HalfWindow { y: 15, x: 15 };
         cfg.output_options.strides = Strides { y: 6, x: 6 };
         cfg.input_options.input_type = InputType::L1Nisar;
